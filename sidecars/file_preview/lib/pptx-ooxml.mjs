@@ -2,6 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import JSZip from "jszip";
 
+const MAX_PPTX_BYTES = 50 * 1024 * 1024;
+const MAX_EXTRACT_BYTES = 64 * 1024 * 1024;
+const MAX_SLIDES = 300;
+const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{6}|rgba?\(\d{1,3},\s*\d{1,3},\s*\d{1,3}(?:,\s*[0-9.]+)?\))$/;
+
 const MIME_BY_EXT = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -30,6 +35,11 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function safeColor(val, fallback = null) {
+  if (typeof val === "string" && SAFE_COLOR_RE.test(val.trim())) return val.trim();
+  return fallback;
 }
 
 function getAttr(tag, name) {
@@ -120,9 +130,7 @@ function resolveColorFromXml(xmlFragment, themeColors) {
   const scheme = xmlFragment.match(/<a:schemeClr\b([^>]*?)(?:\/>|>([\s\S]*?)<\/a:schemeClr>)/i);
   if (scheme) {
     const val = getAttr(scheme[1], "val");
-    if (val && themeColors[val]) {
-      return themeColors[val];
-    }
+    if (val && themeColors[val]) return safeColor(themeColors[val]);
   }
   return null;
 }
@@ -161,7 +169,7 @@ function renderParagraphs(txBodyXml, themeColors, defaultColor = "#1f2937") {
     const pPrAttrs = pPrMatch ? pPrMatch[1] : "";
     const pPrInner = pPrMatch ? pPrMatch[2] || "" : "";
     const algn = getAttr(pPrAttrs, "algn");
-    const lvl = Number(getAttr(pPrAttrs, "lvl") || 0);
+    const lvl = Math.max(0, Math.min(8, Number(getAttr(pPrAttrs, "lvl") || 0)));
     const alignCss =
       algn === "ctr" ? "center" : algn === "r" ? "right" : algn === "just" ? "justify" : "left";
 
@@ -198,7 +206,9 @@ function renderParagraphs(txBodyXml, themeColors, defaultColor = "#1f2937") {
       const italic = getAttr(rPrAttrs, "i") === "1";
       const underline = getAttr(rPrAttrs, "u") && getAttr(rPrAttrs, "u") !== "none";
       const solidFillM = rPrInner.match(/<a:solidFill\b[^>]*>([\s\S]*?)<\/a:solidFill>/i);
-      const color = resolveColorFromXml(solidFillM ? solidFillM[1] : "", themeColors) || defaultColor;
+      const color =
+        safeColor(resolveColorFromXml(solidFillM ? solidFillM[1] : "", themeColors)) ||
+        safeColor(defaultColor, "#1f2937");
       const fontPt = sz ? Math.max(8, Math.min(96, Number(sz) / 100)) : 16;
 
       const styles = [`font-size:${(fontPt * 1.15).toFixed(1)}px`, `color:${color}`];
@@ -233,7 +243,7 @@ function renderTable(tblXml, themeColors) {
     for (const cellXml of cells) {
       const tcPrM = cellXml.match(/<a:tcPr\b[^>]*>([\s\S]*?)<\/a:tcPr>/i);
       const fillM = tcPrM ? tcPrM[1].match(/<a:solidFill\b[^>]*>([\s\S]*?)<\/a:solidFill>/i) : null;
-      const bg = resolveColorFromXml(fillM ? fillM[1] : "", themeColors);
+      const bg = safeColor(resolveColorFromXml(fillM ? fillM[1] : "", themeColors));
       const txBodyM = cellXml.match(/<a:txBody\b[^>]*>([\s\S]*?)<\/a:txBody>/i);
       const rendered = txBodyM
         ? renderParagraphs(txBodyM[1], themeColors, "#1f2937")
@@ -253,15 +263,25 @@ function renderTable(tblXml, themeColors) {
   };
 }
 
-async function resolveMediaDataUri(zip, zipPath, mediaCache) {
-  if (!zipPath) return null;
-  if (mediaCache.has(zipPath)) return mediaCache.get(zipPath);
+async function readZipEntryBounded(zip, zipPath, budget, type = "string") {
   const entry = zip.file(zipPath);
   if (!entry) return null;
+  const buf = await entry.async("nodebuffer");
+  if (budget.extracted + buf.length > MAX_EXTRACT_BYTES) {
+    throw new Error("PPTX 解压内容超过 64 MB 安全预算限制。");
+  }
+  budget.extracted += buf.length;
+  return type === "base64" ? buf.toString("base64") : buf.toString("utf8");
+}
+
+async function resolveMediaDataUri(zip, zipPath, mediaCache, budget) {
+  if (!zipPath) return null;
+  if (mediaCache.has(zipPath)) return mediaCache.get(zipPath);
   const ext = path.posix.extname(zipPath).toLowerCase();
   const mime = MIME_BY_EXT[ext];
   if (!mime) return null;
-  const b64 = await entry.async("base64");
+  const b64 = await readZipEntryBounded(zip, zipPath, budget, "base64");
+  if (!b64) return null;
   const uri = `data:${mime};base64,${b64}`;
   mediaCache.set(zipPath, uri);
   return uri;
@@ -308,7 +328,7 @@ function defaultPlaceholderBox(xml) {
   return null;
 }
 
-async function extractBackgroundCss(slideXml, themeColors, zip, slidePath, slideRels, mediaCache) {
+async function extractBackgroundCss(slideXml, themeColors, zip, slidePath, slideRels, mediaCache, budget) {
   const bgM = slideXml.match(/<p:bg\b[^>]*>([\s\S]*?)<\/p:bg>/i);
   if (!bgM) return "#ffffff";
   const bgInner = bgM[1];
@@ -318,8 +338,11 @@ async function extractBackgroundCss(slideXml, themeColors, zip, slidePath, slide
     const rel = rid ? slideRels.get(rid) : null;
     if (rel) {
       const mediaZipPath = resolveZipTarget(slidePath, rel.target);
-      const dataUri = await resolveMediaDataUri(zip, mediaZipPath, mediaCache);
-      if (dataUri) return `url("${dataUri}") center/cover no-repeat`;
+      const dataUri = await resolveMediaDataUri(zip, mediaZipPath, mediaCache, budget);
+      // Use single quotes inside url('...') so double-quoted style="..." attributes never break!
+      if (dataUri && /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(dataUri)) {
+        return `url('${dataUri}') center/cover no-repeat`;
+      }
     }
   }
   const gradM = bgInner.match(/<a:gradFill\b[^>]*>([\s\S]*?)<\/a:gradFill>/i);
@@ -328,8 +351,8 @@ async function extractBackgroundCss(slideXml, themeColors, zip, slidePath, slide
     const gsRe = /<a:gs\b([^>]*)>([\s\S]*?)<\/a:gs>/gi;
     let m;
     while ((m = gsRe.exec(gradM[1]))) {
-      const pos = Math.round(Number(getAttr(m[1], "pos") || 0) / 1000);
-      const col = resolveColorFromXml(m[2], themeColors);
+      const pos = Math.max(0, Math.min(100, Math.round(Number(getAttr(m[1], "pos") || 0) / 1000)));
+      const col = safeColor(resolveColorFromXml(m[2], themeColors));
       if (col) stops.push(`${col} ${pos}%`);
     }
     if (stops.length >= 2) {
@@ -338,19 +361,18 @@ async function extractBackgroundCss(slideXml, themeColors, zip, slidePath, slide
   }
   const solidM = bgInner.match(/<a:solidFill\b[^>]*>([\s\S]*?)<\/a:solidFill>/i);
   if (solidM) {
-    const col = resolveColorFromXml(solidM[1], themeColors);
+    const col = safeColor(resolveColorFromXml(solidM[1], themeColors));
     if (col) return col;
   }
   const bgRefM = bgInner.match(/<p:bgRef\b[^>]*>([\s\S]*?)<\/p:bgRef>/i);
   if (bgRefM) {
-    const col = resolveColorFromXml(bgRefM[1], themeColors);
+    const col = safeColor(resolveColorFromXml(bgRefM[1], themeColors));
     if (col) return col;
   }
   return "#ffffff";
 }
 
 function extractElementsInOrder(spTreeXml) {
-  // Capture shapes, pictures, and graphicFrames (including inside <p:grpSp>)
   const items = [];
   const tokenRe = /<p:(sp|pic|graphicFrame)\b[^>]*>[\s\S]*?<\/p:\1>/gi;
   let m;
@@ -361,15 +383,19 @@ function extractElementsInOrder(spTreeXml) {
 }
 
 export async function renderPptxOoxml(filePath) {
-  const buf = fs.readFileSync(filePath);
-  const zip = await JSZip.loadAsync(buf);
+  const st = fs.statSync(filePath);
+  if (st.size > MAX_PPTX_BYTES) {
+    throw new Error(`PPTX 文件超过 ${Math.round(MAX_PPTX_BYTES / 1024 / 1024)} MB 限制。`);
+  }
 
-  const presXml = (await zip.file("ppt/presentation.xml")?.async("string")) || "";
-  const presRelsXml =
-    (await zip.file("ppt/_rels/presentation.xml.rels")?.async("string")) || "";
+  const buf = await fs.promises.readFile(filePath);
+  const zip = await JSZip.loadAsync(buf);
+  const budget = { extracted: 0 };
+
+  const presXml = (await readZipEntryBounded(zip, "ppt/presentation.xml", budget)) || "";
+  const presRelsXml = (await readZipEntryBounded(zip, "ppt/_rels/presentation.xml.rels", budget)) || "";
   const presRels = parseRels(presRelsXml);
 
-  // Slide size in EMUs (default 16:9 widescreen 12192000 x 6858000)
   const sldSzM = presXml.match(/<p:sldSz\b([^>]+)\/?>/i);
   const slideW = Number(sldSzM ? getAttr(sldSzM[1], "cx") : 0) || 12192000;
   const slideH = Number(sldSzM ? getAttr(sldSzM[1], "cy") : 0) || 6858000;
@@ -377,12 +403,10 @@ export async function renderPptxOoxml(filePath) {
   const canvasW = 1280;
   const canvasH = Math.round(canvasW / aspectRatio);
 
-  // Load theme colors if present
   const themeEntry = zip.file(/^ppt\/theme\/theme\d+\.xml$/i)[0];
-  const themeXml = themeEntry ? await themeEntry.async("string") : "";
+  const themeXml = themeEntry ? (await readZipEntryBounded(zip, themeEntry.name, budget)) || "" : "";
   const themeColors = parseThemeColors(themeXml);
 
-  // Determine ordered slide paths
   const slidePaths = [];
   const sldIdRe = /<p:sldId\b([^>]+)\/?>/gi;
   let sm;
@@ -406,26 +430,28 @@ export async function renderPptxOoxml(filePath) {
     slidePaths.push(...fallbackSlides);
   }
 
+  const limitedSlidePaths = slidePaths.slice(0, MAX_SLIDES);
   const mediaCache = new Map();
   const slides = [];
 
-  for (let idx = 0; idx < slidePaths.length; idx++) {
-    const slidePath = slidePaths[idx];
-    const slideXml = (await zip.file(slidePath)?.async("string")) || "";
+  for (let idx = 0; idx < limitedSlidePaths.length; idx++) {
+    const slidePath = limitedSlidePaths[idx];
+    const slideXml = (await readZipEntryBounded(zip, slidePath, budget)) || "";
     const relPath = path.posix.join(
       path.posix.dirname(slidePath),
       "_rels",
       `${path.posix.basename(slidePath)}.rels`
     );
-    const slideRelsXml = (await zip.file(relPath)?.async("string")) || "";
+    const slideRelsXml = (await readZipEntryBounded(zip, relPath, budget)) || "";
     const slideRels = parseRels(slideRelsXml);
 
-    // Extract speaker notes if linked
     let notes = "";
     for (const rel of slideRels.values()) {
       if (rel.type.includes("notesSlide")) {
         const notesZipPath = resolveZipTarget(slidePath, rel.target);
-        const notesXml = notesZipPath ? await zip.file(notesZipPath)?.async("string") : "";
+        const notesXml = notesZipPath
+          ? (await readZipEntryBounded(zip, notesZipPath, budget)) || ""
+          : "";
         if (notesXml) {
           const noteTexts = [];
           const tRe = /<a:t\b[^>]*>([\s\S]*?)<\/a:t>/gi;
@@ -440,12 +466,13 @@ export async function renderPptxOoxml(filePath) {
       }
     }
 
-    // Load slide layout placeholder fallback boxes if linked
     let layoutPlaceholders = new Map();
     for (const rel of slideRels.values()) {
       if (rel.type.includes("slideLayout")) {
         const layoutZipPath = resolveZipTarget(slidePath, rel.target);
-        const layoutXml = layoutZipPath ? await zip.file(layoutZipPath)?.async("string") : "";
+        const layoutXml = layoutZipPath
+          ? (await readZipEntryBounded(zip, layoutZipPath, budget)) || ""
+          : "";
         if (layoutXml) layoutPlaceholders = parseLayoutPlaceholders(layoutXml, slideW, slideH);
         break;
       }
@@ -457,7 +484,8 @@ export async function renderPptxOoxml(filePath) {
       zip,
       slidePath,
       slideRels,
-      mediaCache
+      mediaCache,
+      budget
     );
     const spTreeM = slideXml.match(/<p:spTree\b[^>]*>([\s\S]*?)<\/p:spTree>/i);
     const elements = spTreeM ? extractElementsInOrder(spTreeM[1]) : [];
@@ -487,7 +515,7 @@ export async function renderPptxOoxml(filePath) {
         const rel = rid ? slideRels.get(rid) : null;
         if (rel) {
           const mediaZipPath = resolveZipTarget(slidePath, rel.target);
-          const dataUri = await resolveMediaDataUri(zip, mediaZipPath, mediaCache);
+          const dataUri = await resolveMediaDataUri(zip, mediaZipPath, mediaCache, budget);
           if (dataUri) {
             layerHtmls.push(
               `<div style="${posCss}overflow:hidden;"><img src="${dataUri}" style="width:100%;height:100%;object-fit:contain;display:block;"/></div>`
@@ -505,11 +533,9 @@ export async function renderPptxOoxml(filePath) {
         const spPrM = el.xml.match(/<p:spPr\b[^>]*>([\s\S]*?)<\/p:spPr>/i);
         const spPrInner = spPrM ? spPrM[1] : "";
         const fillM = spPrInner.match(/<a:solidFill\b[^>]*>([\s\S]*?)<\/a:solidFill>/i);
-        const bgColor = resolveColorFromXml(fillM ? fillM[1] : "", themeColors);
+        const bgColor = safeColor(resolveColorFromXml(fillM ? fillM[1] : "", themeColors));
         const lnM = spPrInner.match(/<a:ln\b[^>]*>([\s\S]*?)<\/a:ln>/i);
-        const borderColor = lnM
-          ? resolveColorFromXml(lnM[1], themeColors)
-          : null;
+        const borderColor = lnM ? safeColor(resolveColorFromXml(lnM[1], themeColors)) : null;
         const isRoundRect = /prst=["']roundRect["']/i.test(spPrInner);
         const isEllipse = /prst=["']ellipse["']/i.test(spPrInner);
 
@@ -556,6 +582,7 @@ export async function renderPptxOoxml(filePath) {
     width: canvasW,
     height: canvasH,
     slideCount: slides.length,
+    truncated: slidePaths.length > MAX_SLIDES,
     slides,
   };
 }

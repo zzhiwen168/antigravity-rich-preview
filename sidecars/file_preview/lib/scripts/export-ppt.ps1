@@ -7,12 +7,24 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-$hadPpt = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue).Count -gt 0
+$prePids = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $ppt = $null
 $pres = $null
 
 try {
   $ppt = New-Object -ComObject PowerPoint.Application
+
+  # Security hardening: force-disable VBA/macros BEFORE opening any untrusted file (msoAutomationSecurityForceDisable = 3)
+  try {
+    $ppt.AutomationSecurity = 3
+  } catch {
+    throw "Failed to enforce PowerPoint AutomationSecurity=3 (macros disabled); aborting conversion."
+  }
+  if ([int]$ppt.AutomationSecurity -ne 3) {
+    throw "PowerPoint AutomationSecurity could not be locked to ForceDisable (3); aborting conversion."
+  }
+  try { $ppt.DisplayAlerts = 1 } catch {}
+
   # Open(FileName, ReadOnly=msoTrue(-1), Untitled=msoFalse(0), WithWindow=msoFalse(0))
   $pres = $ppt.Presentations.Open($InputPath, -1, 0, 0)
 
@@ -28,43 +40,47 @@ try {
   $count = $pres.Slides.Count
   for ($i = 1; $i -le $count; $i++) {
     $slide = $pres.Slides.Item($i)
-    $fileName = ("slide_{0:D3}.png" -f $i)
-    $outPng = Join-Path $OutputDir $fileName
-    $slide.Export($outPng, "PNG", $exportW, $exportH)
-
-    $title = ""
     try {
-      if ($slide.Shapes.HasTitle -eq -1) {
-        $title = [string]$slide.Shapes.Title.TextFrame.TextRange.Text
-      }
-    } catch {}
+      $fileName = ("slide_{0:D3}.png" -f $i)
+      $outPng = Join-Path $OutputDir $fileName
+      $slide.Export($outPng, "PNG", $exportW, $exportH)
 
-    $notes = ""
-    try {
-      foreach ($sh in $slide.NotesPage.Shapes) {
-        if ($sh.PlaceholderFormat.Type -eq 2 -and $sh.HasTextFrame -eq -1) {
-          $t = [string]$sh.TextFrame.TextRange.Text
-          if ($t) { $notes = $t; break }
+      $title = ""
+      try {
+        if ($slide.Shapes.HasTitle -eq -1) {
+          $title = [string]$slide.Shapes.Title.TextFrame.TextRange.Text
         }
-      }
-    } catch {}
+      } catch {}
 
-    $texts = New-Object System.Collections.Generic.List[string]
-    try {
-      foreach ($sh in $slide.Shapes) {
-        if ($sh.HasTextFrame -eq -1 -and $sh.TextFrame.HasText -eq -1) {
-          $txt = [string]$sh.TextFrame.TextRange.Text
-          if ($txt) { $texts.Add($txt.Trim()) }
+      $notes = ""
+      try {
+        foreach ($sh in $slide.NotesPage.Shapes) {
+          if ($sh.PlaceholderFormat.Type -eq 2 -and $sh.HasTextFrame -eq -1) {
+            $t = [string]$sh.TextFrame.TextRange.Text
+            if ($t) { $notes = $t; break }
+          }
         }
-      }
-    } catch {}
+      } catch {}
 
-    $slides += [ordered]@{
-      index = $i
-      file = $fileName
-      title = ($title -replace "[\r\n]+", " ").Trim()
-      notes = ($notes -replace "\r\n?", "`n").Trim()
-      searchText = (($texts -join " ") -replace "\s+", " ").Trim()
+      $texts = New-Object System.Collections.Generic.List[string]
+      try {
+        foreach ($sh in $slide.Shapes) {
+          if ($sh.HasTextFrame -eq -1 -and $sh.TextFrame.HasText -eq -1) {
+            $txt = [string]$sh.TextFrame.TextRange.Text
+            if ($txt) { $texts.Add($txt.Trim()) }
+          }
+        }
+      } catch {}
+
+      $slides += [ordered]@{
+        index = $i
+        file = $fileName
+        title = ($title -replace "[\r\n]+", " ").Trim()
+        notes = ($notes -replace "\r\n?", "`n").Trim()
+        searchText = (($texts -join " ") -replace "\s+", " ").Trim()
+      }
+    } finally {
+      try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($slide) } catch {}
     }
   }
 
@@ -86,8 +102,14 @@ try {
     try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($pres) } catch {}
   }
   if ($ppt -ne $null) {
-    if (-not $hadPpt) {
-      try { $ppt.Quit() } catch {}
+    # Only quit PowerPoint if we spawned the process AND no other presentation is currently open
+    $newPids = @(Get-Process -Name POWERPNT -ErrorAction SilentlyContinue | Where-Object { $prePids -notcontains $_.Id })
+    if ($prePids.Count -eq 0 -and $newPids.Count -gt 0) {
+      $remaining = 0
+      try { $remaining = [int]$ppt.Presentations.Count } catch { $remaining = 0 }
+      if ($remaining -eq 0) {
+        try { $ppt.Quit() } catch {}
+      }
     }
     try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ppt) } catch {}
   }

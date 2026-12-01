@@ -9,9 +9,15 @@ import {
   getDataPaths,
   mergeWorkspaceRoots,
   normalizeFilePath,
+  pruneMcpBlobs,
   saveUploadedFile,
   setActiveFile,
 } from "../sidecars/file_preview/lib/shared-state.mjs";
+import {
+  assertReadablePreviewFile,
+  isBlockedExecutable,
+  isSensitivePath,
+} from "../sidecars/file_preview/lib/path-auth.mjs";
 import { classifyFile, scanWorkspaces } from "../sidecars/file_preview/lib/file-scanner.mjs";
 import {
   convertOfficeToPdf,
@@ -29,6 +35,12 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.3.0";
+
+const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
+const MAX_INLINE_SLIDE_RAW_BYTES = 600 * 1024; // ~800 KB base64 -> safely below 1 MiB host CallToolResult limit
+const MAX_INLINE_HTML_BYTES = 750 * 1024;
+const MAX_LRU_ITEMS = 24;
 
 const CLAIMED_EXTENSIONS = [
   ".html",
@@ -39,7 +51,6 @@ const CLAIMED_EXTENSIONS = [
   ".doc",
   ".rtf",
   ".xlsx",
-  ".xls",
   ".xlsm",
   ".csv",
   ".tsv",
@@ -63,7 +74,7 @@ const VIEWER_RESOURCE_META = {
 
 const SERVER_INFO = {
   name: "rich-preview",
-  version: "1.1.0",
+  version: VERSION,
 };
 
 const TOOLS = [
@@ -189,8 +200,8 @@ const TOOLS = [
   },
   {
     name: "app_get_pdf_chunk",
-    title: "Get Cached PDF Chunk",
-    description: "App-only: read a base64 chunk of a cached PDF file.",
+    title: "Get Cached Binary/PDF Chunk",
+    description: "App-only: read a base64 chunk of a cached PDF or large slide PNG file.",
     inputSchema: {
       type: "object",
       properties: {
@@ -235,32 +246,71 @@ const TOOLS = [
   },
 ];
 
-// In-memory lookup maps for app-only chunked/paged fetches
-const blobFilesByKey = new Map(); // cacheKey -> { filePath, filename, ext }
-const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, ooxmlSlides? }
-const pdfFilesByKey = new Map(); // cacheKey -> pdfPath
+// Bounded LRU in-memory lookup maps for app-only chunked/paged fetches
+const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, ext }
+const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, slides? }
+const pdfFilesByKey = new Map(); // cacheKey -> filePath (PDF or oversized PNG slide)
 
-function ensureHashFile(filename, base64, existingCacheKey) {
-  if (existingCacheKey && blobFilesByKey.has(existingCacheKey)) {
-    const found = blobFilesByKey.get(existingCacheKey);
-    if (fs.existsSync(found.filePath)) return { cacheKey: existingCacheKey, ...found };
+function lruSet(map, key, value, maxEntries = MAX_LRU_ITEMS) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
   }
+}
+
+function lruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function decodeBoundedBase64(base64, maxBytes = MAX_MCP_INPUT_BYTES) {
   if (!base64 || typeof base64 !== "string") {
     throw new Error("Missing file bytes.");
   }
+  const estimatedBytes = Math.floor((base64.length * 3) / 4);
+  if (estimatedBytes > maxBytes) {
+    throw new Error(
+      `文件体积超过 MCP 视图 ${Math.round(maxBytes / 1024 / 1024)} MB 上限，请在 Rich File Preview 侧边栏面板中打开。`
+    );
+  }
   const buf = Buffer.from(base64, "base64");
-  const ext = path.extname(filename || "").toLowerCase() || ".bin";
+  if (buf.length > maxBytes) {
+    throw new Error(
+      `文件体积超过 MCP 视图 ${Math.round(maxBytes / 1024 / 1024)} MB 上限，请在 Rich File Preview 侧边栏面板中打开。`
+    );
+  }
+  return buf;
+}
+
+function ensureHashFile(filename, base64, existingCacheKey) {
+  if (existingCacheKey) {
+    const found = lruGet(blobFilesByKey, existingCacheKey);
+    if (found && fs.existsSync(found.filePath)) {
+      return { cacheKey: existingCacheKey, ...found };
+    }
+  }
+  const buf = decodeBoundedBase64(base64, MAX_MCP_INPUT_BYTES);
+  const rawExt = path.extname(String(filename || "")).toLowerCase();
+  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
   const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 24);
+  // Key by both content hash AND extension so identical bytes with different extensions never collide
+  const cacheKey = `${hash}:${ext}`;
   const { cacheDir } = getDataPaths();
   const blobsDir = path.join(cacheDir, "mcp_blobs");
   fs.mkdirSync(blobsDir, { recursive: true });
   const filePath = path.join(blobsDir, `${hash}${ext}`);
   if (!fs.existsSync(filePath)) {
     fs.writeFileSync(filePath, buf);
+    pruneMcpBlobs();
   }
   const entry = { filePath, filename: path.basename(filename || `file${ext}`), ext };
-  blobFilesByKey.set(hash, entry);
-  return { cacheKey: hash, ...entry };
+  lruSet(blobFilesByKey, cacheKey, entry);
+  return { cacheKey, ...entry };
 }
 
 function sendMessage(msg) {
@@ -302,25 +352,34 @@ async function handleToolCall(name, args = {}) {
 
   if (name === "preview_file") {
     const absPath = normalizeFilePath(args.path || "");
-    if (!absPath || !fs.existsSync(absPath)) {
+    if (!absPath) {
       return errResult(`File not found: ${args.path || "(empty)"}`);
     }
-    const st = fs.statSync(absPath);
-    if (!st.isFile()) {
-      return errResult(`Path is not a file: ${absPath}`);
+    let realPath;
+    try {
+      const checked = assertReadablePreviewFile(absPath, { allowOutsideRoots: true });
+      realPath = checked.realPath;
+    } catch (err) {
+      return errResult(err instanceof Error ? err.message : String(err));
     }
-    const workspaceRoot = args.workspaceRoot || path.dirname(absPath);
-    const state = setActiveFile(absPath, {
-      mode: args.mode || "auto",
-      workspaceRoot,
-    });
-    const category = classifyFile(absPath);
+    const workspaceRoot = args.workspaceRoot || path.dirname(realPath);
+    let state;
+    try {
+      state = setActiveFile(realPath, {
+        mode: args.mode || "auto",
+        workspaceRoot,
+        throwOnError: true,
+      });
+    } catch (err) {
+      return errResult(`Failed to update Rich File Preview state: ${err instanceof Error ? err.message : err}`);
+    }
+    const category = classifyFile(realPath);
     return {
       content: [
         {
           type: "text",
           text:
-            `Loaded into Rich File Preview side pane (seq=${state.seq}, type=${category}): ${absPath}\n` +
+            `Loaded into Rich File Preview side pane (seq=${state.seq}, type=${category}): ${realPath}\n` +
             `Surface this clickable pill to open/focus the side pane if not already visible:\n` +
             `[File Preview](sidecar://rich-preview/file_preview/)`,
         },
@@ -332,6 +391,9 @@ async function handleToolCall(name, args = {}) {
     const root = normalizeFilePath(args.root || "");
     if (!root || !fs.existsSync(root)) {
       return errResult(`Directory not found: ${args.root || "(empty)"}`);
+    }
+    if (isSensitivePath(root)) {
+      return errResult("安全策略拒绝扫描敏感凭证目录。");
     }
     mergeWorkspaceRoots([root]);
     const files = scanWorkspaces([root], {
@@ -356,8 +418,10 @@ async function handleToolCall(name, args = {}) {
     if (mode === "fast" && ext === ".pptx") {
       const fast = await renderPptxOoxml(filePath);
       const sessKey = `${cacheKey}:ooxml`;
-      pptSessions.set(sessKey, { kind: "ppt-ooxml", slides: fast.slides });
+      lruSet(pptSessions, sessKey, { kind: "ppt-ooxml", slides: fast.slides });
       const slidesMeta = fast.slides.map(({ index, title, notes }) => ({ index, title, notes }));
+      const firstHtml = fast.slides[0]?.html || "";
+      const inlineFirst = Buffer.byteLength(firstHtml, "utf8") <= MAX_INLINE_HTML_BYTES ? firstHtml : "";
       return okStructured(`Rendered ${fast.slideCount} slides via OOXML.`, {
         ok: true,
         kind: "ppt-ooxml",
@@ -370,7 +434,7 @@ async function handleToolCall(name, args = {}) {
         height: fast.height,
         slideCount: fast.slideCount,
         slides: slidesMeta,
-        firstSlideHtml: fast.slides[0]?.html || "",
+        firstSlideHtml: inlineFirst,
       });
     }
 
@@ -379,12 +443,16 @@ async function handleToolCall(name, args = {}) {
       try {
         const { cacheDir, manifest, fromCache } = await convertPptWithOfficeCom(filePath);
         const sessKey = `${cacheKey}:office`;
-        pptSessions.set(sessKey, { kind: "ppt-images", cacheDir, manifest });
+        lruSet(pptSessions, sessKey, { kind: "ppt-images", cacheDir, manifest });
         let firstSlideDataUri = null;
         if (manifest.slides?.length > 0) {
           const p = path.join(cacheDir, manifest.slides[0].file);
           if (fs.existsSync(p)) {
-            firstSlideDataUri = `data:image/png;base64,${fs.readFileSync(p).toString("base64")}`;
+            const pSt = fs.statSync(p);
+            if (pSt.size <= MAX_INLINE_SLIDE_RAW_BYTES) {
+              const pngBuf = await fs.promises.readFile(p);
+              firstSlideDataUri = `data:image/png;base64,${pngBuf.toString("base64")}`;
+            }
           }
         }
         return okStructured(`Rendered ${manifest.slideCount} slides via PowerPoint COM.`, {
@@ -411,7 +479,7 @@ async function handleToolCall(name, args = {}) {
       try {
         const { pdfPath, engine, fromCache } = await convertOfficeToPdf(filePath, "ppt");
         const pdfKey = `${cacheKey}:ppt_pdf`;
-        pdfFilesByKey.set(pdfKey, pdfPath);
+        lruSet(pdfFilesByKey, pdfKey, pdfPath);
         const totalBytes = fs.statSync(pdfPath).size;
         return okStructured("Converted presentation to PDF via LibreOffice.", {
           ok: true,
@@ -433,8 +501,10 @@ async function handleToolCall(name, args = {}) {
     if (ext === ".pptx") {
       const fast = await renderPptxOoxml(filePath);
       const sessKey = `${cacheKey}:ooxml`;
-      pptSessions.set(sessKey, { kind: "ppt-ooxml", slides: fast.slides });
+      lruSet(pptSessions, sessKey, { kind: "ppt-ooxml", slides: fast.slides });
       const slidesMeta = fast.slides.map(({ index, title, notes }) => ({ index, title, notes }));
+      const firstHtml = fast.slides[0]?.html || "";
+      const inlineFirst = Buffer.byteLength(firstHtml, "utf8") <= MAX_INLINE_HTML_BYTES ? firstHtml : "";
       return okStructured(`Fallback OOXML rendered ${fast.slideCount} slides.`, {
         ok: true,
         kind: "ppt-ooxml",
@@ -447,7 +517,7 @@ async function handleToolCall(name, args = {}) {
         height: fast.height,
         slideCount: fast.slideCount,
         slides: slidesMeta,
-        firstSlideHtml: fast.slides[0]?.html || "",
+        firstSlideHtml: inlineFirst,
         fallbackNotice: officeErr
           ? `Office 高保真渲染未成功（${officeErr}），已自动切换内置极速 OOXML 渲染。`
           : undefined,
@@ -460,21 +530,40 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "app_get_ppt_slide") {
-    const sess = pptSessions.get(args.cacheKey);
+    const sess = lruGet(pptSessions, args.cacheKey);
     const index = Number(args.index || 1);
     if (!sess) return errResult("幻灯片会话已过期，请刷新重试。");
+    if (!Number.isInteger(index) || index < 1) {
+      return errResult(`无效的幻灯片页码：${args.index}`);
+    }
     if (sess.kind === "ppt-ooxml") {
       const slide = sess.slides[index - 1];
       if (!slide) return errResult(`未找到第 ${index} 页幻灯片。`);
       return okStructured(`Slide ${index}`, { ok: true, index, html: slide.html });
     }
     const meta = sess.manifest.slides?.find((s) => s.index === index);
-    if (!meta || !/^slide_\d{3}\.png$/.test(meta.file)) {
+    if (!meta || !/^slide_\d{3,}\.png$/.test(meta.file)) {
       return errResult(`未找到第 ${index} 页幻灯片。`);
     }
     const imgPath = path.join(sess.cacheDir, meta.file);
     if (!fs.existsSync(imgPath)) return errResult(`第 ${index} 页缓存图片缺失。`);
-    const dataUri = `data:image/png;base64,${fs.readFileSync(imgPath).toString("base64")}`;
+    const imgSt = fs.statSync(imgPath);
+    if (imgSt.size > MAX_INLINE_SLIDE_RAW_BYTES) {
+      // Safely stream oversized slide images via app_get_pdf_chunk without exceeding 1 MiB MCP tool cap
+      const blobKey = `${args.cacheKey}:slide:${index}`;
+      lruSet(pdfFilesByKey, blobKey, imgPath);
+      return okStructured(`Slide ${index} PNG (chunked)`, {
+        ok: true,
+        index,
+        chunked: true,
+        blobKey,
+        mime: "image/png",
+        totalBytes: imgSt.size,
+        chunkSize: 524288,
+      });
+    }
+    const pngBuf = await fs.promises.readFile(imgPath);
+    const dataUri = `data:image/png;base64,${pngBuf.toString("base64")}`;
     return okStructured(`Slide ${index} PNG`, { ok: true, index, dataUri });
   }
 
@@ -482,7 +571,7 @@ async function handleToolCall(name, args = {}) {
     const { cacheKey, filePath } = ensureHashFile(args.filename, args.base64, args.cacheKey);
     const { pdfPath, engine, fromCache } = await convertOfficeToPdf(filePath, "word");
     const pdfKey = `${cacheKey}:word_pdf`;
-    pdfFilesByKey.set(pdfKey, pdfPath);
+    lruSet(pdfFilesByKey, pdfKey, pdfPath);
     const totalBytes = fs.statSync(pdfPath).size;
     return okStructured(`Converted Word document to PDF (${totalBytes} bytes).`, {
       ok: true,
@@ -495,36 +584,43 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "app_get_pdf_chunk") {
-    const pdfPath = pdfFilesByKey.get(args.cacheKey);
+    const pdfPath = lruGet(pdfFilesByKey, args.cacheKey);
     if (!pdfPath || !fs.existsSync(pdfPath)) {
-      return errResult("PDF 缓存不存在，请重新加载。");
+      return errResult("缓存文件不存在或已过期，请重新加载。");
     }
     const st = fs.statSync(pdfPath);
-    const offset = Math.max(0, Number(args.offset || 0));
-    const reqLen = Math.max(1, Math.min(600000, Number(args.length || 524288)));
+    const offset = Number(args.offset ?? 0);
+    const reqLenRaw = Number(args.length ?? 524288);
+    if (!Number.isInteger(offset) || offset < 0 || !Number.isFinite(reqLenRaw) || reqLenRaw <= 0) {
+      return errResult("无效的分块读取参数。");
+    }
+    const reqLen = Math.max(1, Math.min(600000, Math.floor(reqLenRaw)));
     const actualLen = Math.max(0, Math.min(reqLen, st.size - offset));
     const buf = Buffer.alloc(actualLen);
-    const fd = fs.openSync(pdfPath, "r");
-    try {
-      fs.readSync(fd, buf, 0, actualLen, offset);
-    } finally {
-      fs.closeSync(fd);
+    let bytesRead = 0;
+    if (actualLen > 0) {
+      const fd = fs.openSync(pdfPath, "r");
+      try {
+        bytesRead = fs.readSync(fd, buf, 0, actualLen, offset);
+      } finally {
+        fs.closeSync(fd);
+      }
     }
-    return okStructured(`PDF chunk ${offset}+${actualLen}`, {
+    return okStructured(`Chunk ${offset}+${bytesRead}`, {
       ok: true,
       offset,
-      length: actualLen,
+      length: bytesRead,
       totalBytes: st.size,
-      base64: buf.toString("base64"),
+      base64: buf.subarray(0, bytesRead).toString("base64"),
     });
   }
 
   if (name === "app_render_excel_bytes") {
     const { cacheKey, filePath } = ensureHashFile(args.filename, args.base64, args.cacheKey);
-    const data = renderSpreadsheet(filePath, {
+    const data = await renderSpreadsheet(filePath, {
       sheet: args.sheet,
       page: args.page || 0,
-      pageSize: args.pageSize || 250,
+      pageSize: args.pageSize || 50,
     });
     return okStructured(`Parsed sheet ${data.activeSheet} (${data.totalRows}x${data.totalCols}).`, {
       ok: true,
@@ -534,9 +630,13 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "app_open_in_sidecar") {
-    const buf = Buffer.from(args.base64 || "", "base64");
-    const saved = saveUploadedFile(args.filename || "preview.html", buf);
-    const st = setActiveFile(saved, { mode: "auto" });
+    const filename = path.basename(String(args.filename || "preview.html"));
+    if (isBlockedExecutable(filename) || isSensitivePath(filename)) {
+      return errResult("安全策略拒绝向侧边栏推送可执行程序或敏感凭证文件。");
+    }
+    const buf = decodeBoundedBase64(args.base64, MAX_MCP_INPUT_BYTES);
+    const saved = saveUploadedFile(filename, buf);
+    const st = setActiveFile(saved, { mode: "auto", throwOnError: true });
     return okStructured(`Pushed to Sidecar panel (seq=${st.seq}).`, {
       ok: true,
       seq: st.seq,

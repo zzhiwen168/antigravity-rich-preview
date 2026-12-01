@@ -6,6 +6,9 @@ import crypto from "node:crypto";
 const MAX_RECENT = 30;
 const MAX_CACHE_ENTRIES = 60;
 const MAX_UPLOADS = 25;
+const MAX_UPLOADS_BYTES = 200 * 1024 * 1024;
+const MAX_BLOBS = 40;
+const MAX_BLOBS_BYTES = 120 * 1024 * 1024;
 
 let resolvedPaths = null;
 
@@ -14,9 +17,10 @@ function tryPrepareDir(baseDir) {
     fs.mkdirSync(baseDir, { recursive: true });
     const cacheDir = path.join(baseDir, "cache");
     const uploadsDir = path.join(baseDir, "uploads");
+    const locksDir = path.join(baseDir, "locks");
     fs.mkdirSync(cacheDir, { recursive: true });
     fs.mkdirSync(uploadsDir, { recursive: true });
-    // Verify actual write permission
+    fs.mkdirSync(locksDir, { recursive: true });
     const probe = path.join(baseDir, `.probe_${process.pid}_${Date.now()}`);
     fs.writeFileSync(probe, "1", "utf8");
     fs.unlinkSync(probe);
@@ -24,6 +28,7 @@ function tryPrepareDir(baseDir) {
       dataDir: baseDir,
       cacheDir,
       uploadsDir,
+      locksDir,
       stateFile: path.join(baseDir, "state.json"),
     };
   } catch {
@@ -46,12 +51,12 @@ export function getDataPaths() {
       return resolvedPaths;
     }
   }
-  // Last-resort in-memory paths (should never be reached if temp dir works)
   const fallback = path.join(os.tmpdir(), "antigravity-rich-preview");
   resolvedPaths = {
     dataDir: fallback,
     cacheDir: path.join(fallback, "cache"),
     uploadsDir: path.join(fallback, "uploads"),
+    locksDir: path.join(fallback, "locks"),
     stateFile: path.join(fallback, "state.json"),
   };
   return resolvedPaths;
@@ -82,6 +87,114 @@ export function normalizeFilePath(input) {
   return path.resolve(p);
 }
 
+// Synchronous short cross-process lock for state.json read-modify-write
+function sleepSync(ms) {
+  const arr = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(arr, 0, 0, ms);
+}
+
+export function withSyncFileLock(lockName, fn, options = {}) {
+  const { locksDir } = getDataPaths();
+  fs.mkdirSync(locksDir, { recursive: true });
+  const lockPath = path.join(locksDir, `${lockName}.lock`);
+  const timeoutMs = options.timeoutMs ?? 5000;
+  const staleMs = options.staleMs ?? 15000;
+  const deadline = Date.now() + timeoutMs;
+
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code === "EEXIST") {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        sleepSync(20);
+        continue;
+      }
+      break;
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export async function withAsyncFileLock(lockName, fn, options = {}) {
+  const { locksDir } = getDataPaths();
+  fs.mkdirSync(locksDir, { recursive: true });
+  const lockPath = path.join(locksDir, `${lockName}.lock`);
+  const timeoutMs = options.timeoutMs ?? 90000;
+  const staleMs = options.staleMs ?? 120000;
+  const deadline = Date.now() + timeoutMs;
+
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code === "EEXIST") {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!acquired) {
+    throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function defaultState() {
   return {
     seq: 0,
@@ -95,8 +208,8 @@ export function defaultState() {
 
 export function readState() {
   const { stateFile } = getDataPaths();
+  if (!fs.existsSync(stateFile)) return defaultState();
   try {
-    if (!fs.existsSync(stateFile)) return defaultState();
     const raw = fs.readFileSync(stateFile, "utf8");
     const parsed = JSON.parse(raw);
     return {
@@ -105,101 +218,122 @@ export function readState() {
       workspaceRoots: Array.isArray(parsed.workspaceRoots) ? parsed.workspaceRoots : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles : [],
     };
-  } catch {
+  } catch (err) {
+    // Preserve corrupt state file for debugging instead of silently losing it
+    try {
+      fs.renameSync(stateFile, `${stateFile}.corrupt.${Date.now()}`);
+    } catch {
+      // ignore
+    }
     return defaultState();
   }
 }
 
-export function writeState(nextState) {
+export function writeState(nextState, { throwOnError = false } = {}) {
   const { stateFile } = getDataPaths();
+  const tmp = `${stateFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   try {
-    const tmp = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(nextState, null, 2), "utf8");
     fs.renameSync(tmp, stateFile);
-  } catch {
-    // non-fatal if storage temporarily read-only
+    return nextState;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    if (throwOnError) throw err;
+    return nextState;
   }
-  return nextState;
 }
 
 export function setActiveFile(filePath, options = {}) {
   const normalized = normalizeFilePath(filePath);
   if (!normalized) return readState();
-  const state = readState();
-  const mode = options.mode || "auto";
-  const ext = path.extname(normalized).toLowerCase();
-  const name = path.basename(normalized);
-  const now = new Date().toISOString();
+  return withSyncFileLock("state", () => {
+    const state = readState();
+    const mode = options.mode || "auto";
+    const ext = path.extname(normalized).toLowerCase();
+    const name = path.basename(normalized);
+    const now = new Date().toISOString();
 
-  const recent = [
-    { path: normalized, name, ext, openedAt: now },
-    ...state.recentFiles.filter(
-      (item) => item && item.path && item.path.toLowerCase() !== normalized.toLowerCase()
-    ),
-  ].slice(0, MAX_RECENT);
+    const recent = [
+      { path: normalized, name, ext, openedAt: now },
+      ...state.recentFiles.filter(
+        (item) => item && item.path && item.path.toLowerCase() !== normalized.toLowerCase()
+      ),
+    ].slice(0, MAX_RECENT);
 
-  let roots = state.workspaceRoots;
-  if (options.workspaceRoot) {
-    const normRoot = normalizeFilePath(options.workspaceRoot);
-    if (normRoot && !roots.some((r) => r.toLowerCase() === normRoot.toLowerCase())) {
-      roots = [normRoot, ...roots].slice(0, 12);
+    let roots = state.workspaceRoots;
+    if (options.workspaceRoot) {
+      const normRoot = normalizeFilePath(options.workspaceRoot);
+      if (normRoot && !roots.some((r) => r.toLowerCase() === normRoot.toLowerCase())) {
+        roots = [normRoot, ...roots].slice(0, 12);
+      }
     }
-  }
 
-  return writeState({
-    ...state,
-    seq: (Number(state.seq) || 0) + 1,
-    activeFile: normalized,
-    preferredMode: mode,
-    workspaceRoots: roots,
-    recentFiles: recent,
-    updatedAt: now,
+    return writeState(
+      {
+        ...state,
+        seq: (Number(state.seq) || 0) + 1,
+        activeFile: normalized,
+        preferredMode: mode,
+        workspaceRoots: roots,
+        recentFiles: recent,
+        updatedAt: now,
+      },
+      { throwOnError: Boolean(options.throwOnError) }
+    );
   });
 }
 
 export function recordRecentFile(filePath) {
   const normalized = normalizeFilePath(filePath);
   if (!normalized) return readState();
-  const state = readState();
-  const ext = path.extname(normalized).toLowerCase();
-  const name = path.basename(normalized);
-  const now = new Date().toISOString();
-  const recent = [
-    { path: normalized, name, ext, openedAt: now },
-    ...state.recentFiles.filter(
-      (item) => item && item.path && item.path.toLowerCase() !== normalized.toLowerCase()
-    ),
-  ].slice(0, MAX_RECENT);
-  return writeState({
-    ...state,
-    recentFiles: recent,
-    updatedAt: now,
+  return withSyncFileLock("state", () => {
+    const state = readState();
+    const ext = path.extname(normalized).toLowerCase();
+    const name = path.basename(normalized);
+    const now = new Date().toISOString();
+    const recent = [
+      { path: normalized, name, ext, openedAt: now },
+      ...state.recentFiles.filter(
+        (item) => item && item.path && item.path.toLowerCase() !== normalized.toLowerCase()
+      ),
+    ].slice(0, MAX_RECENT);
+    return writeState({
+      ...state,
+      recentFiles: recent,
+      updatedAt: now,
+    });
   });
 }
 
 export function mergeWorkspaceRoots(newRoots = []) {
-  const state = readState();
-  const existing = new Map();
-  for (const r of [...newRoots, ...state.workspaceRoots]) {
-    const norm = normalizeFilePath(r);
-    if (!norm) continue;
-    try {
-      if (fs.existsSync(norm) && fs.statSync(norm).isDirectory()) {
-        existing.set(norm.toLowerCase(), norm);
+  return withSyncFileLock("state", () => {
+    const state = readState();
+    const existing = new Map();
+    for (const r of [...newRoots, ...state.workspaceRoots]) {
+      const norm = normalizeFilePath(r);
+      if (!norm) continue;
+      try {
+        if (fs.existsSync(norm) && fs.statSync(norm).isDirectory()) {
+          existing.set(norm.toLowerCase(), norm);
+        }
+      } catch {
+        // ignore inaccessible roots
       }
-    } catch {
-      // ignore inaccessible roots
     }
-  }
-  const merged = Array.from(existing.values()).slice(0, 12);
-  const changed =
-    merged.length !== state.workspaceRoots.length ||
-    merged.some((v, i) => v !== state.workspaceRoots[i]);
-  if (!changed) return state;
-  return writeState({
-    ...state,
-    workspaceRoots: merged,
-    updatedAt: new Date().toISOString(),
+    const merged = Array.from(existing.values()).slice(0, 12);
+    const changed =
+      merged.length !== state.workspaceRoots.length ||
+      merged.some((v, i) => v !== state.workspaceRoots[i]);
+    if (!changed) return state;
+    return writeState({
+      ...state,
+      workspaceRoots: merged,
+      updatedAt: new Date().toISOString(),
+    });
   });
 }
 
@@ -211,36 +345,76 @@ export function saveUploadedFile(filename, buffer) {
   const stamp = crypto.randomBytes(4).toString("hex");
   const dest = path.join(uploadsDir, `${Date.now()}_${stamp}_${safeBase}`);
   fs.writeFileSync(dest, buffer);
-  pruneDirectory(uploadsDir, MAX_UPLOADS);
+  pruneDirectory(uploadsDir, MAX_UPLOADS, MAX_UPLOADS_BYTES);
   return dest;
+}
+
+export function pruneMcpBlobs() {
+  const { cacheDir } = getDataPaths();
+  const blobsDir = path.join(cacheDir, "mcp_blobs");
+  if (fs.existsSync(blobsDir)) {
+    pruneDirectory(blobsDir, MAX_BLOBS, MAX_BLOBS_BYTES);
+  }
 }
 
 export function pruneCache() {
   const { cacheDir } = getDataPaths();
-  pruneDirectory(cacheDir, MAX_CACHE_ENTRIES);
+  pruneDirectory(cacheDir, MAX_CACHE_ENTRIES, 400 * 1024 * 1024, new Set(["mcp_blobs"]));
+  pruneMcpBlobs();
 }
 
-function pruneDirectory(dirPath, maxEntries) {
+function getEntrySize(fullPath) {
   try {
-    const entries = fs.readdirSync(dirPath).map((name) => {
-      const full = path.join(dirPath, name);
-      try {
-        const st = fs.statSync(full);
-        return { full, mtimeMs: st.mtimeMs };
-      } catch {
-        return { full, mtimeMs: 0 };
+    const st = fs.statSync(fullPath);
+    if (st.isFile()) return st.size;
+    if (st.isDirectory()) {
+      let total = 0;
+      for (const name of fs.readdirSync(fullPath)) {
+        total += getEntrySize(path.join(fullPath, name));
       }
-    });
-    if (entries.length <= maxEntries) return;
-    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const stale of entries.slice(maxEntries)) {
-      try {
-        fs.rmSync(stale.full, { recursive: true, force: true });
-      } catch {
-        // ignore busy cache entry
-      }
+      return total;
     }
   } catch {
     // ignore
+  }
+  return 0;
+}
+
+function pruneDirectory(dirPath, maxEntries, maxBytes = Infinity, skipNames = new Set()) {
+  try {
+    const entries = fs
+      .readdirSync(dirPath)
+      .filter((name) => !skipNames.has(name) && !name.startsWith(".tmp_"))
+      .map((name) => {
+        const full = path.join(dirPath, name);
+        try {
+          const st = fs.statSync(full);
+          return { full, mtimeMs: st.mtimeMs, size: getEntrySize(full) };
+        } catch {
+          return { full, mtimeMs: 0, size: 0 };
+        }
+      });
+
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let totalBytes = 0;
+    const keepCount = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const overCount = i >= maxEntries;
+      const overBytes = totalBytes + e.size > maxBytes && i > 0;
+      if (overCount || overBytes) {
+        try {
+          fs.rmSync(e.full, { recursive: true, force: true });
+        } catch {
+          // ignore busy entry
+        }
+      } else {
+        totalBytes += e.size;
+        keepCount.push(e);
+      }
+    }
+    return keepCount.length;
+  } catch {
+    return 0;
   }
 }

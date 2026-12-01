@@ -53,7 +53,9 @@ const appState = {
   recentFiles: [],
   capabilities: null,
   // Format-specific state
+  loadGen: 0,
   htmlViewMode: "fill", // fill | deck | desktop | mobile | source
+  htmlAllowScripts: true,
   pptSlideIdx: 0,
   pptZoom: "fit", // fit | number
   pptShowThumbs: BOOT.viewMode === "sidebar",
@@ -67,6 +69,8 @@ const appState = {
   imgChecker: true,
   excelSheet: null,
   excelPage: 0,
+  excelPageSize: 50,
+  excelWrapCells: false,
   excelSearch: "",
   activeCleanup: null,
 };
@@ -80,8 +84,14 @@ async function rawFetch(url, options = {}) {
   return fn(url, options);
 }
 
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (BOOT.authToken) h["X-Rich-Preview-Token"] = BOOT.authToken;
+  return h;
+}
+
 async function apiGet(url) {
-  const res = await rawFetch(url, { method: "GET" });
+  const res = await rawFetch(url, { method: "GET", headers: authHeaders() });
   const text = await res.text();
   try {
     return JSON.parse(text);
@@ -93,7 +103,7 @@ async function apiGet(url) {
 async function apiPost(url, payload = {}) {
   const res = await rawFetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
   const text = await res.text();
@@ -215,7 +225,7 @@ function updateHeaderForFile(meta) {
 
 function renderEngineFooter(caps) {
   if (!caps) return;
-  const parts = ["HTML", "docx-preview", "SheetJS", "PDF.js"];
+  const parts = ["HTML", "docx-preview", "ExcelJS", "PDF.js"];
   if (caps.powerpointCom) parts.push("PowerPoint COM");
   if (caps.wordCom) parts.push("Word COM");
   if (caps.libreOfficePath) parts.push("LibreOffice");
@@ -368,6 +378,7 @@ async function openFile(filePath, opts = {}) {
   const target = (filePath || "").trim();
   if (!target) return;
 
+  const myGen = ++appState.loadGen;
   const isSameFile =
     appState.currentPath && appState.currentPath.toLowerCase() === target.toLowerCase();
   const mode = opts.mode || (isSameFile ? appState.currentMode : "auto");
@@ -394,8 +405,13 @@ async function openFile(filePath, opts = {}) {
       mode,
       sheet: opts.sheet ?? appState.excelSheet ?? undefined,
       page: opts.page ?? appState.excelPage ?? 0,
+      pageSize: opts.pageSize ?? appState.excelPageSize ?? 50,
+      inlineScripts: appState.htmlAllowScripts,
+      explicitUserPath: Boolean(opts.explicitUserPath),
       recordRecent: true,
     });
+
+    if (myGen !== appState.loadGen) return;
 
     if (!res.ok) {
       hideLoading();
@@ -420,17 +436,20 @@ async function openFile(filePath, opts = {}) {
     els.errorView.classList.add("hidden");
     els.viewerMount.classList.remove("hidden");
 
-    await renderCurrentContent(isSameFile);
+    await renderCurrentContent(isSameFile, myGen);
+    if (myGen !== appState.loadGen) return;
     hideLoading();
     refreshFileLists();
   } catch (err) {
+    if (myGen !== appState.loadGen) return;
     hideLoading();
     showError(err instanceof Error ? err.message : String(err));
   }
 }
 
-async function renderCurrentContent(isRefresh = false) {
+async function renderCurrentContent(isRefresh = false, myGen = appState.loadGen) {
   clearActiveViewer();
+  if (myGen !== appState.loadGen) return;
   const data = appState.currentData;
   const meta = appState.currentMeta;
   if (!data || !meta) return;
@@ -441,13 +460,13 @@ async function renderCurrentContent(isRefresh = false) {
       break;
     case "ppt-images":
     case "ppt-ooxml":
-      renderPptViewer(data, meta);
+      renderPptViewer(data, meta, myGen);
       break;
     case "docx":
-      await renderDocxViewer(data, meta);
+      await renderDocxViewer(data, meta, myGen);
       break;
     case "pdf":
-      await renderPdfViewer(data, meta);
+      await renderPdfViewer(data, meta, myGen);
       break;
     case "excel":
       renderExcelViewer(data, meta);
@@ -470,6 +489,9 @@ async function renderCurrentContent(isRefresh = false) {
 // =========================================================================
 
 function renderHtmlViewer(data, meta, isRefresh) {
+  // Always clean up previous iframe and ResizeObserver before re-rendering
+  clearActiveViewer();
+
   if (!isRefresh) {
     const stageW = els.stage.clientWidth || 500;
     appState.htmlViewMode = data.isPresentation && stageW < 920 ? "deck" : "fill";
@@ -487,15 +509,22 @@ function renderHtmlViewer(data, meta, isRefresh) {
         <button class="tb-btn ${m === "source" ? "active" : ""}" data-hm="source">源码</button>
       </div>
       <div class="subtoolbar-spacer"></div>
-      <span class="tb-label">${data.isPresentation ? "检测到网页演示文稿 · " : ""}${
-        data.inlinedAssets > 0 ? `已内联 ${data.inlinedAssets} 个本地资源` : formatBytes(meta.size)
-      }</span>
+      <div class="subtoolbar-group">
+        <button class="tb-btn ${appState.htmlAllowScripts ? "active" : ""}" id="btnHtmlJsToggle" title="切换隔离沙箱内是否允许执行页面脚本（始终与宿主不同源隔离）">JS: ${appState.htmlAllowScripts ? "开" : "关"}</button>
+        <span class="tb-label">${data.isPresentation ? "检测到网页演示文稿 · " : ""}${
+          data.inlinedAssets > 0 ? `已内联 ${data.inlinedAssets} 个本地资源` : formatBytes(meta.size)
+        }</span>
+      </div>
     `;
     els.subToolbar.querySelectorAll("[data-hm]").forEach((btn) => {
       btn.addEventListener("click", () => {
         appState.htmlViewMode = btn.dataset.hm;
         renderHtmlViewer(data, meta, true);
       });
+    });
+    document.getElementById("btnHtmlJsToggle")?.addEventListener("click", () => {
+      appState.htmlAllowScripts = !appState.htmlAllowScripts;
+      renderHtmlViewer(data, meta, true);
     });
   };
 
@@ -520,9 +549,11 @@ function renderHtmlViewer(data, meta, isRefresh) {
 
   const iframe = document.createElement("iframe");
   iframe.className = "html-iframe";
+  // Security hardening: NEVER combine allow-scripts with allow-same-origin!
+  // Opaque null origin prevents untrusted HTML from accessing window.parent or Sidecar /api/*.
   iframe.setAttribute(
     "sandbox",
-    "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+    appState.htmlAllowScripts ? "allow-scripts allow-forms allow-downloads" : ""
   );
   iframe.setAttribute("allowfullscreen", "true");
   iframe.srcdoc = data.html;
@@ -579,7 +610,7 @@ function renderHtmlViewer(data, meta, isRefresh) {
 // 2. PowerPoint Viewer (Office COM PNGs + Pure-JS OOXML Unified Player)
 // =========================================================================
 
-function renderPptViewer(data, meta) {
+function renderPptViewer(data, meta, myGen = appState.loadGen) {
   const slides = data.slides || [];
   const total = slides.length;
   if (total === 0) {
@@ -589,8 +620,19 @@ function renderPptViewer(data, meta) {
   if (appState.pptSlideIdx >= total) appState.pptSlideIdx = total - 1;
   if (appState.pptSlideIdx < 0) appState.pptSlideIdx = 0;
 
+  const slideCacheKey = (index) => `${meta.path.toLowerCase()}|${meta.mtimeMs}|${index}`;
+  const putSlideCache = (index, uri) => {
+    const k = slideCacheKey(index);
+    if (appState.pptImageCache.has(k)) appState.pptImageCache.delete(k);
+    appState.pptImageCache.set(k, uri);
+    while (appState.pptImageCache.size > 30) {
+      const oldest = appState.pptImageCache.keys().next().value;
+      appState.pptImageCache.delete(oldest);
+    }
+  };
+
   if (data.kind === "ppt-images" && data.firstSlideDataUri) {
-    appState.pptImageCache.set(1, data.firstSlideDataUri);
+    putSlideCache(1, data.firstSlideDataUri);
   }
 
   const isOffice = data.kind === "ppt-images";
@@ -623,10 +665,11 @@ function renderPptViewer(data, meta) {
   els.viewerMount.appendChild(layout);
 
   async function fetchSlideImg(index) {
-    if (appState.pptImageCache.has(index)) return appState.pptImageCache.get(index);
+    const k = slideCacheKey(index);
+    if (appState.pptImageCache.has(k)) return appState.pptImageCache.get(k);
     const res = await apiPost("/api/ppt-slide", { path: meta.path, index });
     if (!res.ok) throw new Error(res.error || `加载第 ${index} 页失败`);
-    appState.pptImageCache.set(index, res.dataUri);
+    putSlideCache(index, res.dataUri);
     return res.dataUri;
   }
 
@@ -753,12 +796,14 @@ function renderPptViewer(data, meta) {
       return;
     }
     for (let i = 0; i < Math.min(slides.length, 30); i++) {
+      if (myGen !== appState.loadGen) return;
       const el = thumbsEl.children[i];
       if (!el) continue;
       const prev = el.querySelector(".ppt-thumb-preview");
       if (!prev || prev.dataset.loaded) continue;
       try {
         const uri = await fetchSlideImg(slides[i].index);
+        if (myGen !== appState.loadGen) return;
         prev.dataset.loaded = "1";
         prev.innerHTML = `<img src="${uri}" alt="Slide ${slides[i].index}" />`;
       } catch {
@@ -768,6 +813,7 @@ function renderPptViewer(data, meta) {
   }
 
   async function goTo(idx) {
+    if (myGen !== appState.loadGen) return;
     const clamped = Math.max(0, Math.min(total - 1, idx));
     appState.pptSlideIdx = clamped;
     const slide = slides[clamped];
@@ -789,13 +835,14 @@ function renderPptViewer(data, meta) {
     if (isOffice) {
       try {
         const uri = await fetchSlideImg(slide.index);
-        if (appState.pptSlideIdx !== clamped) return;
+        if (myGen !== appState.loadGen || appState.pptSlideIdx !== clamped) return;
         frameEl.innerHTML = `<img src="${uri}" alt="Slide ${slide.index}" />`;
         updateSlideLayout();
         // Prefetch adjacent slides
         if (clamped + 1 < total) fetchSlideImg(slides[clamped + 1].index).catch(() => {});
         if (clamped - 1 >= 0) fetchSlideImg(slides[clamped - 1].index).catch(() => {});
       } catch (err) {
+        if (myGen !== appState.loadGen) return;
         frameEl.innerHTML = `<div style="padding:24px;color:#ef4444;">${escapeHtml(err.message)}</div>`;
       }
     } else {
@@ -839,7 +886,7 @@ function renderPptViewer(data, meta) {
 // 3. Word DOCX Viewer (docx-preview with Auto-Fit Scaling for Narrow Side Panes)
 // =========================================================================
 
-async function renderDocxViewer(data, meta) {
+async function renderDocxViewer(data, meta, myGen = appState.loadGen) {
   const scroll = document.createElement("div");
   scroll.className = "docx-scroll";
   const outer = document.createElement("div");
@@ -864,6 +911,7 @@ async function renderDocxViewer(data, meta) {
     breakPages: true,
     useBase64URL: true,
   });
+  if (myGen !== appState.loadGen) return;
 
   const applyScale = () => {
     const pageEl = inner.querySelector("section.docx") || inner.firstElementChild;
@@ -939,8 +987,9 @@ async function renderDocxViewer(data, meta) {
 // 4. PDF Viewer (Bundled PDF.js — also renders Word/PPT Office->PDF views)
 // =========================================================================
 
-async function renderPdfViewer(data, meta) {
+async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
   const pdfjs = await ensurePdfJs();
+  if (myGen !== appState.loadGen) return;
   const bytes = base64ToUint8Array(data.base64);
 
   let pdfDoc;
@@ -949,6 +998,10 @@ async function renderPdfViewer(data, meta) {
   } catch {
     pdfDoc = await pdfjs.getDocument({ data: bytes, disableWorker: true }).promise;
   }
+  if (myGen !== appState.loadGen) {
+    pdfDoc.destroy?.();
+    return;
+  }
 
   const numPages = pdfDoc.numPages;
   const scroll = document.createElement("div");
@@ -956,13 +1009,54 @@ async function renderPdfViewer(data, meta) {
   els.viewerMount.appendChild(scroll);
 
   let cancelled = false;
+  let renderGen = 0;
+  let io = null;
+  let resizeTimer = null;
+  const activeTasks = new Set();
   const pageWraps = [];
+  const MAX_RENDERED_CANVASES = 24;
+
+  function cancelPendingRenders() {
+    if (io) {
+      io.disconnect();
+      io = null;
+    }
+    for (const task of activeTasks) {
+      try {
+        task.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    activeTasks.clear();
+  }
+
+  // Register cleanup BEFORE starting any page render so switching files mid-render never leaks pdfDoc/tasks!
+  const ro = new ResizeObserver(() => {
+    if (appState.pdfZoom !== "fit") return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!cancelled) renderAllPages();
+    }, 180);
+  });
+
+  appState.activeCleanup = () => {
+    cancelled = true;
+    renderGen++;
+    clearTimeout(resizeTimer);
+    cancelPendingRenders();
+    ro.disconnect();
+    pdfDoc.destroy?.();
+  };
 
   async function renderAllPages() {
+    const curGen = ++renderGen;
+    cancelPendingRenders();
     scroll.innerHTML = "";
     pageWraps.length = 0;
 
     const firstPage = await pdfDoc.getPage(1);
+    if (cancelled || curGen !== renderGen) return;
     const vp1 = firstPage.getViewport({ scale: 1 });
     const availW = Math.max(220, scroll.clientWidth - 28);
     const scale =
@@ -970,35 +1064,99 @@ async function renderPdfViewer(data, meta) {
         ? Math.min(2.0, availW / vp1.width)
         : appState.pdfZoom;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const estW = Math.round(vp1.width * scale);
+    const estH = Math.round(vp1.height * scale);
+
+    const renderedQueue = [];
+
+    const renderSinglePage = async (pageNum, wrap) => {
+      if (cancelled || curGen !== renderGen) return;
+      if (wrap.dataset.rendered === "1" || wrap.dataset.rendering === "1") return;
+      wrap.dataset.rendering = "1";
+      try {
+        const page = pageNum === 1 ? firstPage : await pdfDoc.getPage(pageNum);
+        if (cancelled || curGen !== renderGen) return;
+        const viewport = page.getViewport({ scale });
+        wrap.style.width = `${Math.round(viewport.width)}px`;
+        wrap.style.height = `${Math.round(viewport.height)}px`;
+
+        let canvas = wrap.querySelector("canvas");
+        if (!canvas) {
+          canvas = document.createElement("canvas");
+          wrap.insertBefore(canvas, wrap.firstChild);
+        }
+        canvas.width = Math.round(viewport.width * dpr);
+        canvas.height = Math.round(viewport.height * dpr);
+        canvas.style.width = `${Math.round(viewport.width)}px`;
+        canvas.style.height = `${Math.round(viewport.height)}px`;
+
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const task = page.render({ canvasContext: ctx, viewport });
+        activeTasks.add(task);
+        try {
+          await task.promise;
+        } finally {
+          activeTasks.delete(task);
+        }
+        if (cancelled || curGen !== renderGen) return;
+        wrap.dataset.rendered = "1";
+        renderedQueue.push(wrap);
+
+        // Recycle far off-screen canvases so multi-hundred-page PDFs stay memory bounded
+        while (renderedQueue.length > MAX_RENDERED_CANVASES) {
+          const oldest = renderedQueue.shift();
+          if (oldest && oldest !== wrap && oldest.dataset.visible !== "1") {
+            const oldCanvas = oldest.querySelector("canvas");
+            if (oldCanvas) {
+              oldCanvas.width = 0;
+              oldCanvas.height = 0;
+              oldCanvas.remove();
+            }
+            oldest.dataset.rendered = "0";
+          }
+        }
+      } catch (err) {
+        if (err && err.name !== "RenderingCancelledException") {
+          // ignore transient cancelled render errors
+        }
+      } finally {
+        wrap.dataset.rendering = "0";
+      }
+    };
 
     for (let i = 1; i <= numPages; i++) {
-      if (cancelled) return;
-      const page = i === 1 ? firstPage : await pdfDoc.getPage(i);
-      const viewport = page.getViewport({ scale });
       const wrap = document.createElement("div");
       wrap.className = "pdf-page-wrap";
-      wrap.style.width = `${Math.round(viewport.width)}px`;
-      wrap.style.height = `${Math.round(viewport.height)}px`;
-
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(viewport.width * dpr);
-      canvas.height = Math.round(viewport.height * dpr);
-      canvas.style.width = `${Math.round(viewport.width)}px`;
-      canvas.style.height = `${Math.round(viewport.height)}px`;
+      wrap.dataset.page = String(i);
+      wrap.dataset.rendered = "0";
+      wrap.style.width = `${estW}px`;
+      wrap.style.height = `${estH}px`;
 
       const badge = document.createElement("div");
       badge.className = "pdf-page-badge";
       badge.textContent = `${i} / ${numPages}`;
-
-      wrap.appendChild(canvas);
       wrap.appendChild(badge);
+
       scroll.appendChild(wrap);
       pageWraps.push(wrap);
-
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      await page.render({ canvasContext: ctx, viewport }).promise;
     }
+
+    io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const wrap = entry.target;
+          wrap.dataset.visible = entry.isIntersecting ? "1" : "0";
+          if (entry.isIntersecting) {
+            renderSinglePage(Number(wrap.dataset.page), wrap);
+          }
+        }
+      },
+      { root: scroll, rootMargin: "500px 0px" }
+    );
+    for (const w of pageWraps) io.observe(w);
+    // Immediately kick off page 1 for fast first paint
+    if (pageWraps[0]) renderSinglePage(1, pageWraps[0]);
   }
 
   const updateToolbar = () => {
@@ -1059,24 +1217,8 @@ async function renderPdfViewer(data, meta) {
   };
 
   updateToolbar();
-  await renderAllPages();
-
-  let resizeTimer = null;
-  const ro = new ResizeObserver(() => {
-    if (appState.pdfZoom !== "fit") return;
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (!cancelled) renderAllPages();
-    }, 180);
-  });
   ro.observe(scroll);
-
-  appState.activeCleanup = () => {
-    cancelled = true;
-    clearTimeout(resizeTimer);
-    ro.disconnect();
-    pdfDoc.destroy?.();
-  };
+  await renderAllPages();
 }
 
 // =========================================================================
@@ -1086,19 +1228,29 @@ async function renderPdfViewer(data, meta) {
 function renderExcelViewer(data, meta) {
   appState.excelSheet = data.activeSheet;
   appState.excelPage = data.page || 0;
+  const pageSize = data.pageSize || appState.excelPageSize || 50;
+  const rowCount = (data.rows || []).length;
+  const startRow = rowCount > 0 ? data.rows[0].rowNumber : 0;
+  const endRow = rowCount > 0 ? data.rows[rowCount - 1].rowNumber : 0;
 
   els.subToolbar.classList.remove("hidden");
   els.subToolbar.innerHTML = `
     <div class="subtoolbar-group">
-      <input id="excelSearchInput" class="tb-input" style="width:150px;" placeholder="搜索当前表单元格..." value="${escapeHtml(appState.excelSearch)}" />
+      <input id="excelSearchInput" class="tb-input" style="width:140px;" placeholder="筛选本页单元格..." value="${escapeHtml(appState.excelSearch)}" />
+      <button class="tb-btn ${appState.excelWrapCells ? "active" : ""}" id="xlWrapToggle" title="切换单行省略（推荐，排版整齐）或受限换行显示">${appState.excelWrapCells ? "已换行" : "单行紧凑"}</button>
     </div>
     <div class="subtoolbar-group">
-      <button class="tb-btn" id="xlPrevPage" ${data.page <= 0 ? "disabled" : ""}>上一页</button>
+      <button class="tb-btn" id="xlPrevPage" ${data.page <= 0 ? "disabled" : ""}>◀ 上页</button>
       <span class="tb-label">第 ${(data.page || 0) + 1} / ${data.totalPages || 1} 页</span>
-      <button class="tb-btn" id="xlNextPage" ${data.page + 1 >= data.totalPages ? "disabled" : ""}>下一页</button>
+      <button class="tb-btn" id="xlNextPage" ${data.page + 1 >= data.totalPages ? "disabled" : ""}>下页 ▶</button>
+      <select id="xlPageSize" class="tb-input" title="每页显示行数" style="width:74px;padding:0 4px;">
+        <option value="50" ${appState.excelPageSize === 50 ? "selected" : ""}>50行/页</option>
+        <option value="100" ${appState.excelPageSize === 100 ? "selected" : ""}>100行/页</option>
+        <option value="200" ${appState.excelPageSize === 200 ? "selected" : ""}>200行/页</option>
+      </select>
     </div>
     <div class="subtoolbar-spacer"></div>
-    <span class="tb-label">${data.totalRows} 行 × ${data.totalCols} 列</span>
+    <span class="tb-label">${rowCount > 0 ? `第 ${startRow}–${endRow} 行 · ` : ""}共 ${data.totalRows} 行 × ${data.totalCols} 列</span>
   `;
 
   const layout = document.createElement("div");
@@ -1108,12 +1260,14 @@ function renderExcelViewer(data, meta) {
   formulaBar.className = "excel-formula-bar";
   formulaBar.innerHTML = `
     <span id="xlCellRef" class="excel-cell-ref">A1</span>
-    <span id="xlFormulaText" class="excel-formula-text">点击单元格查看完整内容或公式</span>
+    <div id="xlFormulaText" class="excel-formula-text">点击任意单元格在此查看完整内容或公式（左右/上下滑动浏览全表）</div>
     <button id="xlCopyCell" class="tb-btn">复制</button>
   `;
 
   const gridScroll = document.createElement("div");
   gridScroll.className = "excel-grid-scroll";
+  const gridCanvas = document.createElement("div");
+  gridCanvas.className = "excel-grid-canvas";
 
   // Build merge lookup
   const mergeStart = new Map();
@@ -1132,17 +1286,21 @@ function renderExcelViewer(data, meta) {
   }
 
   const table = document.createElement("table");
-  table.className = "excel-table";
+  table.className = "excel-table" + (appState.excelWrapCells ? " wrap-cells" : "");
 
+  const rowHdrWidth = 50;
+  let totalWidth = rowHdrWidth;
   const colgroup = document.createElement("colgroup");
   const hdrCol = document.createElement("col");
-  hdrCol.style.width = "46px";
+  hdrCol.style.width = `${rowHdrWidth}px`;
   colgroup.appendChild(hdrCol);
   for (const w of data.colWidths || []) {
     const col = document.createElement("col");
     col.style.width = `${w}px`;
+    totalWidth += w;
     colgroup.appendChild(col);
   }
+  table.style.width = `${totalWidth}px`;
   table.appendChild(colgroup);
 
   const thead = document.createElement("thead");
@@ -1181,7 +1339,11 @@ function renderExcelViewer(data, meta) {
         if (m.colspan > 1) td.colSpan = m.colspan;
       }
       const txt = cell ? cell.w : "";
-      td.textContent = txt;
+      const inner = document.createElement("div");
+      inner.className = "excel-cell-inner";
+      inner.textContent = txt;
+      td.appendChild(inner);
+      if (txt) td.title = txt.length > 400 ? `${txt.slice(0, 400)}...` : txt;
       if (cell && cell.t === "n") td.classList.add("num-cell");
       if (searchLower && txt.toLowerCase().includes(searchLower)) {
         td.classList.add("search-hit");
@@ -1191,7 +1353,7 @@ function renderExcelViewer(data, meta) {
         selectedTd = td;
         td.classList.add("selected");
         const ref = `${data.colLetters[cIdx] || ""}${row.rowNumber}`;
-        selectedText = cell?.f ? `${cell.f}  =>  ${txt}` : txt;
+        selectedText = cell?.f ? `${cell.f}\n=> ${txt}` : txt;
         document.getElementById("xlCellRef").textContent = ref;
         document.getElementById("xlFormulaText").textContent = selectedText || "(空)";
       });
@@ -1201,7 +1363,8 @@ function renderExcelViewer(data, meta) {
   });
 
   table.appendChild(tbody);
-  gridScroll.appendChild(table);
+  gridCanvas.appendChild(table);
+  gridScroll.appendChild(gridCanvas);
 
   // Sheet Tabs Bar
   const sheetBar = document.createElement("div");
@@ -1213,7 +1376,7 @@ function renderExcelViewer(data, meta) {
     tab.addEventListener("click", () => {
       appState.excelSheet = name;
       appState.excelPage = 0;
-      openFile(meta.path, { sheet: name, page: 0 });
+      openFile(meta.path, { sheet: name, page: 0, pageSize: appState.excelPageSize });
     });
     sheetBar.appendChild(tab);
   }
@@ -1223,16 +1386,31 @@ function renderExcelViewer(data, meta) {
   layout.appendChild(sheetBar);
   els.viewerMount.appendChild(layout);
 
+  document.getElementById("xlWrapToggle")?.addEventListener("click", () => {
+    appState.excelWrapCells = !appState.excelWrapCells;
+    table.classList.toggle("wrap-cells", appState.excelWrapCells);
+    const btn = document.getElementById("xlWrapToggle");
+    if (btn) {
+      btn.classList.toggle("active", appState.excelWrapCells);
+      btn.textContent = appState.excelWrapCells ? "已换行" : "单行紧凑";
+    }
+  });
+  document.getElementById("xlPageSize")?.addEventListener("change", (e) => {
+    const nextSize = Number(e.target.value) || 50;
+    appState.excelPageSize = nextSize;
+    appState.excelPage = 0;
+    openFile(meta.path, { sheet: data.activeSheet, page: 0, pageSize: nextSize });
+  });
   document.getElementById("xlCopyCell")?.addEventListener("click", () => {
     if (selectedText && navigator.clipboard) {
       navigator.clipboard.writeText(selectedText).catch(() => {});
     }
   });
   document.getElementById("xlPrevPage")?.addEventListener("click", () => {
-    openFile(meta.path, { sheet: data.activeSheet, page: Math.max(0, data.page - 1) });
+    openFile(meta.path, { sheet: data.activeSheet, page: Math.max(0, data.page - 1), pageSize });
   });
   document.getElementById("xlNextPage")?.addEventListener("click", () => {
-    openFile(meta.path, { sheet: data.activeSheet, page: data.page + 1 });
+    openFile(meta.path, { sheet: data.activeSheet, page: data.page + 1, pageSize });
   });
   document.getElementById("excelSearchInput")?.addEventListener("input", (e) => {
     appState.excelSearch = e.target.value;
@@ -1248,6 +1426,7 @@ function renderExcelViewer(data, meta) {
 // =========================================================================
 
 function renderMarkdownViewer(data, meta) {
+  clearActiveViewer();
   els.subToolbar.classList.remove("hidden");
   els.subToolbar.innerHTML = `
     <div class="subtoolbar-group">
@@ -1267,7 +1446,6 @@ function renderMarkdownViewer(data, meta) {
     renderMarkdownViewer(data, meta);
   });
 
-  els.viewerMount.innerHTML = "";
   if (appState.mdShowSource) {
     const scroll = document.createElement("div");
     scroll.className = "source-scroll";
@@ -1283,9 +1461,30 @@ function renderMarkdownViewer(data, meta) {
   scroll.className = "md-scroll";
   const body = document.createElement("article");
   body.className = "md-body";
-  if (window.marked && typeof window.marked.parse === "function") {
-    body.innerHTML = window.marked.parse(data.content || "", { gfm: true, breaks: false });
+  if (
+    window.marked &&
+    typeof window.marked.parse === "function" &&
+    window.DOMPurify &&
+    typeof window.DOMPurify.sanitize === "function"
+  ) {
+    const rawHtml = window.marked.parse(data.content || "", { gfm: true, breaks: false });
+    body.innerHTML = window.DOMPurify.sanitize(rawHtml, {
+      FORBID_TAGS: ["script", "iframe", "object", "embed", "form", "style", "meta", "base"],
+      FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "formaction"],
+      ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+    });
+    body.querySelectorAll("a[href]").forEach((a) => {
+      a.setAttribute("rel", "noopener noreferrer");
+      a.setAttribute("target", "_blank");
+    });
+    body.querySelectorAll("table").forEach((tbl) => {
+      const wrap = document.createElement("div");
+      wrap.className = "md-table-wrap";
+      tbl.parentNode?.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
+    });
   } else {
+    // Fail closed to plain text if sanitizer is unavailable
     body.textContent = data.content || "";
   }
   scroll.appendChild(body);
@@ -1479,7 +1678,7 @@ els.btnEmptyPick.addEventListener("click", () => els.filePicker.click());
 els.pathForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const val = els.pathInput.value.trim();
-  if (val) openFile(val, { mode: "auto" });
+  if (val) openFile(val, { mode: "auto", explicitUserPath: true });
 });
 
 els.filePicker.addEventListener("change", (e) => {
@@ -1570,11 +1769,41 @@ window.addEventListener("drop", (e) => {
   if (file) handleLocalBrowserFile(file);
 });
 
-// Boot
+// Boot with non-overlapping visibility-aware polling
+let pollTimer = null;
+let pollInFlight = false;
+
+function scheduleNextPoll() {
+  clearTimeout(pollTimer);
+  const delay = document.hidden ? 6000 : 1800;
+  pollTimer = setTimeout(async () => {
+    if (!pollInFlight) {
+      pollInFlight = true;
+      try {
+        await pollStateAndWatch();
+      } finally {
+        pollInFlight = false;
+      }
+    }
+    scheduleNextPoll();
+  }, delay);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !pollInFlight) {
+    clearTimeout(pollTimer);
+    pollInFlight = true;
+    pollStateAndWatch().finally(() => {
+      pollInFlight = false;
+      scheduleNextPoll();
+    });
+  }
+});
+
 async function boot() {
   setDrawerOpen(appState.drawerOpen);
   await Promise.all([refreshFileLists(), pollStateAndWatch()]);
-  setInterval(pollStateAndWatch, 1600);
+  scheduleNextPoll();
 }
 
 boot();

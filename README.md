@@ -12,25 +12,24 @@
 通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖）：
 
 - **HTML / 网页 PPT（`.html`, `.htm`）**
-  - 原生挂载真实 `<html>` / `<body>`，零宿主样式污染，完整保留 `:root`、CSS 变量、`rem` 与 `data-theme`。
-  - 右上角零占位悬浮 Shadow DOM 控制条（可一键收起），支持 **`自动` / `原生` / `1440` / `1600` / `1920` / `移动`** 视口切换。
-  - 缩放模式下同步虚拟化 CSS `vw/vh`、`@media` 断点与 `window.innerWidth/innerHeight`，窄侧边栏完整显示宽屏网页 PPT 无裁切；切宽度保留当前页码。
-  - 内置 **`源码`** 视图，支持在具备写权限时直接编辑并保存写回本地文件。
+  - **默认安全静态模式（Zero-JS Safe Preview）**：通过内置 **DOMPurify** 清洗并隔离在 Shadow DOM 中渲染，默认零不可信脚本执行，防止恶意 HTML 触碰宿主 MCP App 桥接会话。
+  - **一键信任交互 / 隔离沙箱**：顶部控制条支持一键 **「信任并启用交互」**（仅对可信文件启用完整脚本与原生全文档挂载，支持 `自动 / 原生 / 1440 / 1600 / 1920 / 移动` 虚拟视口与页码保持，可随时一键退回安全静态视图）或 **「隔离沙箱打开」**（推送至 Sidecar 的异源 `sandbox="allow-scripts"` iframe 运行）。
+  - 内置 **`源码`** 视图，支持在具备写权限时直接编辑并保存写回本地文件（严格绑定当前文件会话 URI）。
 - **PowerPoint（`.pptx`, `.ppt`）**
-  - **双引擎自动选择**：Windows 本机检测到 Microsoft PowerPoint 时静默调用 COM 导出高清 PNG 幻灯片 + 提取演讲备注（按文件哈希与修改时间自动缓存）；跨平台支持 LibreOffice 无头转换；无 Office 环境或失败时自动回退内置零依赖纯 JS **OOXML 解析渲染器**。
+  - **双引擎自动选择**：Windows 本机检测到 Microsoft PowerPoint 时，经跨进程锁与 `AutomationSecurity=3`（强制禁用宏）静默调用 COM 导出高清 PNG 幻灯片 + 提取演讲备注（原子发布缓存）；跨平台支持 LibreOffice 无头转换；无 Office 环境或失败时自动回退内置零依赖纯 JS **OOXML 解析渲染器**（内置 ZIP 炸弹体积上限保护）。
   - 支持键盘 `←`/`→` 翻页、缩略图栏、缩放适应、演讲备注面板，工具栏一键切换 `Office 高保真` ↔ `极速 OOXML`。
 - **Word（`.docx`, `.doc`, `.rtf`）**
   - `.docx` 默认使用本地离线 **`docx-preview`** 毫秒级渲染，并自动按侧边栏宽度等比缩放 A4 页面。
-  - 支持一键切换 **Office COM / LibreOffice 高保真 PDF 视图**（`.doc` 与 `.rtf` 自动走高保真 PDF + 离线 PDF.js 渲染）。
-- **Excel / CSV（`.xlsx`, `.xls`, `.xlsm`, `.csv`, `.tsv`）**
-  - 本地离线 **SheetJS (`xlsx`)** 多工作表解析，自动识别 UTF-8 / GB18030 中文 CSV。
-  - 支持合并单元格、冻结行列头、公式栏查看与复制、表内搜索高亮与大表分页。
+  - 支持一键切换 **Office COM / LibreOffice 高保真 PDF 视图**（`.doc` 与 `.rtf` 自动走高保真 PDF + 离线 PDF.js 懒加载分页渲染）。
+- **Excel / CSV（`.xlsx`, `.xlsm`, `.csv`, `.tsv`）**
+  - 采用无高危漏洞的 **ExcelJS** + 零正则 ReDoS 风险的 RFC-4180 CSV/TSV 解析器（自动识别 UTF-8 / GB18030 中文编码，自动裁切尾部空白幽灵行列）。
+  - **美观分页与平滑滑动排版**：默认每页 **50 行**（可切换 `50 / 100 / 200 行/页`）、**单行紧凑省略**（可选切换受限高自动换行）避免一次性堆砌长文本撑爆视口；四周留出舒适滚动缓冲空间，支持冻结行列头、合并单元格、点击单元格在顶部可展开详情栏查看完整内容与公式。
 
-### 2. 独立 Sidecar 侧边栏面板（无 10 MiB 限制 + 多文件本地 HTML 支持）
+### 2. 独立 Sidecar 侧边栏面板（无 10 MiB 限制 + 异源隔离沙箱）
 在 Antigravity 右侧栏 **`+`** 菜单或左侧栏 **Plugins** 打开 **File Preview** 面板，补足 `antigravity-file://` 的 10 MiB 单文件边界：
-- 自动扫描当前工作区可预览文件、支持拖拽/本地文件选择器、历史记录与路径直达。
-- 对多文件本地 HTML 自动内联同目录相对路径 CSS / JS / 图片，并支持保存时自动热刷新。
-- 附带 **PDF、Markdown、SVG 与图片** 离线预览。
+- **严格隔离安全**：HTML 预览采用无 `allow-same-origin` 的异源 `<iframe sandbox="allow-scripts allow-forms allow-downloads">`（可选关闭 JS），Markdown 经 DOMPurify 净化，本地资源内联严格限制在当前 HTML 所在目录内，敏感凭证文件与可执行程序一律拒绝读取或启动（文件操作仅在系统文件管理器中定位选中）。
+- 自动扫描当前工作区可预览文件、支持拖拽/本地文件选择器、历史记录与路径直达，并支持保存时自动热刷新。
+- 附带 **PDF（懒加载）、Markdown、SVG 与图片** 离线预览。
 
 ### 3. Agent MCP 联动（`preview_file` / `list_previewable_files`）
 内置 MCP 工具、Skill 与 Rule：当 Agent 生成或修改 HTML / PPT / Word / Excel 文件时，可自动推送到侧边栏预览面板。
@@ -105,7 +104,10 @@ npm run setup
 # 重新打包所有零依赖运行时与前端产物
 npm run build
 
-# 独立启动 Sidecar 面板用于浏览器调试
+# 运行自动化安全与功能回归测试
+npm test
+
+# 独立启动 Sidecar 面板用于浏览器调试（自动生成每次启动随机 Token）
 node sidecars/file_preview/dist/main.mjs --standalone-port=0
 ```
 

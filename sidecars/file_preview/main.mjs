@@ -2,10 +2,12 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  getDataPaths,
   mergeWorkspaceRoots,
   normalizeFilePath,
   readState,
@@ -13,6 +15,11 @@ import {
   saveUploadedFile,
   setActiveFile,
 } from "./lib/shared-state.mjs";
+import {
+  assertReadablePreviewFile,
+  isBlockedExecutable,
+  isSensitivePath,
+} from "./lib/path-auth.mjs";
 import { classifyFile, scanWorkspaces } from "./lib/file-scanner.mjs";
 import { renderHtmlFile } from "./lib/html-renderer.mjs";
 import {
@@ -37,9 +44,11 @@ function resolveVendor(vendorFile, nmParts) {
   return path.join(NODE_MODULES_DIR, ...nmParts);
 }
 
-const VERSION = "1.2.0";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.3.0";
 const MAX_BINARY_BYTES = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
+const MAX_JSON_BODY_BYTES = 70 * 1024 * 1024;
+const MAX_PPT_CACHE_ENTRIES = 20;
 
 const IMAGE_MIMES = {
   ".png": "image/png",
@@ -81,17 +90,82 @@ const STATIC_ROUTES = {
     file: resolveVendor("marked.min.js", ["marked", "marked.min.js"]),
     contentType: "application/javascript; charset=utf-8",
   },
+  "/vendor/purify.min.js": {
+    file: resolveVendor("purify.min.js", ["dompurify", "dist", "purify.min.js"]),
+    contentType: "application/javascript; charset=utf-8",
+  },
 };
 
 const pptCacheByFile = new Map();
 
-function readIndexHtml(viewMode, isSidecarEnv) {
+function lruSet(map, key, value, maxEntries) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function getAllowedRoots(state = readState()) {
+  const { uploadsDir } = getDataPaths();
+  const roots = new Set();
+  if (uploadsDir) roots.add(uploadsDir);
+  for (const r of state.workspaceRoots || []) {
+    if (r) roots.add(r);
+  }
+  if (state.activeFile) {
+    roots.add(path.dirname(state.activeFile));
+  }
+  for (const rec of state.recentFiles || []) {
+    if (rec && rec.path) roots.add(path.dirname(rec.path));
+  }
+  return Array.from(roots);
+}
+
+function authorizeFile(rawPath, options = {}) {
+  const absPath = normalizeFilePath(rawPath || "");
+  if (!absPath) {
+    throw Object.assign(new Error("请提供有效的文件路径。"), { statusCode: 400 });
+  }
+  const state = readState();
+  const allowedRoots = getAllowedRoots(state);
+  return assertReadablePreviewFile(absPath, {
+    allowedRoots,
+    allowOutsideRoots: Boolean(options.allowOutsideRoots),
+  });
+}
+
+async function readTextPrefixAsync(filePath, maxBytes) {
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    const st = await fh.stat();
+    const toRead = Math.min(st.size, maxBytes);
+    const buf = Buffer.alloc(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const { bytesRead } = await fh.read(buf, offset, toRead - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return {
+      text: buf.subarray(0, offset).toString("utf8").replace(/^\uFEFF/, ""),
+      truncated: st.size > maxBytes,
+    };
+  } finally {
+    await fh.close();
+  }
+}
+
+function readIndexHtml(viewMode, isSidecarEnv, authToken = null) {
   let html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
-  const bootTag = `<script>window.__RICH_PREVIEW_BOOT__=${JSON.stringify({
+  const bootPayload = {
     viewMode,
     isSidecarEnv,
     version: VERSION,
-  })};</script>`;
+    ...(authToken ? { authToken } : {}),
+  };
+  const bootTag = `<script>window.__RICH_PREVIEW_BOOT__=${JSON.stringify(bootPayload)};</script>`;
   const preloadTag = isSidecarEnv ? '<script src="/preload.js"></script>\n' : "";
   html = html.replace("<!--__BOOT_INJECT__-->", `${preloadTag}${bootTag}`);
   return html;
@@ -102,31 +176,33 @@ function readStaticText(filePath) {
 }
 
 async function handlePreview(body = {}) {
-  const rawPath = body.path || "";
-  const absPath = normalizeFilePath(rawPath);
-  if (!absPath) {
-    return { status: 400, body: { ok: false, error: "请提供有效的文件路径。" } };
-  }
-  if (!fs.existsSync(absPath)) {
-    return { status: 404, body: { ok: false, error: `文件不存在：${absPath}` } };
-  }
-  const st = fs.statSync(absPath);
-  if (!st.isFile()) {
-    return { status: 400, body: { ok: false, error: `目标不是文件：${absPath}` } };
+  let realPath;
+  let st;
+  try {
+    const checked = authorizeFile(body.path, {
+      allowOutsideRoots: Boolean(body.explicitUserPath),
+    });
+    realPath = checked.realPath;
+    st = checked.stat;
+  } catch (err) {
+    return {
+      status: err?.statusCode || 400,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
   }
 
-  const ext = path.extname(absPath).toLowerCase();
-  const name = path.basename(absPath);
-  const category = classifyFile(absPath);
+  const ext = path.extname(realPath).toLowerCase();
+  const name = path.basename(realPath);
+  const category = classifyFile(realPath);
   const mode = body.mode || "auto";
   const caps = await detectOfficeCapabilities();
 
   if (body.recordRecent !== false) {
     try {
       if (body.syncActive) {
-        setActiveFile(absPath, { mode });
+        setActiveFile(realPath, { mode });
       } else {
-        recordRecentFile(absPath);
+        recordRecentFile(realPath);
       }
     } catch {
       // ignore state write error
@@ -134,7 +210,7 @@ async function handlePreview(body = {}) {
   }
 
   const meta = {
-    path: absPath,
+    path: realPath,
     name,
     ext,
     category,
@@ -146,16 +222,21 @@ async function handlePreview(body = {}) {
   try {
     // 1. HTML
     if (category === "html") {
-      const rendered = renderHtmlFile(absPath);
+      const rendered = renderHtmlFile(realPath, {
+        inlineScripts: body.inlineScripts !== false,
+      });
       return { status: 200, body: { ok: true, meta, data: rendered } };
     }
 
     // 2. PPT / PPTX
     if (category === "ppt") {
+      if (st.size > MAX_BINARY_BYTES) {
+        return { status: 413, body: { ok: false, meta, error: "演示文稿超过 50MB 上限。" } };
+      }
       const canUseOffice = caps.powerpointCom || Boolean(caps.libreOfficePath);
 
       if (mode === "fast" && ext === ".pptx") {
-        const fast = await renderPptxOoxml(absPath);
+        const fast = await renderPptxOoxml(realPath);
         return {
           status: 200,
           body: { ok: true, meta, data: { ...fast, canUseOffice } },
@@ -165,18 +246,19 @@ async function handlePreview(body = {}) {
       let officeErr = null;
       if (caps.powerpointCom) {
         try {
-          const { cacheDir, manifest, fromCache } = await convertPptWithOfficeCom(absPath);
-          pptCacheByFile.set(absPath.toLowerCase(), {
-            cacheDir,
-            mtimeMs: st.mtimeMs,
-            size: st.size,
-            manifest,
-          });
+          const { cacheDir, manifest, fromCache } = await convertPptWithOfficeCom(realPath);
+          lruSet(
+            pptCacheByFile,
+            realPath.toLowerCase(),
+            { cacheDir, mtimeMs: st.mtimeMs, size: st.size, manifest },
+            MAX_PPT_CACHE_ENTRIES
+          );
           let firstSlideDataUri = null;
           if (manifest.slides && manifest.slides.length > 0) {
             const firstPng = path.join(cacheDir, manifest.slides[0].file);
             if (fs.existsSync(firstPng)) {
-              firstSlideDataUri = `data:image/png;base64,${fs.readFileSync(firstPng).toString("base64")}`;
+              const pngBuf = await fs.promises.readFile(firstPng);
+              firstSlideDataUri = `data:image/png;base64,${pngBuf.toString("base64")}`;
             }
           }
           return {
@@ -204,8 +286,8 @@ async function handlePreview(body = {}) {
 
       if (caps.libreOfficePath) {
         try {
-          const { pdfPath, engine, fromCache } = await convertOfficeToPdf(absPath, "ppt");
-          const pdfBuf = fs.readFileSync(pdfPath);
+          const { pdfPath, engine, fromCache } = await convertOfficeToPdf(realPath, "ppt");
+          const pdfBuf = await fs.promises.readFile(pdfPath);
           return {
             status: 200,
             body: {
@@ -227,7 +309,7 @@ async function handlePreview(body = {}) {
       }
 
       if (ext === ".pptx") {
-        const fast = await renderPptxOoxml(absPath);
+        const fast = await renderPptxOoxml(realPath);
         return {
           status: 200,
           body: {
@@ -256,14 +338,14 @@ async function handlePreview(body = {}) {
 
     // 3. Word (.docx, .doc, .rtf)
     if (category === "word") {
+      if (st.size > MAX_BINARY_BYTES) {
+        return { status: 413, body: { ok: false, meta, error: "Word 文件超过 50MB 上限。" } };
+      }
       const canUseOfficePdf = caps.wordCom || Boolean(caps.libreOfficePath);
       const wantOffice = mode === "office" || ext === ".doc" || ext === ".rtf";
 
       if (!wantOffice && ext === ".docx") {
-        if (st.size > MAX_BINARY_BYTES) {
-          return { status: 413, body: { ok: false, meta, error: "DOCX 文件超过 50MB 上限。" } };
-        }
-        const buf = fs.readFileSync(absPath);
+        const buf = await fs.promises.readFile(realPath);
         return {
           status: 200,
           body: {
@@ -280,8 +362,8 @@ async function handlePreview(body = {}) {
       }
 
       try {
-        const { pdfPath, engine, fromCache } = await convertOfficeToPdf(absPath, "word");
-        const pdfBuf = fs.readFileSync(pdfPath);
+        const { pdfPath, engine, fromCache } = await convertOfficeToPdf(realPath, "word");
+        const pdfBuf = await fs.promises.readFile(pdfPath);
         return {
           status: 200,
           body: {
@@ -300,7 +382,7 @@ async function handlePreview(body = {}) {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (ext === ".docx") {
-          const buf = fs.readFileSync(absPath);
+          const buf = await fs.promises.readFile(realPath);
           return {
             status: 200,
             body: {
@@ -332,7 +414,7 @@ async function handlePreview(body = {}) {
       if (st.size > MAX_BINARY_BYTES) {
         return { status: 413, body: { ok: false, meta, error: "表格文件超过 50MB 上限。" } };
       }
-      const data = renderSpreadsheet(absPath, {
+      const data = await renderSpreadsheet(realPath, {
         sheet: body.sheet,
         page: body.page,
         pageSize: body.pageSize,
@@ -345,7 +427,7 @@ async function handlePreview(body = {}) {
       if (st.size > MAX_BINARY_BYTES) {
         return { status: 413, body: { ok: false, meta, error: "PDF 文件超过 50MB 上限。" } };
       }
-      const buf = fs.readFileSync(absPath);
+      const buf = await fs.promises.readFile(realPath);
       return {
         status: 200,
         body: {
@@ -361,10 +443,9 @@ async function handlePreview(body = {}) {
       };
     }
 
-    // 6. Markdown
+    // 6. Markdown (bounded prefix read — never OOMs on giant files)
     if (category === "markdown") {
-      const raw = fs.readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
-      const truncated = raw.length > MAX_TEXT_BYTES;
+      const { text, truncated } = await readTextPrefixAsync(realPath, MAX_TEXT_BYTES);
       return {
         status: 200,
         body: {
@@ -372,7 +453,7 @@ async function handlePreview(body = {}) {
           meta,
           data: {
             kind: "markdown",
-            content: truncated ? raw.slice(0, MAX_TEXT_BYTES) : raw,
+            content: text,
             truncated,
           },
         },
@@ -385,7 +466,7 @@ async function handlePreview(body = {}) {
         return { status: 413, body: { ok: false, meta, error: "图片文件超过 50MB 上限。" } };
       }
       const mime = IMAGE_MIMES[ext] || "application/octet-stream";
-      const buf = fs.readFileSync(absPath);
+      const buf = await fs.promises.readFile(realPath);
       const dataUri = `data:${mime};base64,${buf.toString("base64")}`;
       if (ext === ".svg") {
         return {
@@ -415,10 +496,8 @@ async function handlePreview(body = {}) {
       };
     }
 
-    // 8. Text / JSON / Code fallback
-    const buf = fs.readFileSync(absPath);
-    const truncated = buf.length > MAX_TEXT_BYTES;
-    const text = (truncated ? buf.subarray(0, MAX_TEXT_BYTES) : buf).toString("utf8");
+    // 8. Text / JSON / Code fallback (bounded prefix read)
+    const { text, truncated } = await readTextPrefixAsync(realPath, MAX_TEXT_BYTES);
     return {
       status: 200,
       body: {
@@ -444,36 +523,47 @@ async function handlePreview(body = {}) {
 }
 
 async function handlePptSlide(body = {}) {
-  const absPath = normalizeFilePath(body.path || "");
   const index = Number(body.index || 1);
-  if (!absPath || !Number.isInteger(index) || index < 1) {
-    return { status: 400, body: { ok: false, error: "无效的幻灯片请求参数。" } };
+  if (!Number.isInteger(index) || index < 1) {
+    return { status: 400, body: { ok: false, error: "无效的幻灯片页码。" } };
   }
-  if (!fs.existsSync(absPath)) {
-    return { status: 404, body: { ok: false, error: "原 PPT 文件不存在。" } };
+
+  let realPath;
+  let st;
+  try {
+    const checked = authorizeFile(body.path, { allowOutsideRoots: false });
+    realPath = checked.realPath;
+    st = checked.stat;
+  } catch (err) {
+    return {
+      status: err?.statusCode || 400,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
   }
-  const st = fs.statSync(absPath);
-  let entry = pptCacheByFile.get(absPath.toLowerCase());
-  if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
-    const converted = await convertPptWithOfficeCom(absPath);
+
+  const key = realPath.toLowerCase();
+  let entry = pptCacheByFile.get(key);
+  if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size || !fs.existsSync(entry.cacheDir)) {
+    const converted = await convertPptWithOfficeCom(realPath);
     entry = {
       cacheDir: converted.cacheDir,
       mtimeMs: st.mtimeMs,
       size: st.size,
       manifest: converted.manifest,
     };
-    pptCacheByFile.set(absPath.toLowerCase(), entry);
+    lruSet(pptCacheByFile, key, entry, MAX_PPT_CACHE_ENTRIES);
   }
 
   const slideMeta = entry.manifest.slides?.find((s) => s.index === index);
-  if (!slideMeta || !/^slide_\d{3}\.png$/.test(slideMeta.file)) {
+  if (!slideMeta || !/^slide_\d{3,}\.png$/.test(slideMeta.file)) {
     return { status: 404, body: { ok: false, error: `未找到第 ${index} 页幻灯片。` } };
   }
   const imgPath = path.join(entry.cacheDir, slideMeta.file);
   if (!fs.existsSync(imgPath)) {
     return { status: 404, body: { ok: false, error: `幻灯片缓存文件丢失：第 ${index} 页。` } };
   }
-  const dataUri = `data:image/png;base64,${fs.readFileSync(imgPath).toString("base64")}`;
+  const pngBuf = await fs.promises.readFile(imgPath);
+  const dataUri = `data:image/png;base64,${pngBuf.toString("base64")}`;
   return {
     status: 200,
     body: {
@@ -503,7 +593,13 @@ async function handleFiles(body = {}) {
 
   const existingRecent = state.recentFiles.filter((r) => {
     try {
-      return r && r.path && fs.existsSync(r.path);
+      return (
+        r &&
+        r.path &&
+        fs.existsSync(r.path) &&
+        !isSensitivePath(r.path) &&
+        !isBlockedExecutable(r.path)
+      );
     } catch {
       return false;
     }
@@ -521,13 +617,11 @@ async function handleFiles(body = {}) {
 }
 
 function handleWatch(body = {}) {
-  const absPath = normalizeFilePath(body.path || "");
-  if (!absPath) return { status: 200, body: { ok: true, exists: false } };
   try {
-    const st = fs.statSync(absPath);
+    const { stat } = authorizeFile(body.path, { allowOutsideRoots: false });
     return {
       status: 200,
-      body: { ok: true, exists: true, mtimeMs: st.mtimeMs, size: st.size },
+      body: { ok: true, exists: true, mtimeMs: stat.mtimeMs, size: stat.size },
     };
   } catch {
     return { status: 200, body: { ok: true, exists: false } };
@@ -535,10 +629,18 @@ function handleWatch(body = {}) {
 }
 
 function handleUpload(body = {}) {
-  const filename = body.filename || "file";
+  const filename = path.basename(String(body.filename || "file"));
   const base64 = body.base64 || "";
   if (!base64 || typeof base64 !== "string") {
     return { status: 400, body: { ok: false, error: "上传数据为空。" } };
+  }
+  if (isBlockedExecutable(filename) || isSensitivePath(filename)) {
+    return { status: 403, body: { ok: false, error: "安全策略禁止导入可执行程序或敏感凭证文件。" } };
+  }
+  // Check encoded size BEFORE allocating decoded Buffer
+  const estimatedBytes = Math.floor((base64.length * 3) / 4);
+  if (estimatedBytes > MAX_BINARY_BYTES) {
+    return { status: 413, body: { ok: false, error: "上传文件超过 50MB 上限。" } };
   }
   const buf = Buffer.from(base64, "base64");
   if (buf.length > MAX_BINARY_BYTES) {
@@ -547,27 +649,50 @@ function handleUpload(body = {}) {
   const savedPath = saveUploadedFile(filename, buf);
   return {
     status: 200,
-    body: { ok: true, path: savedPath, name: path.basename(filename) },
+    body: { ok: true, path: savedPath, name: filename },
   };
 }
 
 function handleOpenExternal(body = {}) {
-  const absPath = normalizeFilePath(body.path || "");
-  if (!absPath || !fs.existsSync(absPath)) {
-    return { status: 404, body: { ok: false, error: "文件不存在。" } };
+  // Security hardening: NEVER directly execute arbitrary files; only reveal/select in OS file manager!
+  let realPath;
+  try {
+    const checked = authorizeFile(body.path, { allowOutsideRoots: false });
+    realPath = checked.realPath;
+  } catch (err) {
+    return {
+      status: err?.statusCode || 400,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
   }
+
   try {
     if (process.platform === "win32") {
-      execFile("explorer.exe", [absPath], { windowsHide: true }, () => {});
+      execFile("explorer.exe", [`/select,${realPath}`], { windowsHide: true }, () => {});
     } else if (process.platform === "darwin") {
-      execFile("open", [absPath], () => {});
+      execFile("open", ["-R", realPath], () => {});
     } else {
-      execFile("xdg-open", [absPath], () => {});
+      execFile("xdg-open", [path.dirname(realPath)], () => {});
     }
-    return { status: 200, body: { ok: true } };
+    return { status: 200, body: { ok: true, action: "revealed" } };
   } catch (err) {
     return {
       status: 500,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
+function handleSetActive(body = {}) {
+  try {
+    const { realPath } = authorizeFile(body?.path, {
+      allowOutsideRoots: Boolean(body?.explicitUserPath),
+    });
+    const st = setActiveFile(realPath, { mode: body?.mode || "auto", throwOnError: true });
+    return { status: 200, body: { ok: true, seq: st.seq } };
+  } catch (err) {
+    return {
+      status: err?.statusCode || 400,
       body: { ok: false, error: err instanceof Error ? err.message : String(err) },
     };
   }
@@ -640,14 +765,7 @@ async function startSidecarSdkMode() {
   app.api("/api/watch", async (data) => jsonResp(handleWatch(data || {})), "POST");
   app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
   app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
-  app.api(
-    "/api/set-active",
-    async (data) => {
-      const st = setActiveFile(data?.path || "", { mode: data?.mode || "auto" });
-      return jsonResp({ status: 200, body: { ok: true, seq: st.seq } });
-    },
-    "POST"
-  );
+  app.api("/api/set-active", async (data) => jsonResp(handleSetActive(data || {})), "POST");
 
   let closing = false;
   const shutdown = async () => {
@@ -668,12 +786,18 @@ async function startSidecarSdkMode() {
 
 function readRequestJson(req) {
   return new Promise((resolve, reject) => {
+    const contentLen = Number(req.headers["content-length"] || 0);
+    if (Number.isFinite(contentLen) && contentLen > MAX_JSON_BODY_BYTES) {
+      reject(Object.assign(new Error("Request payload too large"), { statusCode: 413 }));
+      req.resume();
+      return;
+    }
     const chunks = [];
     let total = 0;
     req.on("data", (chunk) => {
       total += chunk.length;
-      if (total > 80 * 1024 * 1024) {
-        reject(new Error("Request payload too large"));
+      if (total > MAX_JSON_BODY_BYTES) {
+        reject(Object.assign(new Error("Request payload too large"), { statusCode: 413 }));
         req.destroy();
         return;
       }
@@ -684,39 +808,75 @@ function readRequestJson(req) {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch (err) {
-        reject(err);
+        reject(Object.assign(new Error(`Invalid JSON body: ${err.message}`), { statusCode: 400 }));
       }
     });
     req.on("error", reject);
   });
 }
 
-async function startStandaloneMode(port) {
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1");
-    const pathname = url.pathname;
+function isAllowedLoopbackHost(hostHeader, actualPort) {
+  if (!hostHeader || typeof hostHeader !== "string") return false;
+  const h = hostHeader.trim().toLowerCase();
+  return (
+    h === `127.0.0.1:${actualPort}` ||
+    h === `localhost:${actualPort}` ||
+    h === `[::1]:${actualPort}`
+  );
+}
 
+function isAllowedLoopbackOrigin(originHeader, actualPort) {
+  if (!originHeader) return true; // non-browser clients (curl/tests) omit Origin
+  const o = String(originHeader).trim().toLowerCase();
+  return (
+    o === `http://127.0.0.1:${actualPort}` ||
+    o === `http://localhost:${actualPort}` ||
+    o === `http://[::1]:${actualPort}`
+  );
+}
+
+async function startStandaloneMode(port) {
+  const authToken = crypto.randomBytes(24).toString("hex");
+  let actualPort = port;
+
+  const server = http.createServer(async (req, res) => {
     const sendJson = (result) => {
       res.writeHead(result.status || 200, {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
       });
       res.end(JSON.stringify(result.body));
     };
 
+    // Anti-DNS-rebinding & anti-CSRF checks BEFORE parsing body
+    if (!isAllowedLoopbackHost(req.headers.host, actualPort)) {
+      return sendJson({ status: 403, body: { ok: false, error: "Forbidden Host header." } });
+    }
+    if (!isAllowedLoopbackOrigin(req.headers.origin, actualPort)) {
+      return sendJson({ status: 403, body: { ok: false, error: "Cross-origin requests are forbidden." } });
+    }
+
+    const url = new URL(req.url || "/", `http://127.0.0.1:${actualPort}`);
+    const pathname = url.pathname;
+
     try {
       if (req.method === "GET" && (pathname === "/" || pathname === "/full")) {
-        const html = readIndexHtml(pathname === "/full" ? "sidebar" : "aux", false);
+        const html = readIndexHtml(pathname === "/full" ? "sidebar" : "aux", false, authToken);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
         });
         res.end(html);
         return;
       }
       if (req.method === "GET" && STATIC_ROUTES[pathname]) {
         const info = STATIC_ROUTES[pathname];
-        res.writeHead(200, { "Content-Type": info.contentType });
+        res.writeHead(200, {
+          "Content-Type": info.contentType,
+          "X-Content-Type-Options": "nosniff",
+        });
         res.end(readStaticText(info.file));
         return;
       }
@@ -727,6 +887,23 @@ async function startStandaloneMode(port) {
         });
         return;
       }
+
+      // All other /api/* endpoints in standalone mode require per-process bearer token
+      if (pathname.startsWith("/api/")) {
+        const supplied = String(req.headers["x-rich-preview-token"] || "");
+        const expectedBuf = Buffer.from(authToken, "utf8");
+        const suppliedBuf = Buffer.from(supplied, "utf8");
+        const tokenValid =
+          suppliedBuf.length === expectedBuf.length &&
+          crypto.timingSafeEqual(suppliedBuf, expectedBuf);
+        if (!tokenValid) {
+          return sendJson({
+            status: 401,
+            body: { ok: false, error: "Missing or invalid X-Rich-Preview-Token." },
+          });
+        }
+      }
+
       if (req.method === "GET" && pathname === "/api/state") {
         sendJson(await handleState());
         return;
@@ -739,16 +916,13 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/watch") return sendJson(handleWatch(body));
         if (pathname === "/api/upload") return sendJson(handleUpload(body));
         if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
-        if (pathname === "/api/set-active") {
-          const st = setActiveFile(body?.path || "", { mode: body?.mode || "auto" });
-          return sendJson({ status: 200, body: { ok: true, seq: st.seq } });
-        }
+        if (pathname === "/api/set-active") return sendJson(handleSetActive(body));
       }
       res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: false, error: `Not found: ${pathname}` }));
     } catch (err) {
       sendJson({
-        status: 500,
+        status: err?.statusCode || 500,
         body: { ok: false, error: err instanceof Error ? err.message : String(err) },
       });
     }
@@ -756,8 +930,9 @@ async function startStandaloneMode(port) {
 
   await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
   process.stdout.write(`http://127.0.0.1:${actualPort}\n`);
+  process.stdout.write(`RICH_PREVIEW_TOKEN=${authToken}\n`);
 
   const close = () => {
     server.close(() => process.exit(0));

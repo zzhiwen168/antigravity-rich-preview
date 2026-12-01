@@ -1,0 +1,681 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import {
+  assertReadablePreviewFile,
+  isBlockedExecutable,
+  isSensitivePath,
+} from "../sidecars/file_preview/lib/path-auth.mjs";
+import { renderHtmlFile } from "../sidecars/file_preview/lib/html-renderer.mjs";
+import { withSyncFileLock, withAsyncFileLock } from "../sidecars/file_preview/lib/shared-state.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  [PASS] ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  [FAIL] ${name}`);
+    console.error(`         ${err instanceof Error ? err.stack || err.message : String(err)}`);
+  }
+}
+
+function httpRequest(port, { method = "GET", reqPath = "/", headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const payload = body !== null ? (typeof body === "string" ? body : JSON.stringify(body)) : null;
+    const reqHeaders = {
+      Host: `127.0.0.1:${port}`,
+      ...headers,
+    };
+    if (payload !== null && !reqHeaders["Content-Length"]) {
+      reqHeaders["Content-Length"] = Buffer.byteLength(payload);
+    }
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        method,
+        path: reqPath,
+        headers: reqHeaders,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            // non-json response
+          }
+          resolve({ status: res.statusCode, headers: res.headers, text, json });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+// Create a minimal valid stored ZIP archive in pure Node.js (zero deps) for synthetic PPTX testing
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makeStoredZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+    const crc = crc32(dataBuf);
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8); // stored
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    localParts.push(local, nameBuf, dataBuf);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function buildSyntheticPptxWithBgImage() {
+  // 1x1 transparent PNG
+  const png1x1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+    "base64"
+  );
+  return makeStoredZip([
+    {
+      name: "ppt/presentation.xml",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>`,
+    },
+    {
+      name: "ppt/_rels/presentation.xml.rels",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`,
+    },
+    {
+      name: "ppt/slides/slide1.xml",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld>
+    <p:bg><p:bgPr><a:blipFill><a:blip r:embed="rIdBg"/></a:blipFill></p:bgPr></p:bg>
+    <p:spTree>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="9144000" cy="914400"/></a:xfrm></p:spPr>
+        <p:txBody><a:p><a:r><a:t>Regression Slide Title</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`,
+    },
+    {
+      name: "ppt/slides/_rels/slide1.xml.rels",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdBg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/bg.png"/>
+</Relationships>`,
+    },
+    {
+      name: "ppt/media/bg.png",
+      data: png1x1,
+    },
+  ]);
+}
+
+function startMcpClient(env) {
+  const proc = spawn(process.execPath, [path.join(REPO_ROOT, "mcp", "dist", "server.mjs")], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, ...env },
+  });
+
+  let nextId = 1;
+  let buf = "";
+  const pending = new Map();
+
+  proc.stdout.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id && pending.has(msg.id)) {
+          const { resolve } = pending.get(msg.id);
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP RPC timeout: ${method}`));
+      }, 15000);
+      pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+      });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+
+  const close = () => {
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  };
+
+  return { proc, rpc, close };
+}
+
+function startSidecarStandalone(env) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(
+      process.execPath,
+      [path.join(REPO_ROOT, "sidecars", "file_preview", "dist", "main.mjs"), "--standalone-port=0"],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...env },
+      }
+    );
+
+    let out = "";
+    let errOut = "";
+    let port = null;
+    let token = null;
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {}
+      reject(new Error(`Sidecar startup timed out. stdout=${out} stderr=${errOut}`));
+    }, 15000);
+
+    proc.stderr.on("data", (c) => {
+      errOut += c.toString("utf8");
+    });
+    proc.stdout.on("data", (c) => {
+      out += c.toString("utf8");
+      const mPort = out.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+      const mTok = out.match(/RICH_PREVIEW_TOKEN=([a-f0-9]+)/i);
+      if (mPort) port = Number(mPort[1]);
+      if (mTok) token = mTok[1];
+      if (port && token) {
+        clearTimeout(timer);
+        resolve({
+          proc,
+          port,
+          token,
+          close: () => {
+            try {
+              proc.kill();
+            } catch {}
+          },
+        });
+      }
+    });
+  });
+}
+
+// =========================================================================
+// Test Execution
+// =========================================================================
+
+const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "rp-test-"));
+const dataDir = path.join(tmpBase, "data");
+const wsDir = path.join(tmpBase, "workspace");
+const outsideDir = path.join(tmpBase, "outside");
+fs.mkdirSync(dataDir, { recursive: true });
+fs.mkdirSync(wsDir, { recursive: true });
+fs.mkdirSync(outsideDir, { recursive: true });
+process.env.RICH_PREVIEW_DATA_DIR = dataDir;
+
+const pluginJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
+
+console.log(`\nRunning Rich File Preview v${pluginJson.version} regression suite...\n`);
+
+try {
+  // 1. Manifest, packaging & static security assertions
+  await test("plugin.json matches v1 schema & repo has zero node_modules", () => {
+    assert.equal(pluginJson.name, "rich-preview");
+    assert.equal(typeof pluginJson.version, "string");
+    assert.match(pluginJson.version, /^\d+\.\d+\.\d+$/);
+    assert.equal(typeof pluginJson.repository, "string");
+    assert.ok(pluginJson.repository.startsWith("https://"));
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, "node_modules")), false);
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, "mcp", "node_modules")), false);
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, "sidecars", "file_preview", "node_modules")), false);
+  });
+
+  await test("all 6 sidecar vendor bundles and prebuilt dist files exist", () => {
+    const vendors = [
+      "jszip.min.js",
+      "docx-preview.min.js",
+      "pdf.min.mjs",
+      "pdf.worker.min.mjs",
+      "marked.min.js",
+      "purify.min.js",
+    ];
+    for (const v of vendors) {
+      assert.ok(
+        fs.existsSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "vendor", v)),
+        `Missing vendor: ${v}`
+      );
+    }
+    const viewerPath = path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html");
+    assert.ok(fs.existsSync(viewerPath), "Missing mcp/dist/file-viewer.html");
+    assert.ok(fs.statSync(viewerPath).size < 10 * 1024 * 1024, "Viewer bundle exceeds 10 MiB limit");
+    assert.ok(fs.existsSync(path.join(REPO_ROOT, "mcp", "dist", "server.mjs")));
+    assert.ok(fs.existsSync(path.join(REPO_ROOT, "sidecars", "file_preview", "dist", "main.mjs")));
+  });
+
+  await test("Sidecar UI sandbox never combines allow-scripts with allow-same-origin & sanitizes Markdown", () => {
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "app.js"), "utf8");
+    const noComments = appJs.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    assert.ok(!noComments.includes("allow-same-origin"), "allow-same-origin must not appear in Sidecar UI code");
+    assert.ok(noComments.includes("allow-scripts allow-forms allow-downloads"), "Isolated sandbox token missing");
+    assert.ok(noComments.includes("DOMPurify.sanitize"), "Markdown rendering must sanitize via DOMPurify");
+    assert.ok(noComments.includes("excel-grid-canvas"), "Compact scrollable spreadsheet canvas missing");
+  });
+
+  await test("MCP App bundle defaults HTML to DOMPurify safe static preview & compact spreadsheet grid", () => {
+    const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
+    assert.ok(bundle.includes("安全静态"), "Safe static HTML badge missing from MCP App bundle");
+    assert.ok(bundle.includes("信任并启用交互"), "Explicit trust opt-in button missing");
+    assert.ok(bundle.includes("隔离沙箱打开"), "Sidecar isolated sandbox handoff button missing");
+    assert.ok(bundle.includes("rp-xl-canvas"), "Scrollable Excel canvas missing");
+    assert.ok(bundle.includes("50行/页"), "50-row pagination option missing");
+  });
+
+  await test("Office COM PowerShell scripts enforce AutomationSecurity=3 and PID ownership", () => {
+    const pptPs1 = fs.readFileSync(
+      path.join(REPO_ROOT, "sidecars", "file_preview", "lib", "scripts", "export-ppt.ps1"),
+      "utf8"
+    );
+    const wordPs1 = fs.readFileSync(
+      path.join(REPO_ROOT, "sidecars", "file_preview", "lib", "scripts", "export-word-pdf.ps1"),
+      "utf8"
+    );
+    for (const [label, src] of [
+      ["export-ppt.ps1", pptPs1],
+      ["export-word-pdf.ps1", wordPs1],
+    ]) {
+      const secIdx = src.indexOf("AutomationSecurity = 3");
+      const openIdx = src.indexOf(".Open(");
+      assert.ok(secIdx > 0 && openIdx > secIdx, `${label} must set AutomationSecurity = 3 BEFORE Open()`);
+      assert.ok(src.includes("$prePids"), `${label} must snapshot pre-existing PIDs`);
+    }
+  });
+
+  // 2. Unit tests: path-auth, locks, html-renderer
+  await test("path-auth blocks sensitive credentials, executables, and outside-root paths", () => {
+    const envFile = path.join(wsDir, ".env");
+    const exeFile = path.join(wsDir, "calc.exe");
+    const okFile = path.join(wsDir, "notes.md");
+    const outFile = path.join(outsideDir, "other.md");
+    fs.writeFileSync(envFile, "SECRET=1");
+    fs.writeFileSync(exeFile, "MZ");
+    fs.writeFileSync(okFile, "# Hello");
+    fs.writeFileSync(outFile, "# Outside");
+
+    assert.equal(isSensitivePath(envFile), true);
+    assert.equal(isSensitivePath(path.join(wsDir, ".ssh", "id_rsa")), true);
+    assert.equal(isBlockedExecutable(exeFile), true);
+    assert.equal(isBlockedExecutable(path.join(wsDir, "run.ps1")), true);
+
+    assert.throws(() => assertReadablePreviewFile(envFile, { allowedRoots: [wsDir] }), /敏感/);
+    assert.throws(() => assertReadablePreviewFile(exeFile, { allowedRoots: [wsDir] }), /可执行/);
+    assert.throws(() => assertReadablePreviewFile(outFile, { allowedRoots: [wsDir] }), /范围/);
+
+    const ok = assertReadablePreviewFile(okFile, { allowedRoots: [wsDir] });
+    assert.equal(ok.stat.isFile(), true);
+  });
+
+  await test("html-renderer confines relative assets to baseDir and blocks ../ traversal", () => {
+    const pageDir = path.join(wsDir, "deck");
+    fs.mkdirSync(pageDir, { recursive: true });
+    fs.writeFileSync(path.join(pageDir, "ok.css"), "body { color: #123456; }");
+    fs.writeFileSync(path.join(wsDir, "parent-secret.css"), "body { content: 'LEAKED'; }");
+    const htmlPath = path.join(pageDir, "index.html");
+    fs.writeFileSync(
+      htmlPath,
+      `<!doctype html><html><head>
+        <link rel="stylesheet" href="./ok.css">
+        <link rel="stylesheet" href="../parent-secret.css">
+        <link rel="stylesheet" href="../.env">
+      </head><body><h1>Deck</h1></body></html>`
+    );
+
+    const rendered = renderHtmlFile(htmlPath);
+    assert.ok(rendered.html.includes("#123456"), "Same-dir CSS should be inlined");
+    assert.ok(!rendered.html.includes("LEAKED"), "Parent-dir CSS traversal must be blocked");
+    assert.ok(!rendered.html.includes("SECRET=1"), ".env must never be inlined");
+    assert.ok(rendered.html.includes('data-rp-shim="1"'), "Opaque-origin storage shim must be injected");
+    assert.ok(rendered.blockedAssets >= 2);
+  });
+
+  await test("cross-process sync and async file locks acquire and release cleanly", async () => {
+    const r1 = withSyncFileLock("unit_sync", () => 42);
+    assert.equal(r1, 42);
+    const r2 = await withAsyncFileLock("unit_async", async () => "ok");
+    assert.equal(r2, "ok");
+  });
+
+  // Prepare fixture files for bundled server E2E tests
+  const csvLines = ["编号,项目名称,详细说明,预算金额"];
+  for (let i = 1; i <= 119; i++) {
+    csvLines.push(
+      `${i},"AI 临床研究子项目 ${i}","这是一段很长的中文描述信息用于验证单行紧凑省略与平滑横向纵向滚动布局第 ${i} 条",${i * 1000}`
+    );
+  }
+  const bigCsvPath = path.join(wsDir, "projects_120.csv");
+  fs.writeFileSync(bigCsvPath, "\uFEFF" + csvLines.join("\r\n"), "utf8");
+
+  const sampleHtmlPath = path.join(wsDir, "sample.html");
+  fs.writeFileSync(sampleHtmlPath, "<!doctype html><html><body><h1>Hi</h1><script>window.x=1</script></body></html>");
+
+  const synthPptxPath = path.join(wsDir, "bg-test.pptx");
+  const synthPptxBuf = buildSyntheticPptxWithBgImage();
+  fs.writeFileSync(synthPptxPath, synthPptxBuf);
+
+  // 3. Bundled Sidecar Standalone Server E2E tests
+  const sidecar = await startSidecarStandalone({ RICH_PREVIEW_DATA_DIR: dataDir });
+  try {
+    await test("Sidecar /api/health reports synced version from plugin.json", async () => {
+      const res = await httpRequest(sidecar.port, { reqPath: "/api/health" });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.ok, true);
+      assert.equal(res.json.version, pluginJson.version);
+    });
+
+    await test("Sidecar standalone blocks unauthenticated /api/*, cross-origin, and bad Host", async () => {
+      const noTok = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers: { "Content-Type": "application/json" },
+        body: { path: sampleHtmlPath },
+      });
+      assert.equal(noTok.status, 401);
+
+      const badOrigin = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+          "X-Rich-Preview-Token": sidecar.token,
+        },
+        body: { path: sampleHtmlPath },
+      });
+      assert.equal(badOrigin.status, 403);
+
+      const badHost = await httpRequest(sidecar.port, {
+        method: "GET",
+        reqPath: "/api/health",
+        headers: { Host: "evil.example:9999" },
+      });
+      assert.equal(badHost.status, 403);
+    });
+
+    await test("Sidecar rejects .env/.exe preview and .exe upload even when authenticated", async () => {
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Rich-Preview-Token": sidecar.token,
+      };
+      const envRes = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: path.join(wsDir, ".env"), explicitUserPath: true },
+      });
+      assert.equal(envRes.status, 403);
+
+      const exeUp = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload",
+        headers,
+        body: { filename: "payload.exe", base64: Buffer.from("MZ").toString("base64") },
+      });
+      assert.equal(exeUp.status, 403);
+    });
+
+    await test("Sidecar Excel/CSV preview paginates cleanly at 50 rows/page with smart colWidths", async () => {
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Rich-Preview-Token": sidecar.token,
+      };
+      // Register workspace first
+      await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/files",
+        headers,
+        body: { roots: [wsDir] },
+      });
+
+      const p0 = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: bigCsvPath },
+      });
+      assert.equal(p0.status, 200);
+      assert.equal(p0.json.ok, true);
+      assert.equal(p0.json.data.kind, "excel");
+      assert.equal(p0.json.data.totalRows, 120);
+      assert.equal(p0.json.data.pageSize, 50);
+      assert.equal(p0.json.data.totalPages, 3);
+      assert.equal(p0.json.data.rows.length, 50);
+      assert.equal(p0.json.data.colWidths.length, 4);
+      assert.ok(p0.json.data.colWidths.every((w) => w >= 92 && w <= 240));
+
+      const p1 = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: bigCsvPath, page: 1, pageSize: 50 },
+      });
+      assert.equal(p1.status, 200);
+      assert.equal(p1.json.data.rows[0].rowNumber, 51);
+    });
+
+    await test("Sidecar serves /vendor/purify.min.js cleanly", async () => {
+      const res = await httpRequest(sidecar.port, { reqPath: "/vendor/purify.min.js" });
+      assert.equal(res.status, 200);
+      assert.ok(res.text.includes("DOMPurify") || res.text.length > 5000);
+    });
+  } finally {
+    sidecar.close();
+  }
+
+  // 4. Bundled MCP Server E2E tests
+  const mcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: dataDir });
+  try {
+    await test("MCP initialize reports synced version and resources capability", async () => {
+      const init = await mcp.rpc("initialize", { protocolVersion: "2024-11-05" });
+      assert.equal(init.result.serverInfo.version, pluginJson.version);
+      assert.ok(init.result.capabilities.resources);
+    });
+
+    await test("MCP tools/list claims accurate extensions (no unsupported .xls) and resources/read works", async () => {
+      const tl = await mcp.rpc("tools/list");
+      const viewerTool = tl.result.tools.find((t) => t.name === "open_rich_file_viewer");
+      const exts = viewerTool._meta["com.google.antigravity/ui"].entrypoints[0].extensions;
+      assert.ok(exts.includes(".html"));
+      assert.ok(exts.includes(".xlsx"));
+      assert.ok(!exts.includes(".xls"), ".xls must not be claimed when ExcelJS does not parse BIFF8");
+
+      const rr = await mcp.rpc("resources/read", { uri: "ui://rich-preview/file-viewer.html" });
+      assert.equal(rr.result.contents[0].mimeType, "text/html;profile=mcp-app");
+      assert.ok(rr.result.contents[0].text.length > 100000);
+    });
+
+    await test("MCP preview_file blocks sensitive .env and accepts normal workspace HTML", async () => {
+      const bad = await mcp.rpc("tools/call", {
+        name: "preview_file",
+        arguments: { path: path.join(wsDir, ".env") },
+      });
+      assert.equal(bad.result.isError, true);
+
+      const good = await mcp.rpc("tools/call", {
+        name: "preview_file",
+        arguments: { path: sampleHtmlPath },
+      });
+      assert.notEqual(good.result.isError, true);
+      assert.ok(good.result.content[0].text.includes("sidecar://rich-preview/file_preview/"));
+    });
+
+    await test("MCP app_render_excel_bytes separates cacheKey by extension & rejects >12MB payloads", async () => {
+      const b64 = fs.readFileSync(bigCsvPath).toString("base64");
+      const rCsv = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "data.csv", base64: b64 },
+      });
+      const rTsv = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "data.tsv", base64: b64 },
+      });
+      assert.equal(rCsv.result.structuredContent.ok, true);
+      assert.equal(rCsv.result.structuredContent.pageSize, 50);
+      assert.equal(rCsv.result.structuredContent.totalPages, 3);
+      assert.notEqual(
+        rCsv.result.structuredContent.cacheKey,
+        rTsv.result.structuredContent.cacheKey,
+        "Identical bytes with different extensions must have distinct cacheKeys"
+      );
+
+      // Oversized payload rejected BEFORE decode
+      const hugeFakeB64 = "A".repeat(17 * 1024 * 1024);
+      const rHuge = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "huge.csv", base64: hugeFakeB64 },
+      });
+      assert.equal(rHuge.result.isError, true);
+    });
+
+    await test("MCP app_render_ppt_bytes (fast OOXML) fixes background-image single quotes", async () => {
+      const res = await mcp.rpc("tools/call", {
+        name: "app_render_ppt_bytes",
+        arguments: {
+          filename: "bg-test.pptx",
+          base64: synthPptxBuf.toString("base64"),
+          mode: "fast",
+        },
+      });
+      const sc = res.result.structuredContent;
+      assert.equal(sc.ok, true);
+      assert.equal(sc.kind, "ppt-ooxml");
+      assert.equal(sc.slideCount, 1);
+      assert.ok(sc.firstSlideHtml.includes("Regression Slide Title"));
+      assert.ok(
+        sc.firstSlideHtml.includes("background:url('data:image/png;base64,"),
+        "Background image must use single quotes inside style=\"...\" attribute"
+      );
+      assert.ok(
+        !sc.firstSlideHtml.includes('url("data:'),
+        "Unescaped double quotes must not break style attribute"
+      );
+    });
+
+    await test("MCP app_get_pdf_chunk rejects invalid offsets cleanly", async () => {
+      const res = await mcp.rpc("tools/call", {
+        name: "app_get_pdf_chunk",
+        arguments: { cacheKey: "nonexistent", offset: -5, length: 100 },
+      });
+      assert.equal(res.result.isError, true);
+    });
+  } finally {
+    mcp.close();
+  }
+} finally {
+  try {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  } catch {
+    // ignore Windows file lock timing
+  }
+}
+
+console.log(`\nTest Summary: ${passed} passed, ${failed} failed.`);
+if (failed > 0) process.exit(1);

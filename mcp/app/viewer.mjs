@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import DOMPurify from "dompurify";
 import * as pdfjsLib from "../../sidecars/file_preview/node_modules/pdfjs-dist/build/pdf.min.mjs";
 import * as pdfjsWorker from "../../sidecars/file_preview/node_modules/pdfjs-dist/build/pdf.worker.min.mjs";
 
@@ -10,8 +11,10 @@ import * as pdfjsWorker from "../../sidecars/file_preview/node_modules/pdfjs-dis
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.3.0";
+
 const app = new App(
-  { name: "Rich File Preview", version: "1.2.2" },
+  { name: "Rich File Preview", version: VERSION },
   {},
   { autoResize: false }
 );
@@ -29,6 +32,7 @@ const els = {
 };
 
 const state = {
+  loadGen: 0,
   file: null, // { name, resourceUri }
   ext: "",
   category: "",
@@ -38,7 +42,11 @@ const state = {
   canWrite: false,
   cleanup: null,
   loadedUri: null,
-  // HTML native mode state
+  objectUrls: [],
+  // HTML safe-static + opt-in interactive state (Option A)
+  htmlInteractive: false,
+  htmlTrustedUris: new Set(),
+  htmlStaticMode: "auto", // auto | w1440 | mobile | source
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
   htmlAutoTargetW: null, // null = native 1:1, or numeric width when real overflow is detected
   htmlHudCollapsed: true,
@@ -48,6 +56,9 @@ const state = {
   htmlHudHost: null,
   htmlHudShadow: null,
   htmlSourceOpen: false,
+  htmlResizeHandler: null,
+  htmlVirtualizerInstalled: false,
+  htmlReadyShimInstalled: false,
   // PPT state
   pptMode: "auto",
   pptBlobKey: null,
@@ -64,6 +75,8 @@ const state = {
   xlCacheKey: null,
   xlSheet: null,
   xlPage: 0,
+  xlPageSize: 50,
+  xlWrapCells: false,
   xlSearch: "",
 };
 
@@ -91,6 +104,7 @@ const nativeClientHeightDesc = Object.getOwnPropertyDescriptor(Element.prototype
 const nativeMatchMedia = window.matchMedia.bind(window);
 const nativeDocAddEvt = document.addEventListener.bind(document);
 const nativeWinAddEvt = window.addEventListener.bind(window);
+const nativeWinRemEvt = window.removeEventListener.bind(window);
 
 let virtualViewport = null; // null | { width, height, scale }
 let domContentLoadedShimActive = false;
@@ -104,6 +118,8 @@ function getRealWindowHeight() {
 }
 
 function installViewportVirtualizer() {
+  if (state.htmlVirtualizerInstalled) return;
+  state.htmlVirtualizerInstalled = true;
   try {
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
@@ -154,6 +170,8 @@ function installViewportVirtualizer() {
 }
 
 function installReadyEventShim() {
+  if (state.htmlReadyShimInstalled) return;
+  state.htmlReadyShimInstalled = true;
   document.addEventListener = function (type, listener, options) {
     if (domContentLoadedShimActive && type === "DOMContentLoaded" && typeof listener === "function") {
       queueMicrotask(() => {
@@ -259,6 +277,14 @@ function clearMount() {
       // ignore
     }
     state.cleanup = null;
+  }
+  while (state.objectUrls.length > 0) {
+    const u = state.objectUrls.pop();
+    try {
+      URL.revokeObjectURL(u);
+    } catch {
+      // ignore
+    }
   }
   if (els.mount) els.mount.innerHTML = "";
 }
@@ -570,19 +596,25 @@ function ensureHtmlHud() {
   shadow.getElementById("srcSave")?.addEventListener("click", async () => {
     const btn = shadow.getElementById("srcSave");
     const ta = shadow.getElementById("srcTa");
+    const sessionUri = state.file?.resourceUri;
+    const saveGen = state.loadGen;
+    const snapshotText = ta.value;
+    if (!sessionUri) return;
     try {
       btn.disabled = true;
       btn.textContent = "保存中...";
       await app.request(
         {
           method: "com.google.antigravity/resources/write",
-          params: { uri: state.file.resourceUri, text: ta.value },
+          params: { uri: sessionUri, text: snapshotText },
         },
         PassthroughSchema
       );
-      state.rawText = ta.value;
+      if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
+      state.rawText = snapshotText;
       btn.textContent = "已保存";
       setTimeout(() => {
+        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
         btn.disabled = false;
         btn.textContent = "保存并刷新";
         state.htmlSourceOpen = false;
@@ -590,6 +622,7 @@ function ensureHtmlHud() {
         mountNativeHtmlDocument(true);
       }, 400);
     } catch (err) {
+      if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
       btn.disabled = false;
       btn.textContent = `保存失败: ${err?.message || err}`;
     }
@@ -628,6 +661,7 @@ function updateHtmlHud() {
     <span class="hud-info">${dim}</span>
     <span class="hud-sep"></span>
     <button class="hud-btn ${state.htmlSourceOpen ? "active" : ""}" id="hudSrc">源码</button>
+    <button class="hud-btn" id="hudExitSafe" title="退出交互模式，返回 DOMPurify 安全静态视图">安全静态</button>
     <button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>
   `;
 
@@ -659,6 +693,13 @@ function updateHtmlHud() {
       overlay.classList.add("hidden");
     }
     updateHtmlHud();
+  });
+
+  state.htmlHudShadow.getElementById("hudExitSafe")?.addEventListener("click", () => {
+    if (state.file?.resourceUri) state.htmlTrustedUris.delete(state.file.resourceUri);
+    state.htmlInteractive = false;
+    teardownInteractiveHtml();
+    renderHtmlSafeStatic();
   });
 
   state.htmlHudShadow.getElementById("hudCollapse")?.addEventListener("click", () => {
@@ -830,15 +871,275 @@ function ensureSafeStorage() {
   }
 }
 
+// =========================================================================
+// 1A. OPTION A: SAFE STATIC HTML VIEWER (Default — Zero Untrusted JS Execution)
+// =========================================================================
+
+function sanitizeCssForStatic(cssText) {
+  if (!cssText) return "";
+  return String(cssText)
+    .replace(/@import\b[^;]+;?/gi, "")
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/behavior\s*:[^;]+;?/gi, "")
+    .replace(/-moz-binding\s*:[^;]+;?/gi, "")
+    .replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, "none")
+    .replace(/(^|[},\s])html(?=\s*[,{:.#[\s])/gi, "$1.rp-static-root")
+    .replace(/(^|[},\s])body(?=\s*[,{:.#[\s])/gi, "$1.rp-static-body");
+}
+
+function teardownInteractiveHtml() {
+  if (!state.htmlMounted) return;
+  state.htmlMounted = false;
+  domContentLoadedShimActive = false;
+  virtualViewport = null;
+
+  if (state.htmlResizeHandler) {
+    nativeWinRemEvt("resize", state.htmlResizeHandler);
+    state.htmlResizeHandler = null;
+  }
+
+  document.head.querySelectorAll("[data-rp-user-node]").forEach((n) => n.remove());
+  state.htmlStyleEls = [];
+  state.htmlInlineStyledEls = [];
+
+  if (state.htmlHudHost) {
+    state.htmlHudHost.remove();
+    state.htmlHudHost = null;
+    state.htmlHudShadow = null;
+  }
+  state.htmlSourceOpen = false;
+
+  // Restore clean <html> and <body> attributes
+  const htmlEl = document.documentElement;
+  for (const attr of Array.from(htmlEl.attributes)) {
+    if (attr.name !== "lang") htmlEl.removeAttribute(attr.name);
+  }
+  const bodyEl = document.body;
+  for (const attr of Array.from(bodyEl.attributes)) {
+    bodyEl.removeAttribute(attr.name);
+  }
+  bodyEl.innerHTML = "";
+
+  // Re-attach preserved viewer stylesheet and #rp-root shell
+  if (els.viewerStyle && !els.viewerStyle.isConnected) {
+    document.head.appendChild(els.viewerStyle);
+  }
+  if (els.root && !els.root.isConnected) {
+    bodyEl.appendChild(els.root);
+  }
+  applyTheme(app.getHostContext());
+}
+
+function renderHtmlSafeStatic() {
+  teardownInteractiveHtml();
+  clearMount();
+  hideLoading();
+
+  const parsed = new DOMParser().parseFromString(state.rawText || "", "text/html");
+  const hasScripts = parsed.querySelectorAll("script").length > 0;
+  const m = state.htmlStaticMode;
+
+  els.controls.innerHTML = `
+    <div class="rp-group">
+      <span class="rp-safe-pill" title="已通过 DOMPurify 移除所有脚本与危险标签，保护 Antigravity 宿主会话安全">安全静态</span>
+      <button class="rp-btn ${m === "auto" ? "active" : ""}" data-sm="auto">自适应</button>
+      <button class="rp-btn ${m === "w1440" ? "active" : ""}" data-sm="w1440">1440</button>
+      <button class="rp-btn ${m === "mobile" ? "active" : ""}" data-sm="mobile">移动</button>
+      <button class="rp-btn ${m === "source" ? "active" : ""}" data-sm="source">源码</button>
+    </div>
+    <div class="rp-spacer"></div>
+    <div class="rp-group">
+      <button class="rp-btn warn" id="rpTrustInteractive" title="仅对可信的本地 HTML 启用完整交互脚本与演示模式">信任并启用交互</button>
+      <button class="rp-btn" id="rpOpenSidecar" title="在 Sidecar 独立异源沙箱 iframe 中安全运行脚本（推荐用于外部来源 HTML）">隔离沙箱打开</button>
+    </div>
+  `;
+
+  els.controls.querySelectorAll("[data-sm]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.htmlStaticMode = btn.dataset.sm;
+      renderHtmlSafeStatic();
+    });
+  });
+
+  document.getElementById("rpTrustInteractive")?.addEventListener("click", () => {
+    if (state.file?.resourceUri) state.htmlTrustedUris.add(state.file.resourceUri);
+    state.htmlInteractive = true;
+    showNotice("");
+    mountNativeHtmlDocument(false);
+  });
+
+  document.getElementById("rpOpenSidecar")?.addEventListener("click", async () => {
+    const btn = document.getElementById("rpOpenSidecar");
+    if (!state.file || !state.rawBase64) return;
+    try {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "推送中...";
+      }
+      await callTool("app_open_in_sidecar", {
+        filename: state.file.name || "preview.html",
+        base64: state.rawBase64,
+      });
+      showNotice("已推送至 Rich File Preview 侧边栏异源隔离沙箱（打开侧边栏面板即可交互预览）。");
+      if (btn) btn.textContent = "已推送侧边栏";
+    } catch (err) {
+      showNotice(`推送至侧边栏失败：${err?.message || err}`);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "隔离沙箱打开";
+      }
+    }
+  });
+
+  if (hasScripts && m !== "source") {
+    showNotice("安全静态预览已默认拦截页面内嵌脚本；若该文件可信，点击右上角「信任并启用交互」或「隔离沙箱打开」。");
+  }
+
+  if (m === "source") {
+    const wrap = document.createElement("div");
+    wrap.className = "rp-source-wrap";
+    const bar = document.createElement("div");
+    bar.style.cssText =
+      "display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--rp-border);background:var(--rp-surface);";
+    bar.innerHTML = `
+      <span class="rp-label">${escapeHtml(state.file?.name || "HTML")} — 源码${state.canWrite ? "（可编辑保存）" : "（只读）"}</span>
+      <div class="rp-group">
+        ${state.canWrite ? `<button class="rp-btn active" id="rpStaticSave">保存并刷新</button>` : ""}
+        <button class="rp-btn" id="rpStaticCopy">复制</button>
+      </div>
+    `;
+    const ta = document.createElement("textarea");
+    ta.className = "rp-source-editor";
+    ta.spellcheck = false;
+    ta.readOnly = !state.canWrite;
+    ta.value = state.rawText || "";
+    wrap.appendChild(bar);
+    wrap.appendChild(ta);
+    els.mount.appendChild(wrap);
+
+    document.getElementById("rpStaticCopy")?.addEventListener("click", () => {
+      navigator.clipboard?.writeText(ta.value).catch(() => {});
+    });
+    document.getElementById("rpStaticSave")?.addEventListener("click", async () => {
+      const saveBtn = document.getElementById("rpStaticSave");
+      const sessionUri = state.file?.resourceUri;
+      const saveGen = state.loadGen;
+      const snapshotText = ta.value;
+      if (!sessionUri) return;
+      try {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "保存中...";
+        await app.request(
+          {
+            method: "com.google.antigravity/resources/write",
+            params: { uri: sessionUri, text: snapshotText },
+          },
+          PassthroughSchema
+        );
+        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
+        state.rawText = snapshotText;
+        state.rawBytes = new TextEncoder().encode(snapshotText);
+        state.rawBase64 = uint8ArrayToBase64(state.rawBytes);
+        state.htmlStaticMode = "auto";
+        renderHtmlSafeStatic();
+      } catch (err) {
+        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
+        saveBtn.disabled = false;
+        saveBtn.textContent = `保存失败: ${err?.message || err}`;
+      }
+    });
+    return;
+  }
+
+  // Render sanitized static DOM inside isolated Shadow DOM so page styles never leak to #rp-topbar
+  const outer = document.createElement("div");
+  outer.className = "rp-html-outer" + (m === "auto" ? " fill-mode" : "");
+  const frame = document.createElement("div");
+  frame.className = "rp-html-frame";
+  const shadow = frame.attachShadow({ mode: "open" });
+
+  let combinedCss = "";
+  parsed.querySelectorAll("style").forEach((st) => {
+    combinedCss += `\n${sanitizeCssForStatic(st.textContent || "")}\n`;
+  });
+
+  const cleanBodyHtml = DOMPurify.sanitize(parsed.body ? parsed.body.innerHTML : state.rawText, {
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
+    FORBID_ATTR: [
+      "onerror",
+      "onload",
+      "onclick",
+      "onmouseover",
+      "onmouseenter",
+      "onfocus",
+      "onblur",
+      "onchange",
+      "onsubmit",
+      "formaction",
+      "srcdoc",
+    ],
+    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+  });
+
+  shadow.innerHTML = `
+    <style>
+      :host { display: block; width: 100%; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
+      .rp-static-root, .rp-static-body { min-height: 100%; box-sizing: border-box; }
+      img, svg, video { max-width: 100%; }
+      ${combinedCss}
+    </style>
+    <div class="rp-static-root"><div class="rp-static-body">${cleanBodyHtml}</div></div>
+  `;
+
+  shadow.querySelectorAll("a[href]").forEach((a) => {
+    a.setAttribute("rel", "noopener noreferrer");
+    a.setAttribute("target", "_blank");
+  });
+
+  outer.appendChild(frame);
+  els.mount.appendChild(outer);
+
+  const applyStaticScale = () => {
+    if (m === "auto") {
+      frame.style.width = "100%";
+      frame.style.height = "100%";
+      frame.style.transform = "none";
+      frame.style.margin = "0";
+      return;
+    }
+    const availW = Math.max(240, outer.clientWidth - 16);
+    const availH = Math.max(200, outer.clientHeight - 16);
+    const vw = m === "mobile" ? 390 : 1440;
+    const scale = Math.min(1, availW / vw);
+    const vh = m === "mobile" ? 844 : Math.max(900, Math.round(availH / scale));
+    frame.style.width = `${vw}px`;
+    frame.style.height = `${vh}px`;
+    frame.style.transform = `scale(${scale})`;
+    frame.style.marginRight = `${-(vw - Math.round(vw * scale))}px`;
+    frame.style.marginBottom = `${-(vh - Math.round(vh * scale))}px`;
+    frame.style.marginTop = "8px";
+  };
+
+  applyStaticScale();
+  const ro = new ResizeObserver(applyStaticScale);
+  ro.observe(outer);
+  state.cleanup = () => ro.disconnect();
+}
+
+// =========================================================================
+// 1B. OPT-IN INTERACTIVE FULL-DOCUMENT HTML VIEWER (Reversible!)
+// =========================================================================
+
 async function mountNativeHtmlDocument(isReload = false) {
+  const myGen = state.loadGen;
   state.htmlMounted = true;
   ensureSafeStorage();
   installViewportVirtualizer();
   installReadyEventShim();
 
-  // Remove our own viewer CSS & #rp-root so ZERO viewer rules or elements touch the user's HTML!
-  els.viewerStyle?.remove();
-  els.root?.remove();
+  // Detach (do NOT destroy!) our viewer stylesheet & #rp-root so teardownInteractiveHtml() can restore them cleanly
+  if (els.viewerStyle?.isConnected) els.viewerStyle.remove();
+  if (els.root?.isConnected) els.root.remove();
 
   // If reloading after edit, clean previous user head/body nodes while keeping our HUD intact
   if (isReload) {
@@ -926,6 +1227,7 @@ async function mountNativeHtmlDocument(isReload = false) {
   // 5. Execute scripts in order with DOMContentLoaded/load shim active
   domContentLoadedShimActive = true;
   for (const s of scripts) {
+    if (myGen !== state.loadGen || !state.htmlMounted) return;
     if (s.type && !["text/javascript", "application/javascript", "module"].includes(s.type)) {
       continue;
     }
@@ -959,6 +1261,7 @@ async function mountNativeHtmlDocument(isReload = false) {
 
   // 6. After scripts settle, evaluate auto-fit (stays native 1:1 if page fits; only scales on genuine overflow)
   setTimeout(() => {
+    if (myGen !== state.loadGen || !state.htmlMounted) return;
     if (state.htmlMode === "auto") {
       recomputeAutoFit();
     } else {
@@ -966,28 +1269,62 @@ async function mountNativeHtmlDocument(isReload = false) {
     }
   }, 150);
 
-  // Re-fit whenever Antigravity's side pane is resized by the user
-  let resizeTimer = null;
-  nativeWinAddEvt("resize", (e) => {
-    // Only react to real host window resize (trusted events), not our synthetic dispatches
-    if (e && e.isTrusted === false) return;
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      if (state.htmlMode === "auto") {
-        recomputeAutoFit();
-      } else {
-        applyHtmlViewportMode();
-        updateHtmlHud();
-      }
-    }, 60);
-  });
+  // Register a single deduplicated host resize listener (cleaned up on teardown)
+  if (!state.htmlResizeHandler) {
+    let resizeTimer = null;
+    state.htmlResizeHandler = (e) => {
+      if (!state.htmlMounted) return;
+      if (e && e.isTrusted === false) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (!state.htmlMounted) return;
+        if (state.htmlMode === "auto") {
+          recomputeAutoFit();
+        } else {
+          applyHtmlViewportMode();
+          updateHtmlHud();
+        }
+      }, 60);
+    };
+    nativeWinAddEvt("resize", state.htmlResizeHandler);
+  }
 }
 
 // =========================================================================
 // 2. PPT / PPTX Viewer (Office COM + Pure-JS OOXML Fallback)
 // =========================================================================
 
-async function renderPptFlow(mode = "auto") {
+async function fetchChunkedBinary(cacheKey, totalBytes, chunkSize = 524288, myGen = state.loadGen) {
+  if (!Number.isInteger(totalBytes) || totalBytes <= 0) {
+    throw new Error("无效的分块文件大小。");
+  }
+  const full = new Uint8Array(totalBytes);
+  let offset = 0;
+  while (offset < totalBytes) {
+    if (myGen !== state.loadGen) return null;
+    const ch = await callTool("app_get_pdf_chunk", {
+      cacheKey,
+      offset,
+      length: Math.min(chunkSize, totalBytes - offset),
+    });
+    if (myGen !== state.loadGen) return null;
+    const part = base64ToUint8Array(ch.base64 || "");
+    if (part.length === 0) {
+      throw new Error(`分块读取提前终止（已读取 ${offset} / ${totalBytes} 字节）。`);
+    }
+    if (offset + part.length > totalBytes) {
+      throw new Error("分块数据越界。");
+    }
+    full.set(part, offset);
+    offset += part.length;
+  }
+  if (offset !== totalBytes) {
+    throw new Error(`文件数据不完整（${offset} / ${totalBytes} 字节）。`);
+  }
+  return full;
+}
+
+async function renderPptFlow(mode = "auto", myGen = ++state.loadGen) {
   state.pptMode = mode;
   showLoading(mode === "fast" ? "正在极速解析 PPTX..." : "正在渲染幻灯片（首次转换会自动缓存）...");
   try {
@@ -997,22 +1334,25 @@ async function renderPptFlow(mode = "auto") {
       cacheKey: state.pptBlobKey || undefined,
       mode,
     });
+    if (myGen !== state.loadGen) return;
     if (data.blobKey) state.pptBlobKey = data.blobKey;
     showNotice(data.fallbackNotice || "");
     hideLoading();
 
     if (data.kind === "pdf-chunked") {
-      await fetchAndRenderChunkedPdf(data, "ppt");
+      await fetchAndRenderChunkedPdf(data, "ppt", myGen);
       return;
     }
-    mountPptPlayer(data);
+    mountPptPlayer(data, myGen);
   } catch (err) {
+    if (myGen !== state.loadGen) return;
     showError(err?.message || String(err));
   }
 }
 
-function mountPptPlayer(data) {
+function mountPptPlayer(data, myGen = state.loadGen) {
   clearMount();
+  if (myGen !== state.loadGen) return;
   const slides = data.slides || [];
   const total = slides.length;
   if (total === 0) {
@@ -1053,7 +1393,17 @@ function mountPptPlayer(data) {
   async function fetchSlide(index) {
     if (state.pptSlideCache.has(index)) return state.pptSlideCache.get(index);
     const res = await callTool("app_get_ppt_slide", { cacheKey: data.cacheKey, index });
-    const val = isOffice ? res.dataUri : res.html;
+    if (myGen !== state.loadGen) return null;
+    let val;
+    if (isOffice && res.chunked && res.blobKey) {
+      const bytes = await fetchChunkedBinary(res.blobKey, res.totalBytes, res.chunkSize || 524288, myGen);
+      if (!bytes) return null;
+      const objUrl = URL.createObjectURL(new Blob([bytes], { type: res.mime || "image/png" }));
+      state.objectUrls.push(objUrl);
+      val = objUrl;
+    } else {
+      val = isOffice ? res.dataUri : res.html;
+    }
     state.pptSlideCache.set(index, val);
     return val;
   }
@@ -1157,10 +1507,12 @@ function mountPptPlayer(data) {
 
   async function loadThumbs() {
     for (let i = 0; i < Math.min(slides.length, 30); i++) {
+      if (myGen !== state.loadGen) return;
       const box = thumbs.children[i]?.querySelector(".rp-ppt-thumb-box");
       if (!box || box.dataset.loaded) continue;
       try {
         const val = await fetchSlide(slides[i].index);
+        if (myGen !== state.loadGen || !val) return;
         box.dataset.loaded = "1";
         if (isOffice) {
           box.innerHTML = `<img src="${val}" alt="Slide ${slides[i].index}"/>`;
@@ -1175,6 +1527,7 @@ function mountPptPlayer(data) {
   }
 
   async function goTo(idx) {
+    if (myGen !== state.loadGen) return;
     const clamped = Math.max(0, Math.min(total - 1, idx));
     state.pptSlideIdx = clamped;
     const slide = slides[clamped];
@@ -1192,7 +1545,7 @@ function mountPptPlayer(data) {
 
     try {
       const val = await fetchSlide(slide.index);
-      if (state.pptSlideIdx !== clamped) return;
+      if (myGen !== state.loadGen || state.pptSlideIdx !== clamped || !val) return;
       if (isOffice) {
         frame.innerHTML = `<img src="${val}" alt="Slide ${slide.index}"/>`;
       } else {
@@ -1201,6 +1554,7 @@ function mountPptPlayer(data) {
       updateScale();
       if (clamped + 1 < total) fetchSlide(slides[clamped + 1].index).catch(() => {});
     } catch (err) {
+      if (myGen !== state.loadGen) return;
       frame.innerHTML = `<div style="padding:20px;color:#ef4444;">${escapeHtml(err?.message || err)}</div>`;
     }
   }
@@ -1233,7 +1587,7 @@ function mountPptPlayer(data) {
 // 3. Word Viewer (Instant docx-preview + Office COM PDF High-Fidelity Mode)
 // =========================================================================
 
-async function renderDocxFast() {
+async function renderDocxFast(myGen = ++state.loadGen) {
   clearMount();
   showLoading("正在排版 Word 文档...");
   try {
@@ -1255,6 +1609,7 @@ async function renderDocxFast() {
       breakPages: true,
       useBase64URL: true,
     });
+    if (myGen !== state.loadGen) return;
     hideLoading();
 
     const applyScale = () => {
@@ -1318,44 +1673,42 @@ async function renderDocxFast() {
   }
 }
 
-async function renderWordOfficePdf() {
+async function renderWordOfficePdf(myGen = ++state.loadGen) {
   showLoading("正在调用 Office 转换为高保真 PDF...");
   try {
     const meta = await callTool("app_render_word_pdf_bytes", {
       filename: state.file.name,
       base64: state.rawBase64,
     });
-    await fetchAndRenderChunkedPdf(meta, "word");
+    if (myGen !== state.loadGen) return;
+    await fetchAndRenderChunkedPdf(meta, "word", myGen);
   } catch (err) {
+    if (myGen !== state.loadGen) return;
     if (state.ext === ".docx") {
       showNotice(`Office 转换失败（${err?.message || err}），已自动回退到 docx-preview。`);
-      await renderDocxFast();
+      await renderDocxFast(myGen);
     } else {
       showError(err?.message || String(err));
     }
   }
 }
 
-async function fetchAndRenderChunkedPdf(meta, sourceKind) {
+async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen) {
   showLoading("正在加载 PDF 页面...");
-  const totalBytes = meta.totalBytes || 0;
-  const chunkSize = meta.chunkSize || 524288;
-  const full = new Uint8Array(totalBytes);
-  let offset = 0;
-  while (offset < totalBytes) {
-    const ch = await callTool("app_get_pdf_chunk", {
-      cacheKey: meta.cacheKey,
-      offset,
-      length: Math.min(chunkSize, totalBytes - offset),
-    });
-    const part = base64ToUint8Array(ch.base64);
-    full.set(part, offset);
-    offset += part.length;
-    if (part.length === 0) break;
-  }
+  const full = await fetchChunkedBinary(
+    meta.cacheKey,
+    meta.totalBytes || 0,
+    meta.chunkSize || 524288,
+    myGen
+  );
+  if (!full || myGen !== state.loadGen) return;
 
   clearMount();
   const pdfDoc = await pdfjsLib.getDocument({ data: full, disableWorker: true }).promise;
+  if (myGen !== state.loadGen) {
+    pdfDoc.destroy?.();
+    return;
+  }
   const numPages = pdfDoc.numPages;
   hideLoading();
 
@@ -1364,45 +1717,148 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind) {
   els.mount.appendChild(scroll);
 
   let cancelled = false;
+  let renderGen = 0;
+  let io = null;
+  let timer = null;
+  const activeTasks = new Set();
   const wraps = [];
+  const MAX_RENDERED_CANVASES = 24;
+
+  function cancelPending() {
+    if (io) {
+      io.disconnect();
+      io = null;
+    }
+    for (const task of activeTasks) {
+      try {
+        task.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    activeTasks.clear();
+  }
+
+  // Register cleanup BEFORE starting any page render so switching files mid-render never leaks!
+  const ro = new ResizeObserver(() => {
+    if (state.pdfZoom !== "fit") return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!cancelled) paintPages();
+    }, 180);
+  });
+
+  state.cleanup = () => {
+    cancelled = true;
+    renderGen++;
+    clearTimeout(timer);
+    cancelPending();
+    ro.disconnect();
+    pdfDoc.destroy?.();
+  };
 
   async function paintPages() {
+    const curGen = ++renderGen;
+    cancelPending();
     scroll.innerHTML = "";
     wraps.length = 0;
+
     const first = await pdfDoc.getPage(1);
+    if (cancelled || curGen !== renderGen) return;
     const vp1 = first.getViewport({ scale: 1 });
     const aw = Math.max(200, scroll.clientWidth - 24);
     const scale = state.pdfZoom === "fit" ? Math.min(2.0, aw / vp1.width) : state.pdfZoom;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const estW = Math.round(vp1.width * scale);
+    const estH = Math.round(vp1.height * scale);
+
+    const renderedQueue = [];
+
+    const renderSinglePage = async (pageNum, wrap) => {
+      if (cancelled || curGen !== renderGen) return;
+      if (wrap.dataset.rendered === "1" || wrap.dataset.rendering === "1") return;
+      wrap.dataset.rendering = "1";
+      try {
+        const page = pageNum === 1 ? first : await pdfDoc.getPage(pageNum);
+        if (cancelled || curGen !== renderGen) return;
+        const vp = page.getViewport({ scale });
+        wrap.style.width = `${Math.round(vp.width)}px`;
+        wrap.style.height = `${Math.round(vp.height)}px`;
+
+        let canvas = wrap.querySelector("canvas");
+        if (!canvas) {
+          canvas = document.createElement("canvas");
+          wrap.insertBefore(canvas, wrap.firstChild);
+        }
+        canvas.width = Math.round(vp.width * dpr);
+        canvas.height = Math.round(vp.height * dpr);
+        canvas.style.width = `${Math.round(vp.width)}px`;
+        canvas.style.height = `${Math.round(vp.height)}px`;
+
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const task = page.render({ canvasContext: ctx, viewport: vp });
+        activeTasks.add(task);
+        try {
+          await task.promise;
+        } finally {
+          activeTasks.delete(task);
+        }
+        if (cancelled || curGen !== renderGen) return;
+        wrap.dataset.rendered = "1";
+        renderedQueue.push(wrap);
+
+        while (renderedQueue.length > MAX_RENDERED_CANVASES) {
+          const oldest = renderedQueue.shift();
+          if (oldest && oldest !== wrap && oldest.dataset.visible !== "1") {
+            const oldCanvas = oldest.querySelector("canvas");
+            if (oldCanvas) {
+              oldCanvas.width = 0;
+              oldCanvas.height = 0;
+              oldCanvas.remove();
+            }
+            oldest.dataset.rendered = "0";
+          }
+        }
+      } catch (err) {
+        if (err && err.name !== "RenderingCancelledException") {
+          // ignore transient cancelled errors
+        }
+      } finally {
+        wrap.dataset.rendering = "0";
+      }
+    };
 
     for (let i = 1; i <= numPages; i++) {
-      if (cancelled) return;
-      const page = i === 1 ? first : await pdfDoc.getPage(i);
-      const vp = page.getViewport({ scale });
       const wrap = document.createElement("div");
       wrap.className = "rp-pdf-page";
-      wrap.style.width = `${Math.round(vp.width)}px`;
-      wrap.style.height = `${Math.round(vp.height)}px`;
-
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(vp.width * dpr);
-      canvas.height = Math.round(vp.height * dpr);
-      canvas.style.width = `${Math.round(vp.width)}px`;
-      canvas.style.height = `${Math.round(vp.height)}px`;
+      wrap.dataset.page = String(i);
+      wrap.dataset.rendered = "0";
+      wrap.style.width = `${estW}px`;
+      wrap.style.height = `${estH}px`;
 
       const badge = document.createElement("div");
       badge.className = "rp-pdf-badge";
       badge.textContent = `${i} / ${numPages}`;
-
-      wrap.appendChild(canvas);
       wrap.appendChild(badge);
       scroll.appendChild(wrap);
       wraps.push(wrap);
-
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
     }
+
+    io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const wrap = entry.target;
+          wrap.dataset.visible = entry.isIntersecting ? "1" : "0";
+          if (entry.isIntersecting) {
+            renderSinglePage(Number(wrap.dataset.page), wrap);
+          }
+        }
+      },
+      { root: scroll, rootMargin: "500px 0px" }
+    );
+    for (const w of wraps) io.observe(w);
+    if (wraps[0]) renderSinglePage(1, wraps[0]);
   }
 
   const renderControls = () => {
@@ -1456,31 +1912,15 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind) {
   };
 
   renderControls();
-  await paintPages();
-
-  let timer = null;
-  const ro = new ResizeObserver(() => {
-    if (state.pdfZoom !== "fit") return;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (!cancelled) paintPages();
-    }, 180);
-  });
   ro.observe(scroll);
-
-  state.cleanup = () => {
-    cancelled = true;
-    clearTimeout(timer);
-    ro.disconnect();
-    pdfDoc.destroy?.();
-  };
+  await paintPages();
 }
 
 // =========================================================================
 // 4. Excel / CSV Viewer
 // =========================================================================
 
-async function renderExcelFlow(sheet = null, page = 0) {
+async function renderExcelFlow(sheet = null, page = 0, pageSize = state.xlPageSize || 50, myGen = ++state.loadGen) {
   showLoading("正在解析表格...");
   try {
     const data = await callTool("app_render_excel_bytes", {
@@ -1489,14 +1929,17 @@ async function renderExcelFlow(sheet = null, page = 0) {
       cacheKey: state.xlCacheKey || undefined,
       sheet: sheet || undefined,
       page,
-      pageSize: 250,
+      pageSize,
     });
+    if (myGen !== state.loadGen) return;
     state.xlCacheKey = data.cacheKey;
     state.xlSheet = data.activeSheet;
     state.xlPage = data.page || 0;
+    state.xlPageSize = pageSize;
     hideLoading();
     mountExcelGrid(data);
   } catch (err) {
+    if (myGen !== state.loadGen) return;
     showError(err?.message || String(err));
   }
 }
@@ -1504,17 +1947,27 @@ async function renderExcelFlow(sheet = null, page = 0) {
 function mountExcelGrid(data) {
   clearMount();
 
+  const rowCount = (data.rows || []).length;
+  const startRow = rowCount > 0 ? data.rows[0].rowNumber : 0;
+  const endRow = rowCount > 0 ? data.rows[rowCount - 1].rowNumber : 0;
+
   els.controls.innerHTML = `
     <div class="rp-group">
-      <input id="xlSearch" class="rp-input" style="width:140px;" placeholder="搜索单元格..." value="${escapeHtml(state.xlSearch)}" />
+      <input id="xlSearch" class="rp-input" style="width:128px;" placeholder="筛选本页单元格..." value="${escapeHtml(state.xlSearch)}" />
+      <button class="rp-btn ${state.xlWrapCells ? "active" : ""}" id="xlWrapToggle" title="切换单行省略（推荐，排版整齐）或受限换行显示">${state.xlWrapCells ? "已换行" : "单行紧凑"}</button>
     </div>
     <div class="rp-group">
-      <button class="rp-btn" id="xlPrev" ${data.page <= 0 ? "disabled" : ""}>上一页</button>
+      <button class="rp-btn" id="xlPrev" ${data.page <= 0 ? "disabled" : ""}>◀</button>
       <span class="rp-label">${(data.page || 0) + 1}/${data.totalPages || 1}</span>
-      <button class="rp-btn" id="xlNext" ${data.page + 1 >= data.totalPages ? "disabled" : ""}>下一页</button>
+      <button class="rp-btn" id="xlNext" ${data.page + 1 >= data.totalPages ? "disabled" : ""}>▶</button>
+      <select id="xlPageSize" class="rp-input" title="每页显示行数" style="width:72px;padding:0 3px;">
+        <option value="50" ${state.xlPageSize === 50 ? "selected" : ""}>50行/页</option>
+        <option value="100" ${state.xlPageSize === 100 ? "selected" : ""}>100行/页</option>
+        <option value="200" ${state.xlPageSize === 200 ? "selected" : ""}>200行/页</option>
+      </select>
     </div>
     <div class="rp-spacer"></div>
-    <span class="rp-label">${data.totalRows} 行 × ${data.totalCols} 列</span>
+    <span class="rp-label">${rowCount > 0 ? `${startRow}–${endRow} / ` : ""}${data.totalRows} 行 × ${data.totalCols} 列</span>
   `;
 
   const layout = document.createElement("div");
@@ -1524,12 +1977,14 @@ function mountExcelGrid(data) {
   fbar.className = "rp-xl-formula";
   fbar.innerHTML = `
     <span id="xlRef" class="rp-xl-ref">A1</span>
-    <span id="xlFx" class="rp-xl-fx">点击单元格查看内容或公式</span>
+    <div id="xlFx" class="rp-xl-fx">点击任意单元格查看完整内容或公式（可上下左右滑动浏览）</div>
     <button id="xlCopy" class="rp-btn">复制</button>
   `;
 
   const scroll = document.createElement("div");
   scroll.className = "rp-xl-scroll";
+  const canvas = document.createElement("div");
+  canvas.className = "rp-xl-canvas";
 
   const mergeStart = new Map();
   const mergeShadow = new Set();
@@ -1547,17 +2002,21 @@ function mountExcelGrid(data) {
   }
 
   const table = document.createElement("table");
-  table.className = "rp-xl-table";
+  table.className = "rp-xl-table" + (state.xlWrapCells ? " wrap-cells" : "");
 
+  const rowHdrW = 48;
+  let totalW = rowHdrW;
   const cg = document.createElement("colgroup");
   const c0 = document.createElement("col");
-  c0.style.width = "44px";
+  c0.style.width = `${rowHdrW}px`;
   cg.appendChild(c0);
   for (const w of data.colWidths || []) {
     const col = document.createElement("col");
     col.style.width = `${w}px`;
+    totalW += w;
     cg.appendChild(col);
   }
+  table.style.width = `${totalW}px`;
   table.appendChild(cg);
 
   const thead = document.createElement("thead");
@@ -1596,7 +2055,11 @@ function mountExcelGrid(data) {
         if (m.colspan > 1) td.colSpan = m.colspan;
       }
       const txt = cell ? cell.w : "";
-      td.textContent = txt;
+      const inner = document.createElement("div");
+      inner.className = "rp-xl-cell-inner";
+      inner.textContent = txt;
+      td.appendChild(inner);
+      if (txt) td.title = txt.length > 400 ? `${txt.slice(0, 400)}...` : txt;
       if (cell && cell.t === "n") td.classList.add("num");
       if (kw && txt.toLowerCase().includes(kw)) td.classList.add("hit");
       td.addEventListener("click", () => {
@@ -1604,7 +2067,7 @@ function mountExcelGrid(data) {
         selectedTd = td;
         td.classList.add("selected");
         const ref = `${data.colLetters[cIdx] || ""}${row.rowNumber}`;
-        selectedText = cell?.f ? `${cell.f}  =>  ${txt}` : txt;
+        selectedText = cell?.f ? `${cell.f}\n=> ${txt}` : txt;
         document.getElementById("xlRef").textContent = ref;
         document.getElementById("xlFx").textContent = selectedText || "(空)";
       });
@@ -1614,7 +2077,8 @@ function mountExcelGrid(data) {
   });
 
   table.appendChild(tbody);
-  scroll.appendChild(table);
+  canvas.appendChild(table);
+  scroll.appendChild(canvas);
 
   const sheetsBar = document.createElement("div");
   sheetsBar.className = "rp-xl-sheets";
@@ -1622,7 +2086,7 @@ function mountExcelGrid(data) {
     const tab = document.createElement("button");
     tab.className = "rp-sheet-tab" + (name === data.activeSheet ? " active" : "");
     tab.textContent = name;
-    tab.addEventListener("click", () => renderExcelFlow(name, 0));
+    tab.addEventListener("click", () => renderExcelFlow(name, 0, state.xlPageSize));
     sheetsBar.appendChild(tab);
   }
 
@@ -1631,14 +2095,28 @@ function mountExcelGrid(data) {
   layout.appendChild(sheetsBar);
   els.mount.appendChild(layout);
 
+  document.getElementById("xlWrapToggle")?.addEventListener("click", () => {
+    state.xlWrapCells = !state.xlWrapCells;
+    table.classList.toggle("wrap-cells", state.xlWrapCells);
+    const btn = document.getElementById("xlWrapToggle");
+    if (btn) {
+      btn.classList.toggle("active", state.xlWrapCells);
+      btn.textContent = state.xlWrapCells ? "已换行" : "单行紧凑";
+    }
+  });
+  document.getElementById("xlPageSize")?.addEventListener("change", (e) => {
+    const nextSize = Number(e.target.value) || 50;
+    state.xlPageSize = nextSize;
+    renderExcelFlow(data.activeSheet, 0, nextSize);
+  });
   document.getElementById("xlCopy")?.addEventListener("click", () => {
     if (selectedText) navigator.clipboard?.writeText(selectedText).catch(() => {});
   });
   document.getElementById("xlPrev")?.addEventListener("click", () => {
-    renderExcelFlow(data.activeSheet, Math.max(0, data.page - 1));
+    renderExcelFlow(data.activeSheet, Math.max(0, data.page - 1), state.xlPageSize);
   });
   document.getElementById("xlNext")?.addEventListener("click", () => {
-    renderExcelFlow(data.activeSheet, data.page + 1);
+    renderExcelFlow(data.activeSheet, data.page + 1, state.xlPageSize);
   });
   document.getElementById("xlSearch")?.addEventListener("input", (e) => {
     state.xlSearch = e.target.value;
@@ -1656,10 +2134,19 @@ function mountExcelGrid(data) {
 async function loadFile(file) {
   if (!file || !file.resourceUri) return;
   if (state.loadedUri === file.resourceUri) return;
+
+  const myGen = ++state.loadGen;
+  if (state.htmlMounted) {
+    teardownInteractiveHtml();
+  }
+  clearMount();
+
   state.loadedUri = file.resourceUri;
   state.file = file;
   state.ext = extOf(file.name);
   state.category = categoryOf(state.ext);
+  state.htmlInteractive = state.htmlTrustedUris.has(file.resourceUri);
+  state.htmlStaticMode = "auto";
   state.pptBlobKey = null;
   state.pptSlideIdx = 0;
   state.xlCacheKey = null;
@@ -1679,6 +2166,7 @@ async function loadFile(file) {
 
   try {
     const res = await app.readServerResource({ uri: file.resourceUri });
+    if (myGen !== state.loadGen) return;
     const item = res?.contents?.[0];
     if (!item) throw new Error("宿主未返回文件内容。");
 
@@ -1695,17 +2183,21 @@ async function loadFile(file) {
     }
 
     if (state.category === "html") {
-      await mountNativeHtmlDocument(false);
+      if (state.htmlInteractive) {
+        await mountNativeHtmlDocument(false);
+      } else {
+        renderHtmlSafeStatic();
+      }
     } else if (state.category === "ppt") {
-      await renderPptFlow("auto");
+      await renderPptFlow("auto", myGen);
     } else if (state.category === "word") {
       if (state.ext === ".docx") {
-        await renderDocxFast();
+        await renderDocxFast(myGen);
       } else {
-        await renderWordOfficePdf();
+        await renderWordOfficePdf(myGen);
       }
     } else if (state.category === "excel") {
-      await renderExcelFlow(null, 0);
+      await renderExcelFlow(null, 0, state.xlPageSize, myGen);
     } else {
       hideLoading();
       clearMount();
@@ -1719,6 +2211,7 @@ async function loadFile(file) {
       els.mount.appendChild(wrap);
     }
   } catch (err) {
+    if (myGen !== state.loadGen) return;
     showError(err?.message || String(err));
   }
 }

@@ -9,11 +9,11 @@ Use this skill to render rich local documents inside Antigravity Desktop's side 
 
 ## Supported Formats & Engines
 
-- **HTML / Web PPT (`.html`, `.htm`)**: Full iframe rendering with local relative CSS/JS/image inlining, hot-reload on save, and a **16:9 Scaled Deck Mode** designed for narrow side panes.
-- **PowerPoint (`.pptx`, `.ppt`)**: Hybrid engine — uses local Microsoft PowerPoint COM (cached crisp PNG slides + speaker notes) or LibreOffice when available, with automatic fallback to a zero-dependency pure-JS OOXML slide renderer.
+- **HTML / Web PPT (`.html`, `.htm`)**: Safe-by-default DOMPurify static preview in the MCP App file viewer (with explicit 1-click trust opt-in or isolated opaque-origin Sidecar sandbox handoff), local directory-confined asset inlining, hot-reload on save, and scaled deck modes designed for narrow side panes.
+- **PowerPoint (`.pptx`, `.ppt`)**: Hybrid engine — macro-disabled (`AutomationSecurity=3`) local Microsoft PowerPoint COM (atomic cached PNG slides + speaker notes) or LibreOffice when available, with automatic fallback to a zero-dependency pure-JS OOXML slide renderer.
 - **Word (`.docx`, `.doc`, `.rtf`)**: Instant `.docx` rendering via `docx-preview` with auto-fit side-pane scaling, plus 1-click switch to high-fidelity Office/LibreOffice PDF rendering (used automatically for `.doc`/`.rtf`).
-- **Excel & CSV (`.xlsx`, `.xls`, `.xlsm`, `.csv`, `.tsv`)**: Multi-sheet spreadsheet viewer with SheetJS, merged cells, formula bar, search, pagination, and UTF-8/GB18030 Chinese CSV auto-detection.
-- **PDF / Markdown / SVG / Images**: Bundled offline PDF.js, GFM Markdown renderer, and zoomable image/SVG viewer.
+- **Excel & CSV (`.xlsx`, `.xlsm`, `.csv`, `.tsv`)**: Multi-sheet spreadsheet viewer powered by **ExcelJS** with compact paginated 50-row default layout, generous 2-axis scrolling space, single-line ellipsis + optional bounded wrap, expandable formula/cell inspector, merged cells, and UTF-8/GB18030 Chinese CSV auto-detection.
+- **PDF / Markdown / SVG / Images**: Lazy-rendered offline PDF.js, DOMPurify-sanitized GFM Markdown renderer, and zoomable image/SVG viewer.
 
 ## Workflow
 

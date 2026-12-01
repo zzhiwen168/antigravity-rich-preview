@@ -9,6 +9,7 @@
   <script src="/vendor/jszip.min.js"></script>
   <script src="/vendor/docx-preview.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -47,7 +48,7 @@
             <path d="M16.5 10a6.5 6.5 0 1 1-1.7-4.4M16.5 3.5v3.2h-3.2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
-        <button id="btnOpenExternal" class="icon-btn" title="使用系统默认程序打开" disabled>
+        <button id="btnOpenExternal" class="icon-btn" title="在文件管理器中定位" disabled>
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M11 4h5v5M16 4l-7 7M9 5H5.5A1.5 1.5 0 0 0 4 6.5v8A1.5 1.5 0 0 0 5.5 16h8a1.5 1.5 0 0 0 1.5-1.5V11" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
@@ -145,7 +146,7 @@
             <pre id="errorMessage" class="error-msg"></pre>
             <div class="error-actions">
               <button id="btnErrorRetry" class="primary-btn">重试</button>
-              <button id="btnErrorExternal" class="secondary-btn">用系统默认程序打开</button>
+              <button id="btnErrorExternal" class="secondary-btn">在文件管理器中定位</button>
             </div>
           </div>
         </div>

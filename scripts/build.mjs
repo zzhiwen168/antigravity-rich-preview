@@ -25,6 +25,8 @@ const mcpRequire = createRequire(path.join(DEPS_ROOT, "mcp", "package.json"));
 const { build } = mcpRequire("esbuild");
 
 const NODE_PATHS = [MCP_NM, SIDECAR_NM];
+const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
+const PLUGIN_VERSION = PLUGIN_MANIFEST.version || "1.3.0";
 const ESM_CJS_BANNER =
   'import { createRequire as __rpCreateRequire } from "node:module"; const require = __rpCreateRequire(import.meta.url);';
 
@@ -52,10 +54,14 @@ async function buildMcpAppHtml() {
     format: "iife",
     platform: "browser",
     target: ["es2022"],
+    charset: "utf8",
     nodePaths: NODE_PATHS,
     plugins: [pdfAliasPlugin],
     write: false,
-    define: { "process.env.NODE_ENV": '"production"' },
+    define: {
+      "process.env.NODE_ENV": '"production"',
+      __RP_VERSION__: JSON.stringify(PLUGIN_VERSION),
+    },
   });
 
   const bundledJs = res.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
@@ -116,6 +122,7 @@ async function buildMcpServer() {
     format: "esm",
     target: ["node20"],
     nodePaths: NODE_PATHS,
+    define: { __RP_VERSION__: JSON.stringify(PLUGIN_VERSION) },
     banner: { js: ESM_CJS_BANNER },
   });
   const kb = (fs.statSync(outPath).size / 1024).toFixed(1);
@@ -135,6 +142,7 @@ async function buildSidecarServer() {
     target: ["node20"],
     external: ["sidecar_sdk"],
     nodePaths: NODE_PATHS,
+    define: { __RP_VERSION__: JSON.stringify(PLUGIN_VERSION) },
     banner: { js: ESM_CJS_BANNER },
   });
   const kb = (fs.statSync(outPath).size / 1024).toFixed(1);
@@ -150,6 +158,7 @@ function copySidecarVendors() {
     ["pdf.min.mjs", ["pdfjs-dist", "build", "pdf.min.mjs"]],
     ["pdf.worker.min.mjs", ["pdfjs-dist", "build", "pdf.worker.min.mjs"]],
     ["marked.min.js", ["marked", "marked.min.js"]],
+    ["purify.min.js", ["dompurify", "dist", "purify.min.js"]],
   ];
   let totalBytes = 0;
   for (const [name, relParts] of files) {
@@ -158,7 +167,7 @@ function copySidecarVendors() {
     fs.copyFileSync(src, dst);
     totalBytes += fs.statSync(dst).size;
   }
-  console.log(`[4/4] Copied 5 sidecar vendor bundles (${(totalBytes / 1024).toFixed(1)} KB)`);
+  console.log(`[4/4] Copied ${files.length} sidecar vendor bundles (${(totalBytes / 1024).toFixed(1)} KB)`);
 }
 
 await buildMcpAppHtml();
