@@ -1,6 +1,6 @@
 {
   "name": "rich-preview-mcp",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "private": true,
   "type": "module",
   "description": "MCP App custom file viewer and agent bridge for Rich File Preview.",

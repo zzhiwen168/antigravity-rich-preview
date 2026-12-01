@@ -12,8 +12,8 @@
 通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖）：
 
 - **HTML / 网页 PPT（`.html`, `.htm`）**
-  - **默认安全静态模式（Zero-JS Safe Preview）**：通过内置 **DOMPurify** 清洗并隔离在 Shadow DOM 中渲染，默认零不可信脚本执行，防止恶意 HTML 触碰宿主 MCP App 桥接会话。
-  - **一键信任交互 / 隔离沙箱**：顶部控制条支持一键 **「信任并启用交互」**（仅对可信文件启用完整脚本与原生全文档挂载，支持 `自动 / 原生 / 1440 / 1600 / 1920 / 移动` 虚拟视口与页码保持，可随时一键退回安全静态视图）或 **「隔离沙箱打开」**（推送至 Sidecar 的异源 `sandbox="allow-scripts"` iframe 运行）。
+  - **默认完整交互渲染**：点击 `.html`/`.htm` 直接原生挂载真实 `<html>`/`<body>` 并完整运行页面脚本、Canvas/SVG 动画与网页 PPT 演示，右上角零占位悬浮控制条支持 `自动 / 原生 / 1440 / 1600 / 1920 / 移动` 虚拟视口缩放与页码保持。
+  - **一键切换安全静态 / 隔离沙箱**：悬浮控制条内置 **`安全静态`** 切换（DOMPurify + Shadow DOM 零脚本净化预览），静态视图亦支持一键 **「隔离沙箱打开」**（推送至 Sidecar 的异源 `sandbox="allow-scripts"` iframe 运行）。
   - 内置 **`源码`** 视图，支持在具备写权限时直接编辑并保存写回本地文件（严格绑定当前文件会话 URI）。
 - **PowerPoint（`.pptx`, `.ppt`）**
   - **双引擎自动选择**：Windows 本机检测到 Microsoft PowerPoint 时，经跨进程锁与 `AutomationSecurity=3`（强制禁用宏）静默调用 COM 导出高清 PNG 幻灯片 + 提取演讲备注（原子发布缓存）；跨平台支持 LibreOffice 无头转换；无 Office 环境或失败时自动回退内置零依赖纯 JS **OOXML 解析渲染器**（内置 ZIP 炸弹体积上限保护）。

@@ -9,7 +9,7 @@ Use this skill to render rich local documents inside Antigravity Desktop's side 
 
 ## Supported Formats & Engines
 
-- **HTML / Web PPT (`.html`, `.htm`)**: Safe-by-default DOMPurify static preview in the MCP App file viewer (with explicit 1-click trust opt-in or isolated opaque-origin Sidecar sandbox handoff), local directory-confined asset inlining, hot-reload on save, and scaled deck modes designed for narrow side panes.
+- **HTML / Web PPT (`.html`, `.htm`)**: Interactive full-document HTML preview by default in the MCP App file viewer (with 1-click switch to DOMPurify safe-static preview or isolated opaque-origin Sidecar sandbox), local directory-confined asset inlining, hot-reload on save, and scaled deck modes designed for narrow side panes.
 - **PowerPoint (`.pptx`, `.ppt`)**: Hybrid engine — macro-disabled (`AutomationSecurity=3`) local Microsoft PowerPoint COM (atomic cached PNG slides + speaker notes) or LibreOffice when available, with automatic fallback to a zero-dependency pure-JS OOXML slide renderer.
 - **Word (`.docx`, `.doc`, `.rtf`)**: Instant `.docx` rendering via `docx-preview` with auto-fit side-pane scaling, plus 1-click switch to high-fidelity Office/LibreOffice PDF rendering (used automatically for `.doc`/`.rtf`).
 - **Excel & CSV (`.xlsx`, `.xlsm`, `.csv`, `.tsv`)**: Multi-sheet spreadsheet viewer powered by **ExcelJS** with compact paginated 50-row default layout, generous 2-axis scrolling space, single-line ellipsis + optional bounded wrap, expandable formula/cell inspector, merged cells, and UTF-8/GB18030 Chinese CSV auto-detection.

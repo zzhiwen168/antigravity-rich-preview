@@ -49,9 +49,9 @@ const state = {
   cleanup: null,
   loadedUri: null,
   objectUrls: [],
-  // HTML safe-static + opt-in interactive state (Option A)
-  htmlInteractive: false,
-  htmlTrustedUris: new Set(),
+  // HTML interactive-by-default + 1-click safe-static toggle
+  htmlInteractive: true,
+  htmlStaticUris: new Set(),
   htmlStaticMode: "auto", // auto | w1440 | mobile | source
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
   htmlAutoTargetW: null, // null = native 1:1, or numeric width when real overflow is detected
@@ -730,7 +730,7 @@ function updateHtmlHud() {
   });
 
   state.htmlHudShadow.getElementById("hudExitSafe")?.addEventListener("click", () => {
-    if (state.file?.resourceUri) state.htmlTrustedUris.delete(state.file.resourceUri);
+    if (state.file?.resourceUri) state.htmlStaticUris.add(state.file.resourceUri);
     state.htmlInteractive = false;
     teardownInteractiveHtml();
     renderHtmlSafeStatic();
@@ -996,7 +996,7 @@ function renderHtmlSafeStatic() {
   });
 
   document.getElementById("rpTrustInteractive")?.addEventListener("click", () => {
-    if (state.file?.resourceUri) state.htmlTrustedUris.add(state.file.resourceUri);
+    if (state.file?.resourceUri) state.htmlStaticUris.delete(state.file.resourceUri);
     state.htmlInteractive = true;
     showNotice("");
     mountNativeHtmlDocument(false);
@@ -2473,7 +2473,7 @@ async function loadFile(file) {
   state.file = file;
   state.ext = extOf(file.name);
   state.category = categoryOf(state.ext);
-  state.htmlInteractive = state.htmlTrustedUris.has(file.resourceUri);
+  state.htmlInteractive = !state.htmlStaticUris.has(file.resourceUri);
   state.htmlStaticMode = "auto";
   state.pptBlobKey = null;
   state.pptSlideIdx = 0;

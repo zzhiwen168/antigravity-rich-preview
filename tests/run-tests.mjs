@@ -366,10 +366,12 @@ try {
     assert.ok(noComments.includes("excel-grid-canvas"), "Compact scrollable spreadsheet canvas missing");
   });
 
-  await test("MCP App bundle defaults HTML to DOMPurify safe static preview & fast CSV/spreadsheet UI", () => {
+  await test("MCP App bundle defaults HTML to interactive mode with 1-click safe-static toggle & fast CSV UI", () => {
+    const src = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.mjs"), "utf8");
+    assert.ok(src.includes("htmlInteractive: true"), "HTML viewer should default to interactive mode");
     const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
-    assert.ok(bundle.includes("安全静态"), "Safe static HTML badge missing from MCP App bundle");
-    assert.ok(bundle.includes("信任并启用交互"), "Explicit trust opt-in button missing");
+    assert.ok(bundle.includes("安全静态"), "Safe static HTML toggle missing from MCP App bundle");
+    assert.ok(bundle.includes("信任并启用交互"), "Return-to-interactive button missing");
     assert.ok(bundle.includes("隔离沙箱打开"), "Sidecar isolated sandbox handoff button missing");
     assert.ok(bundle.includes("rp-xl-canvas"), "Scrollable Excel canvas missing");
     assert.ok(bundle.includes("50行/页"), "50-row pagination option missing");
