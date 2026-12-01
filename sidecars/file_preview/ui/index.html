@@ -53,13 +53,57 @@
             <path d="M11 4h5v5M16 4l-7 7M9 5H5.5A1.5 1.5 0 0 0 4 6.5v8A1.5 1.5 0 0 0 5.5 16h8a1.5 1.5 0 0 0 1.5-1.5V11" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
+        <button id="btnSettings" class="icon-btn" title="多窗口与内存上限设置">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="10" cy="10" r="2.7"/>
+            <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
     </header>
 
-    <!-- Contextual Sub-Toolbar (Format-specific controls) -->
-    <div id="subToolbar" class="subtoolbar hidden"></div>
+    <!-- Settings Popover -->
+    <div id="settingsPopover" class="settings-popover hidden" role="dialog" aria-label="预览窗口设置">
+      <div class="settings-title-row">
+        <span class="settings-title">多文件预览设置</span>
+        <span id="settingsUsage" class="settings-usage">0 / 3</span>
+      </div>
+      <div class="settings-row">
+        <label class="settings-label" for="settingMaxTabsRange">最大同时预览窗口数</label>
+        <div class="settings-stepper">
+          <button type="button" id="btnMaxTabsMinus" class="mini-btn">-</button>
+          <span id="settingMaxTabsVal" class="settings-val">3</span>
+          <button type="button" id="btnMaxTabsPlus" class="mini-btn">+</button>
+        </div>
+      </div>
+      <input id="settingMaxTabsRange" type="range" min="1" max="8" step="1" value="3" class="settings-range" />
+      <p class="settings-hint">默认 3 个（可设 1–8）。超出上限时将自动关闭最早未固定的预览窗口并释放内存。</p>
+      <div class="settings-row">
+        <span class="settings-label">多文件显示方式</span>
+        <div class="settings-seg">
+          <button type="button" id="btnSetLayoutTabs" class="tb-btn active">标签页</button>
+          <button type="button" id="btnSetLayoutSplit" class="tb-btn">并排分屏</button>
+        </div>
+      </div>
+      <div class="settings-footer">
+        <button type="button" id="btnCloseUnpinned" class="mini-link">关闭未固定窗口</button>
+        <button type="button" id="btnCloseSettings" class="mini-btn">完成</button>
+      </div>
+    </div>
 
-    <!-- Optional Warning/Fallback Banner -->
+    <!-- Multi-Tab Strip -->
+    <div id="tabBar" class="tabbar hidden">
+      <div id="tabList" class="tab-list"></div>
+      <div class="tabbar-actions">
+        <div class="tabbar-seg">
+          <button id="btnLayoutTabs" class="tb-btn active" title="单窗口标签页切换（秒切且保留滚动与页码）">标签</button>
+          <button id="btnLayoutSplit" class="tb-btn" title="同时并排展示全部已打开的预览窗口">分屏</button>
+        </div>
+        <button id="btnTabQuota" class="tab-quota-pill" title="点击调整最大同时预览窗口数">0 / 3</button>
+      </div>
+    </div>
+
+    <!-- Optional Global Warning/Toast Banner -->
     <div id="noticeBanner" class="notice-banner hidden"></div>
 
     <!-- Main Body -->
@@ -151,8 +195,8 @@
           </div>
         </div>
 
-        <!-- Active Content Container -->
-        <div id="viewerMount" class="viewer-mount hidden"></div>
+        <!-- Active Multi-Pane Content Container -->
+        <div id="panesHost" class="panes-host hidden"></div>
       </main>
     </div>
 

@@ -8,8 +8,8 @@
 
 ## 核心特性 / Features
 
-### 1. 点击即自动渲染（MCP App Custom File Viewer）
-通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖）：
+### 1. 点击即自动渲染 + 多文件会话标签栏（MCP App Custom File Viewer）
+通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖），并内置 **多文件标签栏（默认最多保留 3 个窗口，可在右上角 `⚙️` 调整 1–8 个）**，点击新文件不再丢失上一个预览，支持固定标签（`📌`）与超出上限自动 LRU 淘汰释放内存：
 
 - **HTML / 网页 PPT（`.html`, `.htm`）**
   - **默认完整交互渲染**：点击 `.html`/`.htm` 直接原生挂载真实 `<html>`/`<body>` 并完整运行页面脚本、Canvas/SVG 动画与网页 PPT 演示，右上角零占位悬浮控制条支持 `自动 / 原生 / 1440 / 1600 / 1920 / 移动` 虚拟视口缩放与页码保持。
@@ -26,14 +26,15 @@
   - **ExcelJS 懒提取引擎**：`.xlsx` / `.xlsm` 采用无高危漏洞的 **ExcelJS** 按工作表与可见页懒加载，自动裁切尾部幽灵空白行列。
   - **专业表格交互与平滑排版**：默认每页 **50 行**（可切 `50 / 100 / 200 行/页`）、**首行表头冻结**（翻页/滚动列名始终置顶）、**点击列标题数值感知排序**（`▲/▼`）、**全表跨页实时搜索**、**拖拽列边界自由调宽**、**单行紧凑省略**（可选切换受限自动换行）与顶部可展开单元格详情/公式栏，四周留足舒适滑动留白空间。
 
-### 2. 独立 Sidecar 侧边栏面板（无 10 MiB 限制 + 异源隔离沙箱）
+### 2. 独立 Sidecar 多窗口面板（标签页 / 并排分屏 + 内存上限可控）
 在 Antigravity 右侧栏 **`+`** 菜单或左侧栏 **Plugins** 打开 **File Preview** 面板，补足 `antigravity-file://` 的 10 MiB 单文件边界：
+- **多文件同时预览与分屏对比**：支持一次打开多个文件（含一次拖入/多选多个文件），顶部标签栏可一键切换 **`标签`**（0ms 秒切且保留滚动/页码状态）或 **`分屏`**（同时并排显示 2–3 个窗口对比查看）；点击右上角 **`⚙️`** 可自定义 **最大同时预览窗口数（1–8，默认 3 个）**，支持固定关键窗口（`📌`），超出上限自动关闭最早未固定窗口并彻底销毁 PDF/iframe 释放内存。
 - **严格隔离安全**：HTML 预览采用无 `allow-same-origin` 的异源 `<iframe sandbox="allow-scripts allow-forms allow-downloads">`（可选关闭 JS），Markdown 经 DOMPurify 净化，本地资源内联严格限制在当前 HTML 所在目录内，敏感凭证文件与可执行程序一律拒绝读取或启动（文件操作仅在系统文件管理器中定位选中）。
 - 自动扫描当前工作区可预览文件、支持拖拽/本地文件选择器、历史记录与路径直达，并支持保存时自动热刷新。
 - 附带 **PDF（懒加载）、Markdown、SVG 与图片** 离线预览。
 
-### 3. Agent MCP 联动（`preview_file` / `list_previewable_files`）
-内置 MCP 工具、Skill 与 Rule：当 Agent 生成或修改 HTML / PPT / Word / Excel 文件时，可自动推送到侧边栏预览面板。
+### 3. Agent MCP 联动（`preview_file` / `list_previewable_files` / `configure_preview`）
+内置 MCP 工具、Skill 与 Rule：当 Agent 生成或修改 HTML / PPT / Word / Excel 文件时，可自动推送到侧边栏预览面板，也可通过 `configure_preview` 随时调整最大同时预览窗口数（默认 3）与默认布局模式。
 
 ---
 

@@ -83,6 +83,29 @@ async function buildMcpAppHtml() {
 </head>
 <body>
   <div id="rp-root">
+    <div id="rp-tabbar" class="rp-hidden">
+      <div id="rp-tab-list" class="rp-tab-list"></div>
+      <div class="rp-tabbar-right">
+        <button id="rp-quota-btn" class="rp-quota-btn" title="设置最大同时预览窗口数（默认 3）">⚙️ 1/3</button>
+      </div>
+    </div>
+    <div id="rp-settings-pop" class="rp-settings-pop rp-hidden">
+      <div class="rp-set-head">
+        <span>多文件预览上限</span>
+        <span id="rp-set-usage" class="rp-set-usage">1 / 3</span>
+      </div>
+      <div class="rp-set-row">
+        <button type="button" id="rp-set-minus" class="rp-btn">-</button>
+        <input id="rp-set-range" type="range" min="1" max="8" step="1" value="3" style="flex:1;accent-color:var(--rp-accent);" />
+        <button type="button" id="rp-set-plus" class="rp-btn">+</button>
+        <span id="rp-set-val" class="rp-set-val">3</span>
+      </div>
+      <div class="rp-set-hint">默认 3 个（可设 1–8）。超出上限自动关闭最早未固定标签以节省内存。</div>
+      <div class="rp-set-foot">
+        <button type="button" id="rp-set-clear" class="rp-btn">关闭未固定</button>
+        <button type="button" id="rp-set-close" class="rp-btn active">完成</button>
+      </div>
+    </div>
     <header id="rp-topbar">
       <div class="rp-file-meta">
         <span id="rp-badge" class="rp-badge">FILE</span>

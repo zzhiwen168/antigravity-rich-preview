@@ -9,6 +9,9 @@ const MAX_UPLOADS = 25;
 const MAX_UPLOADS_BYTES = 200 * 1024 * 1024;
 const MAX_BLOBS = 40;
 const MAX_BLOBS_BYTES = 120 * 1024 * 1024;
+export const DEFAULT_MAX_OPEN_TABS = 3;
+export const MIN_OPEN_TABS = 1;
+export const MAX_OPEN_TABS_LIMIT = 8;
 
 let resolvedPaths = null;
 
@@ -195,6 +198,15 @@ export async function withAsyncFileLock(lockName, fn, options = {}) {
   }
 }
 
+export function normalizeSettings(raw = {}) {
+  const n = Number(raw?.maxOpenTabs);
+  const maxOpenTabs = Number.isFinite(n)
+    ? Math.max(MIN_OPEN_TABS, Math.min(MAX_OPEN_TABS_LIMIT, Math.round(n)))
+    : DEFAULT_MAX_OPEN_TABS;
+  const layoutMode = raw?.layoutMode === "split" ? "split" : "tabs";
+  return { maxOpenTabs, layoutMode };
+}
+
 export function defaultState() {
   return {
     seq: 0,
@@ -202,6 +214,7 @@ export function defaultState() {
     preferredMode: "auto",
     workspaceRoots: [],
     recentFiles: [],
+    settings: normalizeSettings(),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -217,6 +230,7 @@ export function readState() {
       ...parsed,
       workspaceRoots: Array.isArray(parsed.workspaceRoots) ? parsed.workspaceRoots : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles : [],
+      settings: normalizeSettings(parsed.settings),
     };
   } catch (err) {
     // Preserve corrupt state file for debugging instead of silently losing it
@@ -227,6 +241,21 @@ export function readState() {
     }
     return defaultState();
   }
+}
+
+export function updateSettings(partial = {}, options = {}) {
+  return withSyncFileLock("state", () => {
+    const state = readState();
+    const merged = normalizeSettings({ ...state.settings, ...(partial || {}) });
+    return writeState(
+      {
+        ...state,
+        settings: merged,
+        updatedAt: new Date().toISOString(),
+      },
+      { throwOnError: Boolean(options.throwOnError) }
+    );
+  });
 }
 
 export function writeState(nextState, { throwOnError = false } = {}) {

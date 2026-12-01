@@ -1,4 +1,4 @@
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.0.0" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.4.0" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -9,7 +9,22 @@ const els = {
   btnAutoReload: document.getElementById("btnAutoReload"),
   btnRefresh: document.getElementById("btnRefresh"),
   btnOpenExternal: document.getElementById("btnOpenExternal"),
-  subToolbar: document.getElementById("subToolbar"),
+  btnSettings: document.getElementById("btnSettings"),
+  settingsPopover: document.getElementById("settingsPopover"),
+  settingsUsage: document.getElementById("settingsUsage"),
+  btnMaxTabsMinus: document.getElementById("btnMaxTabsMinus"),
+  btnMaxTabsPlus: document.getElementById("btnMaxTabsPlus"),
+  settingMaxTabsVal: document.getElementById("settingMaxTabsVal"),
+  settingMaxTabsRange: document.getElementById("settingMaxTabsRange"),
+  btnSetLayoutTabs: document.getElementById("btnSetLayoutTabs"),
+  btnSetLayoutSplit: document.getElementById("btnSetLayoutSplit"),
+  btnCloseUnpinned: document.getElementById("btnCloseUnpinned"),
+  btnCloseSettings: document.getElementById("btnCloseSettings"),
+  tabBar: document.getElementById("tabBar"),
+  tabList: document.getElementById("tabList"),
+  btnLayoutTabs: document.getElementById("btnLayoutTabs"),
+  btnLayoutSplit: document.getElementById("btnLayoutSplit"),
+  btnTabQuota: document.getElementById("btnTabQuota"),
   noticeBanner: document.getElementById("noticeBanner"),
   fileDrawer: document.getElementById("fileDrawer"),
   drawerSearch: document.getElementById("drawerSearch"),
@@ -33,16 +48,18 @@ const els = {
   errorMessage: document.getElementById("errorMessage"),
   btnErrorRetry: document.getElementById("btnErrorRetry"),
   btnErrorExternal: document.getElementById("btnErrorExternal"),
-  viewerMount: document.getElementById("viewerMount"),
+  panesHost: document.getElementById("panesHost"),
   dropOverlay: document.getElementById("dropOverlay"),
 };
 
 const appState = {
-  currentPath: null,
-  currentMode: "auto",
-  currentMtimeMs: 0,
-  currentMeta: null,
-  currentData: null,
+  settings: {
+    maxOpenTabs: 3,
+    layoutMode: "tabs", // "tabs" | "split"
+  },
+  tabs: [], // TabSession[]
+  activeTabId: null,
+  nextTabSeq: 1,
   lastSeenSeq: -1,
   autoReload: true,
   drawerOpen: BOOT.viewMode === "sidebar",
@@ -52,40 +69,16 @@ const appState = {
   workspaceFiles: [],
   recentFiles: [],
   capabilities: null,
-  // Format-specific state
-  loadGen: 0,
-  htmlViewMode: "fill", // fill | deck | desktop | mobile | source
-  htmlAllowScripts: true,
-  pptSlideIdx: 0,
-  pptZoom: "fit", // fit | number
-  pptShowThumbs: BOOT.viewMode === "sidebar",
-  pptShowNotes: false,
-  pptImageCache: new Map(),
-  docxZoom: "fit", // fit | number
-  pdfZoom: "fit", // fit | number
-  mdShowSource: false,
-  svgShowSource: false,
-  imgZoom: "fit",
-  imgChecker: true,
-  excelSheet: null,
-  excelPage: 0,
-  excelPageSize: 50,
-  excelWrapCells: false,
-  excelHasHeader: true,
-  excelSortCol: -1,
-  excelSortDir: "none",
-  excelDelimiter: "auto",
-  excelSearch: "",
-  excelCustomWidths: new Map(),
-  activeCleanup: null,
 };
 
 let pdfjsLibPromise = null;
+let globalNoticeTimer = null;
 
 async function rawFetch(url, options = {}) {
-  const fn = window.sidecar && typeof window.sidecar.fetch === "function"
-    ? window.sidecar.fetch.bind(window.sidecar)
-    : window.fetch.bind(window);
+  const fn =
+    window.sidecar && typeof window.sidecar.fetch === "function"
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : window.fetch.bind(window);
   return fn(url, options);
 }
 
@@ -154,7 +147,10 @@ function categoryFromExt(ext) {
   return "code";
 }
 
-function labelForCategory(cat) {
+function labelForCategory(cat, ext = "") {
+  const e = (ext || "").toLowerCase();
+  if (e === ".csv") return "CSV";
+  if (e === ".tsv") return "TSV";
   const map = {
     html: "HTML",
     ppt: "PPT",
@@ -168,87 +164,461 @@ function labelForCategory(cat) {
   return map[cat] || "FILE";
 }
 
+function delimiterLabel(d) {
+  if (d === "\t") return "Tab";
+  if (d === ";") return ";";
+  if (d === "|") return "|";
+  return ",";
+}
+
+function getActiveTab() {
+  return appState.tabs.find((t) => t.id === appState.activeTabId) || null;
+}
+
 function setDrawerOpen(open) {
   appState.drawerOpen = Boolean(open);
   els.fileDrawer.classList.toggle("collapsed", !appState.drawerOpen);
   els.btnToggleDrawer.classList.toggle("active", appState.drawerOpen);
 }
 
-function showLoading(msg = "正在渲染文件...") {
-  els.loadingText.textContent = msg;
-  els.loadingOverlay.classList.remove("hidden");
-}
-
-function hideLoading() {
-  els.loadingOverlay.classList.add("hidden");
-}
-
-function showNotice(text) {
+function showGlobalNotice(text, autoHideMs = 0) {
+  clearTimeout(globalNoticeTimer);
   if (!text) {
     els.noticeBanner.classList.add("hidden");
     els.noticeBanner.innerHTML = "";
     return;
   }
   els.noticeBanner.classList.remove("hidden");
-  els.noticeBanner.innerHTML = `<span>${escapeHtml(text)}</span><button class="mini-link" id="btnDismissNotice">关闭</button>`;
-  document.getElementById("btnDismissNotice")?.addEventListener("click", () => showNotice(""));
-}
-
-function showError(msg) {
-  clearActiveViewer();
-  els.emptyState.classList.add("hidden");
-  els.viewerMount.classList.add("hidden");
-  els.subToolbar.classList.add("hidden");
-  els.errorMessage.textContent = msg || "未知错误";
-  els.errorView.classList.remove("hidden");
-}
-
-function clearActiveViewer() {
-  if (typeof appState.activeCleanup === "function") {
-    try {
-      appState.activeCleanup();
-    } catch {
-      // ignore
-    }
-    appState.activeCleanup = null;
+  els.noticeBanner.innerHTML = `<span>${escapeHtml(text)}</span><button class="mini-link" data-role="dismiss-notice">关闭</button>`;
+  els.noticeBanner.querySelector("[data-role='dismiss-notice']")?.addEventListener("click", () => {
+    showGlobalNotice("");
+  });
+  if (autoHideMs > 0) {
+    globalNoticeTimer = setTimeout(() => showGlobalNotice(""), autoHideMs);
   }
-  els.viewerMount.innerHTML = "";
 }
 
-function updateHeaderForFile(meta) {
-  if (!meta) {
+function updateHeaderForTab(tab) {
+  if (!tab) {
     els.fileBadge.classList.add("hidden");
+    els.pathInput.value = "";
     els.btnOpenExternal.disabled = true;
     return;
   }
-  els.pathInput.value = meta.path;
-  els.fileBadge.textContent = labelForCategory(meta.category);
-  els.fileBadge.dataset.cat = meta.category;
+  const cat = tab.meta?.category || categoryFromExt(tab.ext);
+  els.pathInput.value = tab.path;
+  els.fileBadge.textContent = labelForCategory(cat, tab.ext);
+  els.fileBadge.dataset.cat = cat;
   els.fileBadge.classList.remove("hidden");
   els.btnOpenExternal.disabled = false;
 }
 
 function renderEngineFooter(caps) {
   if (!caps) return;
-  const parts = ["HTML", "docx-preview", "ExcelJS", "PDF.js"];
+  const parts = ["HTML", "docx-preview", "ExcelJS", "CSV极速", "PDF.js"];
   if (caps.powerpointCom) parts.push("PowerPoint COM");
   if (caps.wordCom) parts.push("Word COM");
   if (caps.libreOfficePath) parts.push("LibreOffice");
   els.engineFooter.textContent = `引擎就绪：${parts.join(" · ")}`;
 }
 
+// =========================================================================
+// Settings & Multi-Tab / Split-View State Management
+// =========================================================================
+
+function syncSettingsUi() {
+  const maxTabs = appState.settings.maxOpenTabs;
+  const layout = appState.settings.layoutMode;
+  const count = appState.tabs.length;
+
+  els.settingMaxTabsVal.textContent = String(maxTabs);
+  els.settingMaxTabsRange.value = String(maxTabs);
+  els.btnMaxTabsMinus.disabled = maxTabs <= 1;
+  els.btnMaxTabsPlus.disabled = maxTabs >= 8;
+  els.settingsUsage.textContent = `${count} / ${maxTabs}`;
+  els.btnTabQuota.textContent = `${count} / ${maxTabs}`;
+
+  els.btnLayoutTabs.classList.toggle("active", layout === "tabs");
+  els.btnLayoutSplit.classList.toggle("active", layout === "split");
+  els.btnLayoutSplit.textContent = count > 1 ? `分屏 (${count})` : "分屏";
+  els.btnSetLayoutTabs.classList.toggle("active", layout === "tabs");
+  els.btnSetLayoutSplit.classList.toggle("active", layout === "split");
+
+  els.panesHost.classList.toggle("split-mode", layout === "split" && count > 1);
+}
+
+async function applySettings(partial, persist = true) {
+  if (partial.maxOpenTabs !== undefined) {
+    const n = Number(partial.maxOpenTabs);
+    if (Number.isFinite(n)) {
+      appState.settings.maxOpenTabs = Math.max(1, Math.min(8, Math.round(n)));
+    }
+  }
+  if (partial.layoutMode === "tabs" || partial.layoutMode === "split") {
+    appState.settings.layoutMode = partial.layoutMode;
+  }
+
+  // Immediately enforce lowered tab cap to free memory
+  const evictedNames = enforceTabQuota();
+  if (evictedNames.length > 0) {
+    showGlobalNotice(
+      `窗口上限已调整为 ${appState.settings.maxOpenTabs}，已自动关闭 ${evictedNames.length} 个最早窗口释放内存。`,
+      4500
+    );
+  }
+
+  renderTabBar();
+  syncSettingsUi();
+
+  if (persist) {
+    try {
+      await apiPost("/api/settings", {
+        maxOpenTabs: appState.settings.maxOpenTabs,
+        layoutMode: appState.settings.layoutMode,
+      });
+    } catch {
+      // ignore offline persist failure
+    }
+  }
+}
+
+function createTabSession(filePath, mode = "auto") {
+  const id = `tab_${appState.nextTabSeq++}`;
+  const cleanName = filePath.split(/[\\/]/).pop() || filePath;
+  const dotIdx = cleanName.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? cleanName.slice(dotIdx).toLowerCase() : "";
+  const isDelimited = ext === ".csv" || ext === ".tsv";
+
+  const paneEl = document.createElement("section");
+  paneEl.className = "preview-pane";
+  paneEl.dataset.tabId = id;
+
+  const headerEl = document.createElement("div");
+  headerEl.className = "pane-header";
+
+  const toolbarEl = document.createElement("div");
+  toolbarEl.className = "pane-toolbar hidden";
+
+  const noticeEl = document.createElement("div");
+  noticeEl.className = "pane-notice hidden";
+
+  const mountEl = document.createElement("div");
+  mountEl.className = "pane-mount";
+
+  const loadingEl = document.createElement("div");
+  loadingEl.className = "pane-loading hidden";
+  loadingEl.innerHTML = `<div class="spinner"></div><div class="loading-text" data-role="loading-msg">正在渲染文件...</div>`;
+
+  paneEl.appendChild(headerEl);
+  paneEl.appendChild(toolbarEl);
+  paneEl.appendChild(noticeEl);
+  paneEl.appendChild(mountEl);
+  paneEl.appendChild(loadingEl);
+
+  paneEl.addEventListener("mousedown", () => {
+    if (appState.activeTabId !== id) {
+      activateTab(id);
+    }
+  });
+
+  const tab = {
+    id,
+    path: filePath,
+    name: cleanName,
+    ext,
+    mode,
+    mtimeMs: 0,
+    meta: null,
+    data: null,
+    pinned: false,
+    lastUsedAt: Date.now(),
+    loadGen: 0,
+    cleanup: null,
+    paneEl,
+    headerEl,
+    toolbarEl,
+    noticeEl,
+    mountEl,
+    loadingEl,
+    state: {
+      htmlViewMode: "fill",
+      htmlAllowScripts: true,
+      pptSlideIdx: 0,
+      pptZoom: "fit",
+      pptShowThumbs: BOOT.viewMode === "sidebar",
+      pptShowNotes: false,
+      pptImageCache: new Map(),
+      docxZoom: "fit",
+      pdfZoom: "fit",
+      excelSheet: null,
+      excelPage: 0,
+      excelPageSize: 50,
+      excelWrapCells: false,
+      excelHasHeader: isDelimited,
+      excelSortCol: -1,
+      excelSortDir: "none",
+      excelDelimiter: "auto",
+      excelSearch: "",
+      excelCustomWidths: new Map(),
+      mdShowSource: false,
+      svgShowSource: false,
+      imgZoom: "fit",
+      imgChecker: true,
+    },
+  };
+
+  renderPaneHeader(tab);
+  els.panesHost.appendChild(paneEl);
+  return tab;
+}
+
+function renderPaneHeader(tab) {
+  const cat = tab.meta?.category || categoryFromExt(tab.ext);
+  tab.headerEl.innerHTML = `
+    <div class="pane-header-left">
+      <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, tab.ext))}</span>
+      <span class="pane-header-title" title="${escapeHtml(tab.path)}">${escapeHtml(tab.name)}</span>
+    </div>
+    <div class="pane-header-actions">
+      <button class="tab-pin-btn ${tab.pinned ? "pinned" : ""}" data-role="pane-pin" title="${tab.pinned ? "取消固定" : "固定窗口（不被自动淘汰）"}">📌</button>
+      <button class="tab-close-btn" data-role="pane-refresh" title="刷新此窗口">↻</button>
+      <button class="tab-close-btn" data-role="pane-close" title="关闭此窗口">✕</button>
+    </div>
+  `;
+  tab.headerEl.querySelector("[data-role='pane-pin']")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePinTab(tab.id);
+  });
+  tab.headerEl.querySelector("[data-role='pane-refresh']")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    loadTabContent(tab, { mode: tab.mode });
+  });
+  tab.headerEl.querySelector("[data-role='pane-close']")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeTab(tab.id);
+  });
+}
+
+function clearPaneViewer(tab) {
+  if (typeof tab.cleanup === "function") {
+    try {
+      tab.cleanup();
+    } catch {
+      // ignore
+    }
+    tab.cleanup = null;
+  }
+  // Explicitly clear any iframe srcdoc to release renderer memory immediately
+  tab.mountEl.querySelectorAll("iframe").forEach((fr) => {
+    try {
+      fr.srcdoc = "";
+      fr.src = "about:blank";
+    } catch {
+      // ignore
+    }
+  });
+  tab.mountEl.innerHTML = "";
+}
+
+function destroyTab(tab) {
+  tab.loadGen++;
+  clearPaneViewer(tab);
+  tab.state.pptImageCache.clear();
+  tab.paneEl.remove();
+}
+
+function setPaneLoading(tab, show, msg = "正在加载预览...") {
+  if (show) {
+    const lbl = tab.loadingEl.querySelector("[data-role='loading-msg']");
+    if (lbl) lbl.textContent = msg;
+    tab.loadingEl.classList.remove("hidden");
+  } else {
+    tab.loadingEl.classList.add("hidden");
+  }
+}
+
+function setPaneNotice(tab, text) {
+  if (!text) {
+    tab.noticeEl.classList.add("hidden");
+    tab.noticeEl.innerHTML = "";
+    return;
+  }
+  tab.noticeEl.classList.remove("hidden");
+  tab.noticeEl.innerHTML = `<span>${escapeHtml(text)}</span><button class="mini-link" data-role="dismiss">关闭</button>`;
+  tab.noticeEl.querySelector("[data-role='dismiss']")?.addEventListener("click", () => setPaneNotice(tab, ""));
+}
+
+function showPaneError(tab, msg) {
+  clearPaneViewer(tab);
+  tab.toolbarEl.classList.add("hidden");
+  tab.mountEl.innerHTML = `
+    <div class="pane-error">
+      <div class="error-card">
+        <div class="error-title">无法渲染该文件</div>
+        <pre class="error-msg">${escapeHtml(msg || "未知错误")}</pre>
+        <div class="error-actions">
+          <button class="primary-btn" data-role="retry">重试</button>
+          <button class="secondary-btn" data-role="reveal">在文件管理器中定位</button>
+        </div>
+      </div>
+    </div>
+  `;
+  tab.mountEl.querySelector("[data-role='retry']")?.addEventListener("click", () => {
+    loadTabContent(tab, { mode: tab.mode });
+  });
+  tab.mountEl.querySelector("[data-role='reveal']")?.addEventListener("click", () => {
+    apiPost("/api/open-external", { path: tab.path });
+  });
+}
+
+function enforceTabQuota(excludeId = null) {
+  const maxTabs = appState.settings.maxOpenTabs;
+  const evicted = [];
+  while (appState.tabs.length > maxTabs) {
+    let victimIdx = -1;
+    let oldestTs = Infinity;
+    for (let i = 0; i < appState.tabs.length; i++) {
+      const t = appState.tabs[i];
+      if (t.id === excludeId) continue;
+      if (!t.pinned && t.lastUsedAt < oldestTs) {
+        oldestTs = t.lastUsedAt;
+        victimIdx = i;
+      }
+    }
+    if (victimIdx === -1) {
+      for (let i = 0; i < appState.tabs.length; i++) {
+        const t = appState.tabs[i];
+        if (t.id === excludeId) continue;
+        if (t.lastUsedAt < oldestTs) {
+          oldestTs = t.lastUsedAt;
+          victimIdx = i;
+        }
+      }
+    }
+    if (victimIdx < 0) break;
+    const [victim] = appState.tabs.splice(victimIdx, 1);
+    if (victim) {
+      evicted.push(victim.name);
+      destroyTab(victim);
+      if (appState.activeTabId === victim.id) {
+        appState.activeTabId = null;
+      }
+    }
+  }
+  if (!appState.activeTabId && appState.tabs.length > 0) {
+    const mostRecent = [...appState.tabs].sort((a, b) => b.lastUsedAt - a.lastUsedAt)[0];
+    activateTab(mostRecent.id);
+  }
+  updateStageVisibility();
+  return evicted;
+}
+
+function updateStageVisibility() {
+  const hasTabs = appState.tabs.length > 0;
+  els.tabBar.classList.toggle("hidden", !hasTabs);
+  els.emptyState.classList.toggle("hidden", hasTabs);
+  els.errorView.classList.add("hidden");
+  els.panesHost.classList.toggle("hidden", !hasTabs);
+  if (!hasTabs) {
+    updateHeaderForTab(null);
+  }
+  syncSettingsUi();
+}
+
+function activateTab(tabId) {
+  const tab = appState.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  appState.activeTabId = tab.id;
+  tab.lastUsedAt = Date.now();
+  for (const t of appState.tabs) {
+    t.paneEl.classList.toggle("active", t.id === tab.id);
+  }
+  updateHeaderForTab(tab);
+  renderTabBar();
+  renderFileLists();
+  updateStageVisibility();
+}
+
+function togglePinTab(tabId) {
+  const tab = appState.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  tab.pinned = !tab.pinned;
+  renderPaneHeader(tab);
+  renderTabBar();
+}
+
+function closeTab(tabId) {
+  const idx = appState.tabs.findIndex((t) => t.id === tabId);
+  if (idx < 0) return;
+  const [removed] = appState.tabs.splice(idx, 1);
+  destroyTab(removed);
+
+  if (appState.activeTabId === tabId) {
+    appState.activeTabId = null;
+    if (appState.tabs.length > 0) {
+      const next = [...appState.tabs].sort((a, b) => b.lastUsedAt - a.lastUsedAt)[0];
+      activateTab(next.id);
+    }
+  }
+  renderTabBar();
+  renderFileLists();
+  updateStageVisibility();
+}
+
+function closeAllUnpinnedTabs() {
+  const toClose = appState.tabs.filter((t) => !t.pinned).map((t) => t.id);
+  for (const id of toClose) closeTab(id);
+}
+
+function renderTabBar() {
+  els.tabList.innerHTML = "";
+  for (const tab of appState.tabs) {
+    const cat = tab.meta?.category || categoryFromExt(tab.ext);
+    const item = document.createElement("div");
+    item.className = "tab-item" + (tab.id === appState.activeTabId ? " active" : "");
+    item.title = tab.path;
+    item.innerHTML = `
+      <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, tab.ext))}</span>
+      <span class="tab-item-name">${escapeHtml(tab.name)}</span>
+      <button class="tab-pin-btn ${tab.pinned ? "pinned" : ""}" data-role="pin" title="${tab.pinned ? "取消固定" : "固定此窗口"}">📌</button>
+      <button class="tab-close-btn" data-role="close" title="关闭">✕</button>
+    `;
+    item.addEventListener("click", (e) => {
+      if (e.target.closest("[data-role='pin']")) {
+        e.stopPropagation();
+        togglePinTab(tab.id);
+        return;
+      }
+      if (e.target.closest("[data-role='close']")) {
+        e.stopPropagation();
+        closeTab(tab.id);
+        return;
+      }
+      activateTab(tab.id);
+    });
+    els.tabList.appendChild(item);
+  }
+  syncSettingsUi();
+}
+
+// =========================================================================
+// File Drawer & Workspace Lists
+// =========================================================================
+
 function buildFileItemButton(item, subtitle) {
   const cat = item.category || categoryFromExt(item.ext);
+  const activeTab = getActiveTab();
+  const isOpen = appState.tabs.some((t) => t.path.toLowerCase() === item.path.toLowerCase());
   const btn = document.createElement("button");
   btn.className = "file-item";
-  if (appState.currentPath && item.path.toLowerCase() === appState.currentPath.toLowerCase()) {
+  if (activeTab && item.path.toLowerCase() === activeTab.path.toLowerCase()) {
     btn.classList.add("active");
   }
   btn.title = item.path;
   btn.innerHTML = `
-    <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat))}</span>
+    <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, item.ext))}</span>
     <span class="file-item-meta">
-      <span class="file-item-name">${escapeHtml(item.name)}</span>
+      <span class="file-item-name">${isOpen ? "● " : ""}${escapeHtml(item.name)}</span>
       <span class="file-item-sub">${escapeHtml(subtitle || item.path)}</span>
     </span>
   `;
@@ -263,7 +633,6 @@ function renderFileLists() {
   const q = appState.filterQuery.trim().toLowerCase();
   const cat = appState.filterCat;
 
-  // Recent list
   const recent = appState.recentFiles.filter((f) => {
     const c = categoryFromExt(f.ext);
     if (cat !== "all" && c !== cat) return false;
@@ -281,7 +650,6 @@ function renderFileLists() {
     els.recentSection.classList.add("hidden");
   }
 
-  // Empty state recent shortcuts
   els.emptyRecentList.innerHTML = "";
   if (appState.recentFiles.length > 0) {
     els.emptyRecentWrap.classList.remove("hidden");
@@ -292,7 +660,6 @@ function renderFileLists() {
     els.emptyRecentWrap.classList.add("hidden");
   }
 
-  // Workspace list
   const filtered = appState.workspaceFiles.filter((f) => {
     if (cat !== "all" && f.category !== cat) return false;
     if (q && !f.name.toLowerCase().includes(q) && !(f.relPath || "").toLowerCase().includes(q)) {
@@ -332,7 +699,7 @@ async function discoverWorkspaces() {
       }
     }
   } catch {
-    // ignore if unavailable
+    // ignore
   }
   return roots;
 }
@@ -352,7 +719,7 @@ async function refreshFileLists(extraRoots = []) {
       renderFileLists();
     }
   } catch {
-    // ignore background scan errors
+    // ignore
   }
 }
 
@@ -376,210 +743,220 @@ async function ensurePdfJs() {
 }
 
 // =========================================================================
-// Main File Opener & Dispatcher
+// Main Multi-Tab File Opener & Dispatcher
 // =========================================================================
 
 async function openFile(filePath, opts = {}) {
   const target = (filePath || "").trim();
   if (!target) return;
 
-  const myGen = ++appState.loadGen;
-  const isSameFile =
-    appState.currentPath && appState.currentPath.toLowerCase() === target.toLowerCase();
-  const mode = opts.mode || (isSameFile ? appState.currentMode : "auto");
-
-  if (!isSameFile) {
-    const lowerExt = target.slice(target.lastIndexOf(".")).toLowerCase();
-    appState.pptSlideIdx = 0;
-    appState.pptImageCache.clear();
-    appState.excelSheet = null;
-    appState.excelPage = 0;
-    appState.excelSearch = "";
-    appState.excelHasHeader = lowerExt === ".csv" || lowerExt === ".tsv";
-    appState.excelSortCol = -1;
-    appState.excelSortDir = "none";
-    appState.excelDelimiter = "auto";
-    appState.excelCustomWidths.clear();
-    appState.mdShowSource = false;
-    appState.svgShowSource = false;
+  const existing = appState.tabs.find((t) => t.path.toLowerCase() === target.toLowerCase());
+  if (existing) {
+    activateTab(existing.id);
+    if (opts.forceReload || (opts.mode && opts.mode !== existing.mode)) {
+      await loadTabContent(existing, opts);
+    }
+    return;
   }
 
-  const ext = target.slice(target.lastIndexOf(".")).toLowerCase();
-  const isHeavyOffice = [".pptx", ".ppt", ".doc", ".rtf"].includes(ext) || (ext === ".docx" && mode === "office");
+  const tab = createTabSession(target, opts.mode || "auto");
+  appState.tabs.push(tab);
+  const evicted = enforceTabQuota(tab.id);
+  if (evicted.length > 0) {
+    showGlobalNotice(
+      `已达同时预览上限 (${appState.settings.maxOpenTabs})，已自动关闭「${evicted.join("、")}」释放内存（点击右上角 ⚙️ 可调上限）。`,
+      5000
+    );
+  }
+  activateTab(tab.id);
+  await loadTabContent(tab, opts);
+}
+
+async function loadTabContent(tab, opts = {}) {
+  const myGen = ++tab.loadGen;
+  const mode = opts.mode || tab.mode || "auto";
+  const isRefresh = Boolean(tab.data);
+  const ext = tab.ext;
+  const isHeavyOffice =
+    [".pptx", ".ppt", ".doc", ".rtf"].includes(ext) || (ext === ".docx" && mode === "office");
+
   if (!opts.silent) {
-    showLoading(isHeavyOffice ? "正在渲染 Office 文档（首次转换会自动缓存）..." : "正在加载预览...");
+    setPaneLoading(
+      tab,
+      true,
+      isHeavyOffice ? "正在渲染 Office 文档（首次转换会自动缓存）..." : "正在加载预览..."
+    );
   }
 
   try {
     const res = await apiPost("/api/preview", {
-      path: target,
+      path: tab.path,
       mode,
-      sheet: opts.sheet ?? appState.excelSheet ?? undefined,
-      page: opts.page ?? appState.excelPage ?? 0,
-      pageSize: opts.pageSize ?? appState.excelPageSize ?? 50,
-      hasHeader: opts.hasHeader ?? appState.excelHasHeader,
-      search: opts.search ?? (appState.excelSearch || undefined),
-      sortCol: opts.sortCol ?? appState.excelSortCol,
-      sortDir: opts.sortDir ?? appState.excelSortDir,
-      delimiter: opts.delimiter ?? appState.excelDelimiter,
-      inlineScripts: appState.htmlAllowScripts,
+      sheet: opts.sheet ?? tab.state.excelSheet ?? undefined,
+      page: opts.page ?? tab.state.excelPage ?? 0,
+      pageSize: opts.pageSize ?? tab.state.excelPageSize ?? 50,
+      hasHeader: opts.hasHeader ?? tab.state.excelHasHeader,
+      search: opts.search ?? (tab.state.excelSearch || undefined),
+      sortCol: opts.sortCol ?? tab.state.excelSortCol,
+      sortDir: opts.sortDir ?? tab.state.excelSortDir,
+      delimiter: opts.delimiter ?? tab.state.excelDelimiter,
+      inlineScripts: tab.state.htmlAllowScripts,
       explicitUserPath: Boolean(opts.explicitUserPath),
-      recordRecent: true,
+      recordRecent: opts.silent ? false : true,
     });
 
-    if (myGen !== appState.loadGen) return;
+    if (myGen !== tab.loadGen) return;
 
     if (!res.ok) {
-      hideLoading();
-      if (res.meta) updateHeaderForFile(res.meta);
-      showError(res.error || "预览失败");
+      setPaneLoading(tab, false);
+      showPaneError(tab, res.error || "预览失败");
       return;
     }
 
-    appState.currentPath = res.meta.path;
-    appState.currentMode = mode;
-    appState.currentMtimeMs = res.meta.mtimeMs;
-    appState.currentMeta = res.meta;
-    appState.currentData = res.data;
+    tab.path = res.meta.path;
+    tab.name = res.meta.name;
+    tab.ext = res.meta.ext;
+    tab.mode = mode;
+    tab.mtimeMs = res.meta.mtimeMs;
+    tab.meta = res.meta;
+    tab.data = res.data;
+
     if (res.meta.capabilities) {
       appState.capabilities = res.meta.capabilities;
       renderEngineFooter(res.meta.capabilities);
     }
 
-    updateHeaderForFile(res.meta);
-    showNotice(res.data.fallbackNotice || "");
-    els.emptyState.classList.add("hidden");
-    els.errorView.classList.add("hidden");
-    els.viewerMount.classList.remove("hidden");
+    renderPaneHeader(tab);
+    renderTabBar();
+    if (appState.activeTabId === tab.id) updateHeaderForTab(tab);
+    setPaneNotice(tab, res.data.fallbackNotice || "");
 
-    await renderCurrentContent(isSameFile, myGen);
-    if (myGen !== appState.loadGen) return;
-    hideLoading();
-    refreshFileLists();
+    await renderTabContent(tab, isRefresh, myGen);
+    if (myGen !== tab.loadGen) return;
+    setPaneLoading(tab, false);
+    if (!opts.silent) refreshFileLists();
   } catch (err) {
-    if (myGen !== appState.loadGen) return;
-    hideLoading();
-    showError(err instanceof Error ? err.message : String(err));
+    if (myGen !== tab.loadGen) return;
+    setPaneLoading(tab, false);
+    showPaneError(tab, err instanceof Error ? err.message : String(err));
   }
 }
 
-async function renderCurrentContent(isRefresh = false, myGen = appState.loadGen) {
-  clearActiveViewer();
-  if (myGen !== appState.loadGen) return;
-  const data = appState.currentData;
-  const meta = appState.currentMeta;
+async function renderTabContent(tab, isRefresh = false, myGen = tab.loadGen) {
+  clearPaneViewer(tab);
+  if (myGen !== tab.loadGen) return;
+  const { data, meta } = tab;
   if (!data || !meta) return;
 
   switch (data.kind) {
     case "html":
-      renderHtmlViewer(data, meta, isRefresh);
+      renderHtmlViewer(tab, data, meta, isRefresh);
       break;
     case "ppt-images":
     case "ppt-ooxml":
-      renderPptViewer(data, meta, myGen);
+      renderPptViewer(tab, data, meta, myGen);
       break;
     case "docx":
-      await renderDocxViewer(data, meta, myGen);
+      await renderDocxViewer(tab, data, meta, myGen);
       break;
     case "pdf":
-      await renderPdfViewer(data, meta, myGen);
+      await renderPdfViewer(tab, data, meta, myGen);
       break;
     case "excel":
-      renderExcelViewer(data, meta, myGen);
+      renderExcelViewer(tab, data, meta, myGen);
       break;
     case "markdown":
-      renderMarkdownViewer(data, meta);
+      renderMarkdownViewer(tab, data, meta);
       break;
     case "svg":
     case "image":
-      renderImageViewer(data, meta);
+      renderImageViewer(tab, data, meta);
       break;
     default:
-      renderTextViewer(data, meta);
+      renderTextViewer(tab, data, meta);
       break;
   }
 }
 
 // =========================================================================
-// 1. HTML Viewer (with 16:9 Scaled Deck Mode for Narrow Side Panes!)
+// 1. HTML Viewer (Opaque-Origin Sandbox per Pane)
 // =========================================================================
 
-function renderHtmlViewer(data, meta, isRefresh) {
-  // Always clean up previous iframe and ResizeObserver before re-rendering
-  clearActiveViewer();
+function renderHtmlViewer(tab, data, meta, isRefresh) {
+  clearPaneViewer(tab);
+  const st = tab.state;
 
   if (!isRefresh) {
-    const stageW = els.stage.clientWidth || 500;
-    appState.htmlViewMode = data.isPresentation && stageW < 920 ? "deck" : "fill";
+    const stageW = tab.mountEl.clientWidth || els.stage.clientWidth || 500;
+    st.htmlViewMode = data.isPresentation && stageW < 920 ? "deck" : "fill";
   }
 
   const updateToolbar = () => {
-    const m = appState.htmlViewMode;
-    els.subToolbar.classList.remove("hidden");
-    els.subToolbar.innerHTML = `
+    const m = st.htmlViewMode;
+    tab.toolbarEl.classList.remove("hidden");
+    tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
         <button class="tb-btn ${m === "fill" ? "active" : ""}" data-hm="fill">自适应</button>
-        <button class="tb-btn ${m === "deck" ? "active" : ""}" data-hm="deck" title="将 1280×720 演示页等比缩放至侧边栏宽度">16:9 演示</button>
-        <button class="tb-btn ${m === "desktop" ? "active" : ""}" data-hm="desktop" title="以 1440px 桌面宽度缩放预览">桌面 1440</button>
-        <button class="tb-btn ${m === "mobile" ? "active" : ""}" data-hm="mobile" title="390×844 移动端视口">移动 390</button>
+        <button class="tb-btn ${m === "deck" ? "active" : ""}" data-hm="deck" title="将 1280×720 演示页等比缩放至窗格宽度">16:9</button>
+        <button class="tb-btn ${m === "desktop" ? "active" : ""}" data-hm="desktop">1440</button>
+        <button class="tb-btn ${m === "mobile" ? "active" : ""}" data-hm="mobile">移动</button>
         <button class="tb-btn ${m === "source" ? "active" : ""}" data-hm="source">源码</button>
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
-        <button class="tb-btn ${appState.htmlAllowScripts ? "active" : ""}" id="btnHtmlJsToggle" title="切换隔离沙箱内是否允许执行页面脚本（始终与宿主不同源隔离）">JS: ${appState.htmlAllowScripts ? "开" : "关"}</button>
-        <span class="tb-label">${data.isPresentation ? "检测到网页演示文稿 · " : ""}${
-          data.inlinedAssets > 0 ? `已内联 ${data.inlinedAssets} 个本地资源` : formatBytes(meta.size)
+        <button class="tb-btn ${st.htmlAllowScripts ? "active" : ""}" data-role="js-toggle" title="切换隔离沙箱内是否允许执行页面脚本">JS: ${st.htmlAllowScripts ? "开" : "关"}</button>
+        <span class="tb-label">${
+          data.inlinedAssets > 0 ? `内联 ${data.inlinedAssets} 资源` : formatBytes(meta.size)
         }</span>
       </div>
     `;
-    els.subToolbar.querySelectorAll("[data-hm]").forEach((btn) => {
+    tab.toolbarEl.querySelectorAll("[data-hm]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        appState.htmlViewMode = btn.dataset.hm;
-        renderHtmlViewer(data, meta, true);
+        st.htmlViewMode = btn.dataset.hm;
+        renderHtmlViewer(tab, data, meta, true);
       });
     });
-    document.getElementById("btnHtmlJsToggle")?.addEventListener("click", () => {
-      appState.htmlAllowScripts = !appState.htmlAllowScripts;
-      renderHtmlViewer(data, meta, true);
+    tab.toolbarEl.querySelector("[data-role='js-toggle']")?.addEventListener("click", () => {
+      st.htmlAllowScripts = !st.htmlAllowScripts;
+      renderHtmlViewer(tab, data, meta, true);
     });
   };
 
   updateToolbar();
 
-  if (appState.htmlViewMode === "source") {
+  if (st.htmlViewMode === "source") {
     const scroll = document.createElement("div");
     scroll.className = "source-scroll";
     const pre = document.createElement("pre");
     pre.className = "source-pre";
     pre.textContent = data.source || "";
     scroll.appendChild(pre);
-    els.viewerMount.appendChild(scroll);
+    tab.mountEl.appendChild(scroll);
     return;
   }
 
   const wrap = document.createElement("div");
-  wrap.className = "html-viewport-wrap" + (appState.htmlViewMode === "fill" ? " fill-mode" : "");
+  wrap.className = "html-viewport-wrap" + (st.htmlViewMode === "fill" ? " fill-mode" : "");
 
   const host = document.createElement("div");
   host.className = "html-iframe-host";
 
   const iframe = document.createElement("iframe");
   iframe.className = "html-iframe";
-  // Security hardening: NEVER combine allow-scripts with allow-same-origin!
-  // Opaque null origin prevents untrusted HTML from accessing window.parent or Sidecar /api/*.
+  // Security hardening: NEVER combine allow-scripts with allow-same-origin
   iframe.setAttribute(
     "sandbox",
-    appState.htmlAllowScripts ? "allow-scripts allow-forms allow-downloads" : ""
+    st.htmlAllowScripts ? "allow-scripts allow-forms allow-downloads" : ""
   );
   iframe.setAttribute("allowfullscreen", "true");
   iframe.srcdoc = data.html;
 
   host.appendChild(iframe);
   wrap.appendChild(host);
-  els.viewerMount.appendChild(wrap);
+  tab.mountEl.appendChild(wrap);
 
   const applyScale = () => {
-    const mode = appState.htmlViewMode;
+    const mode = st.htmlViewMode;
     if (mode === "fill") {
       host.style.width = "100%";
       host.style.height = "100%";
@@ -588,14 +965,14 @@ function renderHtmlViewer(data, meta, isRefresh) {
       return;
     }
 
-    const availW = Math.max(240, wrap.clientWidth - 16);
-    const availH = Math.max(200, wrap.clientHeight - 16);
+    const availW = Math.max(220, wrap.clientWidth - 16);
+    const availH = Math.max(180, wrap.clientHeight - 16);
 
     let virtualW = 1280;
     let virtualH = 720;
     if (mode === "desktop") {
       virtualW = 1440;
-      virtualH = Math.max(900, Math.round((availH / Math.min(1, availW / 1440))));
+      virtualH = Math.max(900, Math.round(availH / Math.min(1, availW / 1440)));
     } else if (mode === "mobile") {
       virtualW = 390;
       virtualH = 844;
@@ -613,37 +990,39 @@ function renderHtmlViewer(data, meta, isRefresh) {
     const scaledH = Math.round(virtualH * scale);
     host.style.marginRight = `${-(virtualW - scaledW)}px`;
     host.style.marginBottom = `${-(virtualH - scaledH)}px`;
-    host.style.marginTop = mode === "deck" ? `${Math.max(8, Math.floor((wrap.clientHeight - scaledH) / 2))}px` : "8px";
+    host.style.marginTop =
+      mode === "deck" ? `${Math.max(8, Math.floor((wrap.clientHeight - scaledH) / 2))}px` : "8px";
   };
 
   applyScale();
   const ro = new ResizeObserver(applyScale);
   ro.observe(wrap);
-  appState.activeCleanup = () => ro.disconnect();
+  tab.cleanup = () => ro.disconnect();
 }
 
 // =========================================================================
-// 2. PowerPoint Viewer (Office COM PNGs + Pure-JS OOXML Unified Player)
+// 2. PowerPoint Viewer (Per-Pane Isolated State)
 // =========================================================================
 
-function renderPptViewer(data, meta, myGen = appState.loadGen) {
+function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
+  const st = tab.state;
   const slides = data.slides || [];
   const total = slides.length;
   if (total === 0) {
-    showError("未在演示文稿中找到任何幻灯片。");
+    showPaneError(tab, "未在演示文稿中找到任何幻灯片。");
     return;
   }
-  if (appState.pptSlideIdx >= total) appState.pptSlideIdx = total - 1;
-  if (appState.pptSlideIdx < 0) appState.pptSlideIdx = 0;
+  if (st.pptSlideIdx >= total) st.pptSlideIdx = total - 1;
+  if (st.pptSlideIdx < 0) st.pptSlideIdx = 0;
 
   const slideCacheKey = (index) => `${meta.path.toLowerCase()}|${meta.mtimeMs}|${index}`;
   const putSlideCache = (index, uri) => {
     const k = slideCacheKey(index);
-    if (appState.pptImageCache.has(k)) appState.pptImageCache.delete(k);
-    appState.pptImageCache.set(k, uri);
-    while (appState.pptImageCache.size > 30) {
-      const oldest = appState.pptImageCache.keys().next().value;
-      appState.pptImageCache.delete(oldest);
+    if (st.pptImageCache.has(k)) st.pptImageCache.delete(k);
+    st.pptImageCache.set(k, uri);
+    while (st.pptImageCache.size > 24) {
+      const oldest = st.pptImageCache.keys().next().value;
+      st.pptImageCache.delete(oldest);
     }
   };
 
@@ -662,7 +1041,7 @@ function renderPptViewer(data, meta, myGen = appState.loadGen) {
   mainRow.className = "ppt-main-row";
 
   const thumbsEl = document.createElement("div");
-  thumbsEl.className = "ppt-thumbs" + (appState.pptShowThumbs ? "" : " hidden");
+  thumbsEl.className = "ppt-thumbs" + (st.pptShowThumbs ? "" : " hidden");
 
   const stageEl = document.createElement("div");
   stageEl.className = "ppt-stage";
@@ -672,129 +1051,122 @@ function renderPptViewer(data, meta, myGen = appState.loadGen) {
   stageEl.appendChild(frameEl);
 
   const notesEl = document.createElement("div");
-  notesEl.className = "ppt-notes" + (appState.pptShowNotes ? "" : " hidden");
+  notesEl.className = "ppt-notes" + (st.pptShowNotes ? "" : " hidden");
 
   mainRow.appendChild(thumbsEl);
   mainRow.appendChild(stageEl);
   layout.appendChild(mainRow);
   layout.appendChild(notesEl);
-  els.viewerMount.appendChild(layout);
+  tab.mountEl.appendChild(layout);
 
   async function fetchSlideImg(index) {
     const k = slideCacheKey(index);
-    if (appState.pptImageCache.has(k)) return appState.pptImageCache.get(k);
+    if (st.pptImageCache.has(k)) return st.pptImageCache.get(k);
     const res = await apiPost("/api/ppt-slide", { path: meta.path, index });
     if (!res.ok) throw new Error(res.error || `加载第 ${index} 页失败`);
     putSlideCache(index, res.dataUri);
     return res.dataUri;
   }
 
+  function computeFitScale() {
+    const pad = 28;
+    const availW = Math.max(180, stageEl.clientWidth - pad);
+    const availH = Math.max(130, stageEl.clientHeight - pad);
+    return Math.min(availW / baseW, availH / baseH);
+  }
+
+  function updateSlideLayout() {
+    const scale = st.pptZoom === "fit" ? computeFitScale() : st.pptZoom;
+    const w = Math.max(140, Math.round(baseW * scale));
+    const h = Math.max(80, Math.round(baseH * scale));
+    frameEl.style.width = `${w}px`;
+    frameEl.style.height = `${h}px`;
+    const scaler = frameEl.querySelector(".ppt-ooxml-scaler");
+    if (scaler) scaler.style.transform = `scale(${scale})`;
+  }
+
   const updateToolbar = () => {
-    const cur = appState.pptSlideIdx + 1;
-    els.subToolbar.classList.remove("hidden");
-    els.subToolbar.innerHTML = `
+    const cur = st.pptSlideIdx + 1;
+    tab.toolbarEl.classList.remove("hidden");
+    tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
-        <button class="tb-btn" id="pptPrev" ${cur <= 1 ? "disabled" : ""}>◀</button>
-        <input class="tb-input tb-num" id="pptJump" type="number" min="1" max="${total}" value="${cur}" />
+        <button class="tb-btn" data-role="prev" ${cur <= 1 ? "disabled" : ""}>◀</button>
+        <input class="tb-input tb-num" data-role="jump" type="number" min="1" max="${total}" value="${cur}" />
         <span class="tb-label">/ ${total}</span>
-        <button class="tb-btn" id="pptNext" ${cur >= total ? "disabled" : ""}>▶</button>
+        <button class="tb-btn" data-role="next" ${cur >= total ? "disabled" : ""}>▶</button>
       </div>
       <div class="subtoolbar-group">
-        <button class="tb-btn ${appState.pptZoom === "fit" ? "active" : ""}" id="pptFit">适应</button>
-        <button class="tb-btn" id="pptZoomOut">-</button>
-        <button class="tb-btn" id="pptZoomIn">+</button>
+        <button class="tb-btn ${st.pptZoom === "fit" ? "active" : ""}" data-role="fit">适应</button>
+        <button class="tb-btn" data-role="zout">-</button>
+        <button class="tb-btn" data-role="zin">+</button>
       </div>
       <div class="subtoolbar-group">
-        <button class="tb-btn ${appState.pptShowThumbs ? "active" : ""}" id="pptThumbsBtn">缩略图</button>
-        <button class="tb-btn ${appState.pptShowNotes ? "active" : ""}" id="pptNotesBtn">备注</button>
+        <button class="tb-btn ${st.pptShowThumbs ? "active" : ""}" data-role="thumbs">缩略图</button>
+        <button class="tb-btn ${st.pptShowNotes ? "active" : ""}" data-role="notes">备注</button>
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
-        <span class="tb-label">${isOffice ? "Office 高保真" : "极速 OOXML"}${data.fromCache ? " (缓存)" : ""}</span>
+        <span class="tb-label">${isOffice ? "Office" : "OOXML"}</span>
         ${
           isOffice && data.canUseFast
-            ? `<button class="tb-btn" id="pptSwitchMode">切极速</button>`
+            ? `<button class="tb-btn" data-role="switch">切极速</button>`
             : !isOffice && data.canUseOffice
-            ? `<button class="tb-btn" id="pptSwitchMode">切高保真</button>`
+            ? `<button class="tb-btn" data-role="switch">切高保真</button>`
             : ""
         }
       </div>
     `;
 
-    document.getElementById("pptPrev")?.addEventListener("click", () => goTo(appState.pptSlideIdx - 1));
-    document.getElementById("pptNext")?.addEventListener("click", () => goTo(appState.pptSlideIdx + 1));
-    document.getElementById("pptJump")?.addEventListener("change", (e) => {
+    tab.toolbarEl.querySelector("[data-role='prev']")?.addEventListener("click", () => goTo(st.pptSlideIdx - 1));
+    tab.toolbarEl.querySelector("[data-role='next']")?.addEventListener("click", () => goTo(st.pptSlideIdx + 1));
+    tab.toolbarEl.querySelector("[data-role='jump']")?.addEventListener("change", (e) => {
       const n = Number(e.target.value);
       if (Number.isFinite(n)) goTo(n - 1);
     });
-    document.getElementById("pptFit")?.addEventListener("click", () => {
-      appState.pptZoom = "fit";
+    tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
+      st.pptZoom = "fit";
       updateSlideLayout();
       updateToolbar();
     });
-    document.getElementById("pptZoomOut")?.addEventListener("click", () => {
-      const curScale = typeof appState.pptZoom === "number" ? appState.pptZoom : computeFitScale();
-      appState.pptZoom = Math.max(0.25, +(curScale - 0.15).toFixed(2));
+    tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
+      const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
+      st.pptZoom = Math.max(0.25, +(curS - 0.15).toFixed(2));
       updateSlideLayout();
       updateToolbar();
     });
-    document.getElementById("pptZoomIn")?.addEventListener("click", () => {
-      const curScale = typeof appState.pptZoom === "number" ? appState.pptZoom : computeFitScale();
-      appState.pptZoom = Math.min(2.5, +(curScale + 0.15).toFixed(2));
+    tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
+      const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
+      st.pptZoom = Math.min(2.5, +(curS + 0.15).toFixed(2));
       updateSlideLayout();
       updateToolbar();
     });
-    document.getElementById("pptThumbsBtn")?.addEventListener("click", () => {
-      appState.pptShowThumbs = !appState.pptShowThumbs;
-      thumbsEl.classList.toggle("hidden", !appState.pptShowThumbs);
-      if (appState.pptShowThumbs) loadVisibleThumbnails();
+    tab.toolbarEl.querySelector("[data-role='thumbs']")?.addEventListener("click", () => {
+      st.pptShowThumbs = !st.pptShowThumbs;
+      thumbsEl.classList.toggle("hidden", !st.pptShowThumbs);
+      if (st.pptShowThumbs) loadVisibleThumbnails();
       updateSlideLayout();
       updateToolbar();
     });
-    document.getElementById("pptNotesBtn")?.addEventListener("click", () => {
-      appState.pptShowNotes = !appState.pptShowNotes;
-      notesEl.classList.toggle("hidden", !appState.pptShowNotes);
+    tab.toolbarEl.querySelector("[data-role='notes']")?.addEventListener("click", () => {
+      st.pptShowNotes = !st.pptShowNotes;
+      notesEl.classList.toggle("hidden", !st.pptShowNotes);
       updateSlideLayout();
       updateToolbar();
     });
-    document.getElementById("pptSwitchMode")?.addEventListener("click", () => {
-      openFile(meta.path, { mode: isOffice ? "fast" : "office" });
+    tab.toolbarEl.querySelector("[data-role='switch']")?.addEventListener("click", () => {
+      loadTabContent(tab, { mode: isOffice ? "fast" : "office" });
     });
   };
-
-  function computeFitScale() {
-    const pad = 28;
-    const availW = Math.max(200, stageEl.clientWidth - pad);
-    const availH = Math.max(150, stageEl.clientHeight - pad);
-    return Math.min(availW / baseW, availH / baseH);
-  }
-
-  function updateSlideLayout() {
-    const scale = appState.pptZoom === "fit" ? computeFitScale() : appState.pptZoom;
-    const w = Math.max(160, Math.round(baseW * scale));
-    const h = Math.max(90, Math.round(baseH * scale));
-    frameEl.style.width = `${w}px`;
-    frameEl.style.height = `${h}px`;
-    const scaler = frameEl.querySelector(".ppt-ooxml-scaler");
-    if (scaler) {
-      scaler.style.transform = `scale(${scale})`;
-    }
-  }
 
   function buildThumbs() {
     thumbsEl.innerHTML = "";
     slides.forEach((s, i) => {
       const item = document.createElement("button");
-      item.className = "ppt-thumb-item" + (i === appState.pptSlideIdx ? " active" : "");
-      item.dataset.idx = String(i);
-      const preview = document.createElement("div");
-      preview.className = "ppt-thumb-preview";
-      preview.textContent = `#${i + 1}`;
-      const label = document.createElement("div");
-      label.className = "ppt-thumb-label";
-      label.textContent = `${i + 1}. ${s.title || `第 ${i + 1} 页`}`;
-      item.appendChild(preview);
-      item.appendChild(label);
+      item.className = "ppt-thumb-item" + (i === st.pptSlideIdx ? " active" : "");
+      item.innerHTML = `
+        <div class="ppt-thumb-preview">#${i + 1}</div>
+        <div class="ppt-thumb-label">${i + 1}. ${escapeHtml(s.title || `第 ${i + 1} 页`)}</div>
+      `;
       item.addEventListener("click", () => goTo(i));
       thumbsEl.appendChild(item);
     });
@@ -812,53 +1184,47 @@ function renderPptViewer(data, meta, myGen = appState.loadGen) {
       return;
     }
     for (let i = 0; i < Math.min(slides.length, 30); i++) {
-      if (myGen !== appState.loadGen) return;
-      const el = thumbsEl.children[i];
-      if (!el) continue;
-      const prev = el.querySelector(".ppt-thumb-preview");
+      if (myGen !== tab.loadGen) return;
+      const prev = thumbsEl.children[i]?.querySelector(".ppt-thumb-preview");
       if (!prev || prev.dataset.loaded) continue;
       try {
         const uri = await fetchSlideImg(slides[i].index);
-        if (myGen !== appState.loadGen) return;
+        if (myGen !== tab.loadGen) return;
         prev.dataset.loaded = "1";
         prev.innerHTML = `<img src="${uri}" alt="Slide ${slides[i].index}" />`;
       } catch {
-        // ignore thumbnail error
+        // ignore
       }
     }
   }
 
   async function goTo(idx) {
-    if (myGen !== appState.loadGen) return;
+    if (myGen !== tab.loadGen) return;
     const clamped = Math.max(0, Math.min(total - 1, idx));
-    appState.pptSlideIdx = clamped;
+    st.pptSlideIdx = clamped;
     const slide = slides[clamped];
 
     thumbsEl.querySelectorAll(".ppt-thumb-item").forEach((el, i) => {
       el.classList.toggle("active", i === clamped);
-      if (i === clamped && appState.pptShowThumbs) {
-        el.scrollIntoView({ block: "nearest" });
-      }
+      if (i === clamped && st.pptShowThumbs) el.scrollIntoView({ block: "nearest" });
     });
 
     notesEl.innerHTML = `
       <div class="ppt-notes-title">第 ${clamped + 1} 页 演讲者备注</div>
       <div class="ppt-notes-body">${escapeHtml(slide.notes || "（本页无演讲备注）")}</div>
     `;
-
     updateToolbar();
 
     if (isOffice) {
       try {
         const uri = await fetchSlideImg(slide.index);
-        if (myGen !== appState.loadGen || appState.pptSlideIdx !== clamped) return;
+        if (myGen !== tab.loadGen || st.pptSlideIdx !== clamped) return;
         frameEl.innerHTML = `<img src="${uri}" alt="Slide ${slide.index}" />`;
         updateSlideLayout();
-        // Prefetch adjacent slides
         if (clamped + 1 < total) fetchSlideImg(slides[clamped + 1].index).catch(() => {});
         if (clamped - 1 >= 0) fetchSlideImg(slides[clamped - 1].index).catch(() => {});
       } catch (err) {
-        if (myGen !== appState.loadGen) return;
+        if (myGen !== tab.loadGen) return;
         frameEl.innerHTML = `<div style="padding:24px;color:#ef4444;">${escapeHtml(err.message)}</div>`;
       }
     } else {
@@ -868,13 +1234,14 @@ function renderPptViewer(data, meta, myGen = appState.loadGen) {
   }
 
   const onKeyDown = (e) => {
+    if (appState.activeTabId !== tab.id) return;
     if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
     if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
       e.preventDefault();
-      goTo(appState.pptSlideIdx + 1);
+      goTo(st.pptSlideIdx + 1);
     } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
       e.preventDefault();
-      goTo(appState.pptSlideIdx - 1);
+      goTo(st.pptSlideIdx - 1);
     } else if (e.key === "Home") {
       e.preventDefault();
       goTo(0);
@@ -888,21 +1255,22 @@ function renderPptViewer(data, meta, myGen = appState.loadGen) {
   const ro = new ResizeObserver(updateSlideLayout);
   ro.observe(stageEl);
 
-  appState.activeCleanup = () => {
+  tab.cleanup = () => {
     window.removeEventListener("keydown", onKeyDown);
     ro.disconnect();
   };
 
   buildThumbs();
-  if (appState.pptShowThumbs) loadVisibleThumbnails();
-  goTo(appState.pptSlideIdx);
+  if (st.pptShowThumbs) loadVisibleThumbnails();
+  goTo(st.pptSlideIdx);
 }
 
 // =========================================================================
-// 3. Word DOCX Viewer (docx-preview with Auto-Fit Scaling for Narrow Side Panes)
+// 3. Word DOCX Viewer (Per-Pane)
 // =========================================================================
 
-async function renderDocxViewer(data, meta, myGen = appState.loadGen) {
+async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
+  const st = tab.state;
   const scroll = document.createElement("div");
   scroll.className = "docx-scroll";
   const outer = document.createElement("div");
@@ -911,7 +1279,7 @@ async function renderDocxViewer(data, meta, myGen = appState.loadGen) {
   inner.className = "docx-scale-inner";
   outer.appendChild(inner);
   scroll.appendChild(outer);
-  els.viewerMount.appendChild(scroll);
+  tab.mountEl.appendChild(scroll);
 
   const bytes = base64ToUint8Array(data.base64);
   if (!window.docx || typeof window.docx.renderAsync !== "function") {
@@ -927,17 +1295,14 @@ async function renderDocxViewer(data, meta, myGen = appState.loadGen) {
     breakPages: true,
     useBase64URL: true,
   });
-  if (myGen !== appState.loadGen) return;
+  if (myGen !== tab.loadGen) return;
 
   const applyScale = () => {
     const pageEl = inner.querySelector("section.docx") || inner.firstElementChild;
     const naturalW = pageEl ? pageEl.offsetWidth || 794 : 794;
     const naturalH = inner.scrollHeight || 1000;
-    const availW = Math.max(220, scroll.clientWidth - 24);
-    const scale =
-      appState.docxZoom === "fit"
-        ? Math.min(1.15, availW / naturalW)
-        : appState.docxZoom;
+    const availW = Math.max(200, scroll.clientWidth - 24);
+    const scale = st.docxZoom === "fit" ? Math.min(1.15, availW / naturalW) : st.docxZoom;
 
     inner.style.width = `${naturalW}px`;
     inner.style.transform = `scale(${scale})`;
@@ -946,49 +1311,44 @@ async function renderDocxViewer(data, meta, myGen = appState.loadGen) {
   };
 
   const updateToolbar = () => {
-    els.subToolbar.classList.remove("hidden");
-    els.subToolbar.innerHTML = `
+    tab.toolbarEl.classList.remove("hidden");
+    tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
-        <button class="tb-btn ${appState.docxZoom === "fit" ? "active" : ""}" id="docxFit">适应宽度</button>
-        <button class="tb-btn" id="docxZoomOut">-</button>
-        <button class="tb-btn ${appState.docxZoom === 1 ? "active" : ""}" id="docx100">100%</button>
-        <button class="tb-btn" id="docxZoomIn">+</button>
+        <button class="tb-btn ${st.docxZoom === "fit" ? "active" : ""}" data-role="fit">适应宽度</button>
+        <button class="tb-btn" data-role="zout">-</button>
+        <button class="tb-btn ${st.docxZoom === 1 ? "active" : ""}" data-role="z100">100%</button>
+        <button class="tb-btn" data-role="zin">+</button>
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
-        <span class="tb-label">docx-preview 极速排版</span>
-        ${
-          data.canUseOfficePdf
-            ? `<button class="tb-btn" id="docxToOffice" title="调用本机 Word / LibreOffice 转为高保真 PDF 视图">切 Office 高保真</button>`
-            : ""
-        }
+        <span class="tb-label">docx-preview</span>
+        ${data.canUseOfficePdf ? `<button class="tb-btn" data-role="office">切 Office 高保真</button>` : ""}
       </div>
     `;
-
-    document.getElementById("docxFit")?.addEventListener("click", () => {
-      appState.docxZoom = "fit";
+    tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
+      st.docxZoom = "fit";
       applyScale();
       updateToolbar();
     });
-    document.getElementById("docx100")?.addEventListener("click", () => {
-      appState.docxZoom = 1;
+    tab.toolbarEl.querySelector("[data-role='z100']")?.addEventListener("click", () => {
+      st.docxZoom = 1;
       applyScale();
       updateToolbar();
     });
-    document.getElementById("docxZoomOut")?.addEventListener("click", () => {
-      const base = typeof appState.docxZoom === "number" ? appState.docxZoom : 0.8;
-      appState.docxZoom = Math.max(0.35, +(base - 0.15).toFixed(2));
+    tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
+      const base = typeof st.docxZoom === "number" ? st.docxZoom : 0.8;
+      st.docxZoom = Math.max(0.35, +(base - 0.15).toFixed(2));
       applyScale();
       updateToolbar();
     });
-    document.getElementById("docxZoomIn")?.addEventListener("click", () => {
-      const base = typeof appState.docxZoom === "number" ? appState.docxZoom : 0.8;
-      appState.docxZoom = Math.min(2.2, +(base + 0.15).toFixed(2));
+    tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
+      const base = typeof st.docxZoom === "number" ? st.docxZoom : 0.8;
+      st.docxZoom = Math.min(2.2, +(base + 0.15).toFixed(2));
       applyScale();
       updateToolbar();
     });
-    document.getElementById("docxToOffice")?.addEventListener("click", () => {
-      openFile(meta.path, { mode: "office" });
+    tab.toolbarEl.querySelector("[data-role='office']")?.addEventListener("click", () => {
+      loadTabContent(tab, { mode: "office" });
     });
   };
 
@@ -996,16 +1356,17 @@ async function renderDocxViewer(data, meta, myGen = appState.loadGen) {
   requestAnimationFrame(applyScale);
   const ro = new ResizeObserver(applyScale);
   ro.observe(scroll);
-  appState.activeCleanup = () => ro.disconnect();
+  tab.cleanup = () => ro.disconnect();
 }
 
 // =========================================================================
-// 4. PDF Viewer (Bundled PDF.js — also renders Word/PPT Office->PDF views)
+// 4. PDF Viewer (Lazy IntersectionObserver + RenderTask Cancel per Pane)
 // =========================================================================
 
-async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
+async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
+  const st = tab.state;
   const pdfjs = await ensurePdfJs();
-  if (myGen !== appState.loadGen) return;
+  if (myGen !== tab.loadGen) return;
   const bytes = base64ToUint8Array(data.base64);
 
   let pdfDoc;
@@ -1014,7 +1375,7 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
   } catch {
     pdfDoc = await pdfjs.getDocument({ data: bytes, disableWorker: true }).promise;
   }
-  if (myGen !== appState.loadGen) {
+  if (myGen !== tab.loadGen) {
     pdfDoc.destroy?.();
     return;
   }
@@ -1022,7 +1383,7 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
   const numPages = pdfDoc.numPages;
   const scroll = document.createElement("div");
   scroll.className = "pdf-scroll";
-  els.viewerMount.appendChild(scroll);
+  tab.mountEl.appendChild(scroll);
 
   let cancelled = false;
   let renderGen = 0;
@@ -1030,7 +1391,7 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
   let resizeTimer = null;
   const activeTasks = new Set();
   const pageWraps = [];
-  const MAX_RENDERED_CANVASES = 24;
+  const MAX_RENDERED_CANVASES = 20;
 
   function cancelPendingRenders() {
     if (io) {
@@ -1047,16 +1408,15 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
     activeTasks.clear();
   }
 
-  // Register cleanup BEFORE starting any page render so switching files mid-render never leaks pdfDoc/tasks!
   const ro = new ResizeObserver(() => {
-    if (appState.pdfZoom !== "fit") return;
+    if (st.pdfZoom !== "fit") return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (!cancelled) renderAllPages();
     }, 180);
   });
 
-  appState.activeCleanup = () => {
+  tab.cleanup = () => {
     cancelled = true;
     renderGen++;
     clearTimeout(resizeTimer);
@@ -1074,11 +1434,8 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
     const firstPage = await pdfDoc.getPage(1);
     if (cancelled || curGen !== renderGen) return;
     const vp1 = firstPage.getViewport({ scale: 1 });
-    const availW = Math.max(220, scroll.clientWidth - 28);
-    const scale =
-      appState.pdfZoom === "fit"
-        ? Math.min(2.0, availW / vp1.width)
-        : appState.pdfZoom;
+    const availW = Math.max(200, scroll.clientWidth - 28);
+    const scale = st.pdfZoom === "fit" ? Math.min(2.0, availW / vp1.width) : st.pdfZoom;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const estW = Math.round(vp1.width * scale);
     const estH = Math.round(vp1.height * scale);
@@ -1119,7 +1476,6 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
         wrap.dataset.rendered = "1";
         renderedQueue.push(wrap);
 
-        // Recycle far off-screen canvases so multi-hundred-page PDFs stay memory bounded
         while (renderedQueue.length > MAX_RENDERED_CANVASES) {
           const oldest = renderedQueue.shift();
           if (oldest && oldest !== wrap && oldest.dataset.visible !== "1") {
@@ -1134,7 +1490,7 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
         }
       } catch (err) {
         if (err && err.name !== "RenderingCancelledException") {
-          // ignore transient cancelled render errors
+          // ignore
         }
       } finally {
         wrap.dataset.rendering = "0";
@@ -1153,7 +1509,6 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
       badge.className = "pdf-page-badge";
       badge.textContent = `${i} / ${numPages}`;
       wrap.appendChild(badge);
-
       scroll.appendChild(wrap);
       pageWraps.push(wrap);
     }
@@ -1171,64 +1526,62 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
       { root: scroll, rootMargin: "500px 0px" }
     );
     for (const w of pageWraps) io.observe(w);
-    // Immediately kick off page 1 for fast first paint
     if (pageWraps[0]) renderSinglePage(1, pageWraps[0]);
   }
 
   const updateToolbar = () => {
-    els.subToolbar.classList.remove("hidden");
+    tab.toolbarEl.classList.remove("hidden");
     const engineTag =
       data.sourceKind === "word"
-        ? `Office 高保真 (${data.engine})`
+        ? `Office (${data.engine})`
         : data.sourceKind === "ppt"
-        ? `LibreOffice PDF`
+        ? "LibreOffice PDF"
         : "PDF.js";
-    els.subToolbar.innerHTML = `
+    tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
-        <span class="tb-label">共 ${numPages} 页 · 跳转</span>
-        <input class="tb-input tb-num" id="pdfJump" type="number" min="1" max="${numPages}" value="1" />
+        <span class="tb-label">共 ${numPages} 页</span>
+        <input class="tb-input tb-num" data-role="jump" type="number" min="1" max="${numPages}" value="1" />
       </div>
       <div class="subtoolbar-group">
-        <button class="tb-btn ${appState.pdfZoom === "fit" ? "active" : ""}" id="pdfFit">适应宽度</button>
-        <button class="tb-btn" id="pdfZoomOut">-</button>
-        <button class="tb-btn" id="pdfZoomIn">+</button>
+        <button class="tb-btn ${st.pdfZoom === "fit" ? "active" : ""}" data-role="fit">适应宽度</button>
+        <button class="tb-btn" data-role="zout">-</button>
+        <button class="tb-btn" data-role="zin">+</button>
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
         <span class="tb-label">${escapeHtml(engineTag)}</span>
         ${
           data.canUseFastDocx
-            ? `<button class="tb-btn" id="pdfBackFast">切极速 docx-preview</button>`
+            ? `<button class="tb-btn" data-role="fast">切极速排版</button>`
             : data.canUseFast
-            ? `<button class="tb-btn" id="pdfBackFast">切极速 OOXML</button>`
+            ? `<button class="tb-btn" data-role="fast">切极速 OOXML</button>`
             : ""
         }
       </div>
     `;
-
-    document.getElementById("pdfJump")?.addEventListener("change", (e) => {
+    tab.toolbarEl.querySelector("[data-role='jump']")?.addEventListener("change", (e) => {
       const idx = Math.max(0, Math.min(numPages - 1, Number(e.target.value) - 1));
       pageWraps[idx]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-    document.getElementById("pdfFit")?.addEventListener("click", () => {
-      appState.pdfZoom = "fit";
+    tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
+      st.pdfZoom = "fit";
       updateToolbar();
       renderAllPages();
     });
-    document.getElementById("pdfZoomOut")?.addEventListener("click", () => {
-      const cur = typeof appState.pdfZoom === "number" ? appState.pdfZoom : 1;
-      appState.pdfZoom = Math.max(0.4, +(cur - 0.2).toFixed(2));
+    tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
+      const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : 1;
+      st.pdfZoom = Math.max(0.4, +(cur - 0.2).toFixed(2));
       updateToolbar();
       renderAllPages();
     });
-    document.getElementById("pdfZoomIn")?.addEventListener("click", () => {
-      const cur = typeof appState.pdfZoom === "number" ? appState.pdfZoom : 1;
-      appState.pdfZoom = Math.min(3.0, +(cur + 0.2).toFixed(2));
+    tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
+      const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : 1;
+      st.pdfZoom = Math.min(3.0, +(cur + 0.2).toFixed(2));
       updateToolbar();
       renderAllPages();
     });
-    document.getElementById("pdfBackFast")?.addEventListener("click", () => {
-      openFile(meta.path, { mode: "fast" });
+    tab.toolbarEl.querySelector("[data-role='fast']")?.addEventListener("click", () => {
+      loadTabContent(tab, { mode: "fast" });
     });
   };
 
@@ -1238,19 +1591,13 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
 }
 
 // =========================================================================
-// 5. Excel / CSV Viewer
+// 5. High-Speed Excel / CSV Viewer (Per-Pane Isolated Controls)
 // =========================================================================
 
-function delimiterLabel(d) {
-  if (d === "\t") return "Tab";
-  if (d === ";") return ";";
-  if (d === "|") return "|";
-  return ",";
-}
-
-function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
-  appState.excelSheet = initialData.activeSheet;
-  appState.excelPage = initialData.page || 0;
+function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
+  const st = tab.state;
+  st.excelSheet = initialData.activeSheet;
+  st.excelPage = initialData.page || 0;
   const isCsv = Boolean(initialData.isDelimited);
 
   let currentData = initialData;
@@ -1259,36 +1606,36 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
   let searchTimer = null;
   let isComposing = false;
 
-  els.subToolbar.classList.remove("hidden");
-  els.subToolbar.innerHTML = `
+  tab.toolbarEl.classList.remove("hidden");
+  tab.toolbarEl.innerHTML = `
     <div class="subtoolbar-group">
-      <input id="excelSearchInput" class="tb-input" style="width:146px;" placeholder="全局搜索全部行..." value="${escapeHtml(appState.excelSearch)}" />
-      <button class="tb-btn ${appState.excelHasHeader ? "active" : ""}" id="xlHeaderToggle" title="将首行固定为冻结列标题（翻页与滚动时始终可见）">首行表头</button>
-      <button class="tb-btn ${appState.excelWrapCells ? "active" : ""}" id="xlWrapToggle" title="切换单行省略（推荐，排版整齐）或受限换行显示">${appState.excelWrapCells ? "已换行" : "单行紧凑"}</button>
+      <input data-role="search" class="tb-input" style="width:136px;" placeholder="全局搜索全部行..." value="${escapeHtml(st.excelSearch)}" />
+      <button class="tb-btn ${st.excelHasHeader ? "active" : ""}" data-role="hdr-toggle" title="将首行固定为冻结列标题">首行表头</button>
+      <button class="tb-btn ${st.excelWrapCells ? "active" : ""}" data-role="wrap-toggle" title="切换单行省略或受限换行">${st.excelWrapCells ? "已换行" : "单行紧凑"}</button>
       ${
         isCsv
-          ? `<select id="xlDelim" class="tb-input" title="CSV/TSV 分隔符" style="width:86px;padding:0 4px;">
-              <option value="auto" ${appState.excelDelimiter === "auto" ? "selected" : ""}>自动(${delimiterLabel(initialData.delimiter)})</option>
-              <option value="," ${appState.excelDelimiter === "," ? "selected" : ""}>逗号 ,</option>
-              <option value="\t" ${appState.excelDelimiter === "\t" ? "selected" : ""}>制表 Tab</option>
-              <option value=";" ${appState.excelDelimiter === ";" ? "selected" : ""}>分号 ;</option>
-              <option value="|" ${appState.excelDelimiter === "|" ? "selected" : ""}>竖线 |</option>
+          ? `<select data-role="delim" class="tb-input" title="分隔符" style="width:82px;padding:0 4px;">
+              <option value="auto" ${st.excelDelimiter === "auto" ? "selected" : ""}>自动(${delimiterLabel(initialData.delimiter)})</option>
+              <option value="," ${st.excelDelimiter === "," ? "selected" : ""}>逗号 ,</option>
+              <option value="\t" ${st.excelDelimiter === "\t" ? "selected" : ""}>制表 Tab</option>
+              <option value=";" ${st.excelDelimiter === ";" ? "selected" : ""}>分号 ;</option>
+              <option value="|" ${st.excelDelimiter === "|" ? "selected" : ""}>竖线 |</option>
             </select>`
           : ""
       }
     </div>
     <div class="subtoolbar-group">
-      <button class="tb-btn" id="xlPrevPage">◀ 上页</button>
-      <span class="tb-label" id="xlPageLabel">第 1 / 1 页</span>
-      <button class="tb-btn" id="xlNextPage">下页 ▶</button>
-      <select id="xlPageSize" class="tb-input" title="每页显示行数" style="width:74px;padding:0 4px;">
-        <option value="50" ${appState.excelPageSize === 50 ? "selected" : ""}>50行/页</option>
-        <option value="100" ${appState.excelPageSize === 100 ? "selected" : ""}>100行/页</option>
-        <option value="200" ${appState.excelPageSize === 200 ? "selected" : ""}>200行/页</option>
+      <button class="tb-btn" data-role="prev">◀</button>
+      <span class="tb-label" data-role="page-lbl">1/1</span>
+      <button class="tb-btn" data-role="next">▶</button>
+      <select data-role="page-size" class="tb-input" title="每页行数" style="width:72px;padding:0 4px;">
+        <option value="50" ${st.excelPageSize === 50 ? "selected" : ""}>50行/页</option>
+        <option value="100" ${st.excelPageSize === 100 ? "selected" : ""}>100行/页</option>
+        <option value="200" ${st.excelPageSize === 200 ? "selected" : ""}>200行/页</option>
       </select>
     </div>
     <div class="subtoolbar-spacer"></div>
-    <span class="tb-label" id="xlStatsLabel"></span>
+    <span class="tb-label" data-role="stats-lbl"></span>
   `;
 
   const layout = document.createElement("div");
@@ -1297,9 +1644,9 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
   const formulaBar = document.createElement("div");
   formulaBar.className = "excel-formula-bar";
   formulaBar.innerHTML = `
-    <span id="xlCellRef" class="excel-cell-ref">A1</span>
-    <div id="xlFormulaText" class="excel-formula-text">点击任意单元格查看完整内容 · 点击列标题排序 · 拖动列边界调宽</div>
-    <button id="xlCopyCell" class="tb-btn">复制</button>
+    <span data-role="cell-ref" class="excel-cell-ref">A1</span>
+    <div data-role="cell-fx" class="excel-formula-text">点击单元格查看完整内容 · 点击列标题排序 · 拖动列边界调宽</div>
+    <button data-role="copy-cell" class="tb-btn">复制</button>
   `;
 
   const gridScroll = document.createElement("div");
@@ -1314,35 +1661,35 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
   layout.appendChild(formulaBar);
   layout.appendChild(gridScroll);
   layout.appendChild(sheetBar);
-  els.viewerMount.appendChild(layout);
+  tab.mountEl.appendChild(layout);
 
   async function queryGridOnly() {
     try {
       const res = await apiPost("/api/preview", {
         path: meta.path,
-        mode: appState.currentMode,
-        sheet: appState.excelSheet ?? undefined,
-        page: appState.excelPage,
-        pageSize: appState.excelPageSize,
-        hasHeader: appState.excelHasHeader,
-        search: appState.excelSearch || undefined,
-        sortCol: appState.excelSortCol,
-        sortDir: appState.excelSortDir,
-        delimiter: appState.excelDelimiter,
+        mode: tab.mode,
+        sheet: st.excelSheet ?? undefined,
+        page: st.excelPage,
+        pageSize: st.excelPageSize,
+        hasHeader: st.excelHasHeader,
+        search: st.excelSearch || undefined,
+        sortCol: st.excelSortCol,
+        sortDir: st.excelSortDir,
+        delimiter: st.excelDelimiter,
         recordRecent: false,
       });
-      if (myGen !== appState.loadGen) return;
+      if (myGen !== tab.loadGen) return;
       if (!res.ok) {
-        showNotice(res.error || "表格刷新失败");
+        setPaneNotice(tab, res.error || "表格刷新失败");
         return;
       }
-      appState.currentData = res.data;
-      appState.excelSheet = res.data.activeSheet;
-      appState.excelPage = res.data.page || 0;
+      tab.data = res.data;
+      st.excelSheet = res.data.activeSheet;
+      st.excelPage = res.data.page || 0;
       paintTable(res.data);
     } catch (err) {
-      if (myGen !== appState.loadGen) return;
-      showNotice(err instanceof Error ? err.message : String(err));
+      if (myGen !== tab.loadGen) return;
+      setPaneNotice(tab, err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -1357,18 +1704,18 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
       return;
     }
     for (const name of names) {
-      const tab = document.createElement("button");
-      tab.className = "sheet-tab" + (name === data.activeSheet ? " active" : "");
-      tab.textContent = name;
-      tab.addEventListener("click", () => {
-        appState.excelSheet = name;
-        appState.excelPage = 0;
-        appState.excelSortCol = -1;
-        appState.excelSortDir = "none";
-        appState.excelCustomWidths.clear();
+      const btn = document.createElement("button");
+      btn.className = "sheet-tab" + (name === data.activeSheet ? " active" : "");
+      btn.textContent = name;
+      btn.addEventListener("click", () => {
+        st.excelSheet = name;
+        st.excelPage = 0;
+        st.excelSortCol = -1;
+        st.excelSortDir = "none";
+        st.excelCustomWidths.clear();
         queryGridOnly();
       });
-      sheetBar.appendChild(tab);
+      sheetBar.appendChild(btn);
     }
   }
 
@@ -1376,22 +1723,22 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
     currentData = data;
     selectedTd = null;
 
-    const prevBtn = document.getElementById("xlPrevPage");
-    const nextBtn = document.getElementById("xlNextPage");
-    const pageLbl = document.getElementById("xlPageLabel");
-    const statsLbl = document.getElementById("xlStatsLabel");
+    const prevBtn = tab.toolbarEl.querySelector("[data-role='prev']");
+    const nextBtn = tab.toolbarEl.querySelector("[data-role='next']");
+    const pageLbl = tab.toolbarEl.querySelector("[data-role='page-lbl']");
+    const statsLbl = tab.toolbarEl.querySelector("[data-role='stats-lbl']");
 
     if (prevBtn) prevBtn.disabled = data.page <= 0;
     if (nextBtn) nextBtn.disabled = data.page + 1 >= data.totalPages;
-    if (pageLbl) pageLbl.textContent = `第 ${(data.page || 0) + 1} / ${data.totalPages || 1} 页`;
+    if (pageLbl) pageLbl.textContent = `${(data.page || 0) + 1}/${data.totalPages || 1}`;
 
     const rows = data.rows || [];
     const matched = data.matchedRows ?? data.totalRows;
     if (statsLbl) {
-      const matchPrefix = appState.excelSearch.trim() ? `命中 ${matched} / ` : "";
+      const matchPrefix = st.excelSearch.trim() ? `命中 ${matched} / ` : "";
       const rangeStr =
         rows.length > 0
-          ? `第 ${data.page * data.pageSize + 1}–${data.page * data.pageSize + rows.length} 行 · `
+          ? `${data.page * data.pageSize + 1}–${data.page * data.pageSize + rows.length} · `
           : "";
       statsLbl.textContent = `${rangeStr}${matchPrefix}共 ${data.totalRows} 行 × ${data.totalCols} 列`;
     }
@@ -1400,7 +1747,7 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
 
     if (data.totalCols === 0 || rows.length === 0) {
       gridCanvas.innerHTML = `<div class="excel-empty-state">${
-        appState.excelSearch.trim() ? "没有匹配当前搜索条件的数据行。" : "当前表格暂无数据行。"
+        st.excelSearch.trim() ? "没有匹配当前搜索条件的数据行。" : "当前表格暂无数据行。"
       }</div>`;
       return;
     }
@@ -1421,10 +1768,10 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
     }
 
     const table = document.createElement("table");
-    table.className = "excel-table" + (appState.excelWrapCells ? " wrap-cells" : "");
+    table.className = "excel-table" + (st.excelWrapCells ? " wrap-cells" : "");
 
     const rowHdrWidth = 50;
-    const widths = (data.colWidths || []).map((w, idx) => appState.excelCustomWidths.get(idx) ?? w);
+    const widths = (data.colWidths || []).map((w, idx) => st.excelCustomWidths.get(idx) ?? w);
     let totalWidth = rowHdrWidth + widths.reduce((a, b) => a + b, 0);
 
     const colgroup = document.createElement("colgroup");
@@ -1486,15 +1833,15 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
       const th = e.target.closest("th[data-col]");
       if (!th) return;
       const col = Number(th.dataset.col);
-      if (appState.excelSortCol === col) {
-        appState.excelSortDir =
-          appState.excelSortDir === "asc" ? "desc" : appState.excelSortDir === "desc" ? "none" : "asc";
-        if (appState.excelSortDir === "none") appState.excelSortCol = -1;
+      if (st.excelSortCol === col) {
+        st.excelSortDir =
+          st.excelSortDir === "asc" ? "desc" : st.excelSortDir === "desc" ? "none" : "asc";
+        if (st.excelSortDir === "none") st.excelSortCol = -1;
       } else {
-        appState.excelSortCol = col;
-        appState.excelSortDir = "asc";
+        st.excelSortCol = col;
+        st.excelSortDir = "asc";
       }
-      appState.excelPage = 0;
+      st.excelPage = 0;
       queryGridOnly();
     });
 
@@ -1513,7 +1860,7 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
         const delta = nextW - widths[cIdx];
         widths[cIdx] = nextW;
         totalWidth += delta;
-        appState.excelCustomWidths.set(cIdx, nextW);
+        st.excelCustomWidths.set(cIdx, nextW);
         colEls[cIdx].style.width = `${nextW}px`;
         table.style.width = `${totalWidth}px`;
       };
@@ -1528,7 +1875,7 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
 
     const tbody = document.createElement("tbody");
     const frag = document.createDocumentFragment();
-    const searchLower = appState.excelSearch.trim().toLowerCase();
+    const searchLower = st.excelSearch.trim().toLowerCase();
 
     for (let rIdx = 0; rIdx < rows.length; rIdx++) {
       const row = rows[rIdx];
@@ -1565,9 +1912,7 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
         td.appendChild(inner);
         if (txt && txt.length > 18) td.title = txt.length > 400 ? `${txt.slice(0, 400)}...` : txt;
         if (cell && cell.t === "n") td.classList.add("num-cell");
-        if (searchLower && txt.toLowerCase().includes(searchLower)) {
-          td.classList.add("search-hit");
-        }
+        if (searchLower && txt.toLowerCase().includes(searchLower)) td.classList.add("search-hit");
         tr.appendChild(td);
       }
       frag.appendChild(tr);
@@ -1590,8 +1935,8 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
       const ref = `${currentData.colLetters[cIdx] || ""}${row.rowNumber}`;
       const txt = cell ? cell.w : "";
       selectedText = cell?.f ? `${cell.f}\n=> ${txt}` : txt;
-      const refEl = document.getElementById("xlCellRef");
-      const fxEl = document.getElementById("xlFormulaText");
+      const refEl = formulaBar.querySelector("[data-role='cell-ref']");
+      const fxEl = formulaBar.querySelector("[data-role='cell-fx']");
       if (refEl) refEl.textContent = ref;
       if (fxEl) fxEl.textContent = selectedText || "(空)";
     });
@@ -1602,114 +1947,112 @@ function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
 
   paintTable(initialData);
 
-  const searchInput = document.getElementById("excelSearchInput");
+  const searchInput = tab.toolbarEl.querySelector("[data-role='search']");
   searchInput?.addEventListener("compositionstart", () => {
     isComposing = true;
   });
   searchInput?.addEventListener("compositionend", (e) => {
     isComposing = false;
-    appState.excelSearch = e.target.value;
-    appState.excelPage = 0;
+    st.excelSearch = e.target.value;
+    st.excelPage = 0;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => queryGridOnly(), 150);
   });
   searchInput?.addEventListener("input", (e) => {
     if (isComposing) return;
-    appState.excelSearch = e.target.value;
-    appState.excelPage = 0;
+    st.excelSearch = e.target.value;
+    st.excelPage = 0;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => queryGridOnly(), 160);
   });
 
-  document.getElementById("xlHeaderToggle")?.addEventListener("click", () => {
-    appState.excelHasHeader = !appState.excelHasHeader;
-    appState.excelPage = 0;
-    document.getElementById("xlHeaderToggle")?.classList.toggle("active", appState.excelHasHeader);
+  tab.toolbarEl.querySelector("[data-role='hdr-toggle']")?.addEventListener("click", (e) => {
+    st.excelHasHeader = !st.excelHasHeader;
+    st.excelPage = 0;
+    e.currentTarget.classList.toggle("active", st.excelHasHeader);
     queryGridOnly();
   });
 
-  document.getElementById("xlWrapToggle")?.addEventListener("click", () => {
-    appState.excelWrapCells = !appState.excelWrapCells;
-    const tbl = gridCanvas.querySelector(".excel-table");
-    tbl?.classList.toggle("wrap-cells", appState.excelWrapCells);
-    const btn = document.getElementById("xlWrapToggle");
-    if (btn) {
-      btn.classList.toggle("active", appState.excelWrapCells);
-      btn.textContent = appState.excelWrapCells ? "已换行" : "单行紧凑";
-    }
+  tab.toolbarEl.querySelector("[data-role='wrap-toggle']")?.addEventListener("click", (e) => {
+    st.excelWrapCells = !st.excelWrapCells;
+    gridCanvas.querySelector(".excel-table")?.classList.toggle("wrap-cells", st.excelWrapCells);
+    e.currentTarget.classList.toggle("active", st.excelWrapCells);
+    e.currentTarget.textContent = st.excelWrapCells ? "已换行" : "单行紧凑";
   });
 
-  document.getElementById("xlDelim")?.addEventListener("change", (e) => {
-    appState.excelDelimiter = e.target.value;
-    appState.excelPage = 0;
-    appState.excelSortCol = -1;
-    appState.excelSortDir = "none";
-    appState.excelCustomWidths.clear();
+  tab.toolbarEl.querySelector("[data-role='delim']")?.addEventListener("change", (e) => {
+    st.excelDelimiter = e.target.value;
+    st.excelPage = 0;
+    st.excelSortCol = -1;
+    st.excelSortDir = "none";
+    st.excelCustomWidths.clear();
     queryGridOnly();
   });
 
-  document.getElementById("xlPageSize")?.addEventListener("change", (e) => {
-    appState.excelPageSize = Number(e.target.value) || 50;
-    appState.excelPage = 0;
+  tab.toolbarEl.querySelector("[data-role='page-size']")?.addEventListener("change", (e) => {
+    st.excelPageSize = Number(e.target.value) || 50;
+    st.excelPage = 0;
     queryGridOnly();
   });
 
-  document.getElementById("xlCopyCell")?.addEventListener("click", () => {
+  formulaBar.querySelector("[data-role='copy-cell']")?.addEventListener("click", () => {
     if (selectedText && navigator.clipboard) {
       navigator.clipboard.writeText(selectedText).catch(() => {});
     }
   });
 
-  document.getElementById("xlPrevPage")?.addEventListener("click", () => {
-    if (appState.excelPage <= 0) return;
-    appState.excelPage = Math.max(0, appState.excelPage - 1);
+  tab.toolbarEl.querySelector("[data-role='prev']")?.addEventListener("click", () => {
+    if (st.excelPage <= 0) return;
+    st.excelPage = Math.max(0, st.excelPage - 1);
     queryGridOnly();
   });
 
-  document.getElementById("xlNextPage")?.addEventListener("click", () => {
-    if (appState.excelPage + 1 >= (currentData.totalPages || 1)) return;
-    appState.excelPage += 1;
+  tab.toolbarEl.querySelector("[data-role='next']")?.addEventListener("click", () => {
+    if (st.excelPage + 1 >= (currentData.totalPages || 1)) return;
+    st.excelPage += 1;
     queryGridOnly();
   });
 
-  appState.activeCleanup = () => {
+  tab.cleanup = () => {
     clearTimeout(searchTimer);
   };
 }
 
 // =========================================================================
-// 6. Markdown Viewer
+// 6. Markdown Viewer (DOMPurify Sanitized per Pane)
 // =========================================================================
 
-function renderMarkdownViewer(data, meta) {
-  clearActiveViewer();
-  els.subToolbar.classList.remove("hidden");
-  els.subToolbar.innerHTML = `
+function renderMarkdownViewer(tab, data, meta) {
+  clearPaneViewer(tab);
+  const st = tab.state;
+
+  tab.toolbarEl.classList.remove("hidden");
+  tab.toolbarEl.innerHTML = `
     <div class="subtoolbar-group">
-      <button class="tb-btn ${!appState.mdShowSource ? "active" : ""}" id="mdRenderedBtn">渲染视图</button>
-      <button class="tb-btn ${appState.mdShowSource ? "active" : ""}" id="mdSourceBtn">源码视图</button>
+      <button class="tb-btn ${!st.mdShowSource ? "active" : ""}" data-role="md-render">渲染视图</button>
+      <button class="tb-btn ${st.mdShowSource ? "active" : ""}" data-role="md-src">源码视图</button>
     </div>
     <div class="subtoolbar-spacer"></div>
     <span class="tb-label">${formatBytes(meta.size)}</span>
   `;
 
-  document.getElementById("mdRenderedBtn")?.addEventListener("click", () => {
-    appState.mdShowSource = false;
-    renderMarkdownViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='md-render']")?.addEventListener("click", () => {
+    st.mdShowSource = false;
+    renderMarkdownViewer(tab, data, meta);
   });
-  document.getElementById("mdSourceBtn")?.addEventListener("click", () => {
-    appState.mdShowSource = true;
-    renderMarkdownViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='md-src']")?.addEventListener("click", () => {
+    st.mdShowSource = true;
+    renderMarkdownViewer(tab, data, meta);
   });
 
-  if (appState.mdShowSource) {
+  if (st.mdShowSource) {
     const scroll = document.createElement("div");
     scroll.className = "source-scroll";
     const pre = document.createElement("pre");
     pre.className = "source-pre";
     pre.textContent = data.content || "";
     scroll.appendChild(pre);
-    els.viewerMount.appendChild(scroll);
+    tab.mountEl.appendChild(scroll);
     return;
   }
 
@@ -1740,102 +2083,100 @@ function renderMarkdownViewer(data, meta) {
       wrap.appendChild(tbl);
     });
   } else {
-    // Fail closed to plain text if sanitizer is unavailable
     body.textContent = data.content || "";
   }
   scroll.appendChild(body);
-  els.viewerMount.appendChild(scroll);
+  tab.mountEl.appendChild(scroll);
 }
 
 // =========================================================================
-// 7. Image & SVG Viewer
+// 7. Image & SVG Viewer (Per-Pane)
 // =========================================================================
 
-function renderImageViewer(data, meta) {
+function renderImageViewer(tab, data, meta) {
+  clearPaneViewer(tab);
+  const st = tab.state;
   const isSvg = data.kind === "svg";
-  els.subToolbar.classList.remove("hidden");
-  els.subToolbar.innerHTML = `
+
+  tab.toolbarEl.classList.remove("hidden");
+  tab.toolbarEl.innerHTML = `
     <div class="subtoolbar-group">
-      <button class="tb-btn ${appState.imgZoom === "fit" ? "active" : ""}" id="imgFit">适应</button>
-      <button class="tb-btn" id="imgZoomOut">-</button>
-      <button class="tb-btn ${appState.imgZoom === 1 ? "active" : ""}" id="img100">100%</button>
-      <button class="tb-btn" id="imgZoomIn">+</button>
-      <button class="tb-btn ${appState.imgChecker ? "active" : ""}" id="imgChecker">棋盘底纹</button>
-      ${
-        isSvg
-          ? `<button class="tb-btn ${appState.svgShowSource ? "active" : ""}" id="svgSourceBtn">SVG源码</button>`
-          : ""
-      }
+      <button class="tb-btn ${st.imgZoom === "fit" ? "active" : ""}" data-role="fit">适应</button>
+      <button class="tb-btn" data-role="zout">-</button>
+      <button class="tb-btn ${st.imgZoom === 1 ? "active" : ""}" data-role="z100">100%</button>
+      <button class="tb-btn" data-role="zin">+</button>
+      <button class="tb-btn ${st.imgChecker ? "active" : ""}" data-role="checker">棋盘底纹</button>
+      ${isSvg ? `<button class="tb-btn ${st.svgShowSource ? "active" : ""}" data-role="svg-src">SVG源码</button>` : ""}
     </div>
     <div class="subtoolbar-spacer"></div>
     <span class="tb-label">${formatBytes(meta.size)}</span>
   `;
 
-  document.getElementById("imgFit")?.addEventListener("click", () => {
-    appState.imgZoom = "fit";
-    renderImageViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
+    st.imgZoom = "fit";
+    renderImageViewer(tab, data, meta);
   });
-  document.getElementById("img100")?.addEventListener("click", () => {
-    appState.imgZoom = 1;
-    renderImageViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='z100']")?.addEventListener("click", () => {
+    st.imgZoom = 1;
+    renderImageViewer(tab, data, meta);
   });
-  document.getElementById("imgZoomOut")?.addEventListener("click", () => {
-    const cur = typeof appState.imgZoom === "number" ? appState.imgZoom : 1;
-    appState.imgZoom = Math.max(0.2, +(cur - 0.25).toFixed(2));
-    renderImageViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
+    const cur = typeof st.imgZoom === "number" ? st.imgZoom : 1;
+    st.imgZoom = Math.max(0.2, +(cur - 0.25).toFixed(2));
+    renderImageViewer(tab, data, meta);
   });
-  document.getElementById("imgZoomIn")?.addEventListener("click", () => {
-    const cur = typeof appState.imgZoom === "number" ? appState.imgZoom : 1;
-    appState.imgZoom = Math.min(4, +(cur + 0.25).toFixed(2));
-    renderImageViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
+    const cur = typeof st.imgZoom === "number" ? st.imgZoom : 1;
+    st.imgZoom = Math.min(4, +(cur + 0.25).toFixed(2));
+    renderImageViewer(tab, data, meta);
   });
-  document.getElementById("imgChecker")?.addEventListener("click", () => {
-    appState.imgChecker = !appState.imgChecker;
-    renderImageViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='checker']")?.addEventListener("click", () => {
+    st.imgChecker = !st.imgChecker;
+    renderImageViewer(tab, data, meta);
   });
-  document.getElementById("svgSourceBtn")?.addEventListener("click", () => {
-    appState.svgShowSource = !appState.svgShowSource;
-    renderImageViewer(data, meta);
+  tab.toolbarEl.querySelector("[data-role='svg-src']")?.addEventListener("click", () => {
+    st.svgShowSource = !st.svgShowSource;
+    renderImageViewer(tab, data, meta);
   });
 
-  els.viewerMount.innerHTML = "";
-  if (isSvg && appState.svgShowSource) {
+  if (isSvg && st.svgShowSource) {
     const scroll = document.createElement("div");
     scroll.className = "source-scroll";
     const pre = document.createElement("pre");
     pre.className = "source-pre";
     pre.textContent = data.content || "";
     scroll.appendChild(pre);
-    els.viewerMount.appendChild(scroll);
+    tab.mountEl.appendChild(scroll);
     return;
   }
 
   const stage = document.createElement("div");
-  stage.className = "image-stage" + (appState.imgChecker ? " checker" : "");
+  stage.className = "image-stage" + (st.imgChecker ? " checker" : "");
   const img = document.createElement("img");
   img.src = data.dataUri;
   img.alt = meta.name;
-  if (appState.imgZoom === "fit") {
+  if (st.imgZoom === "fit") {
     img.style.maxWidth = "100%";
     img.style.maxHeight = "100%";
   } else {
-    img.style.transform = `scale(${appState.imgZoom})`;
+    img.style.transform = `scale(${st.imgZoom})`;
     img.style.transformOrigin = "center center";
   }
   stage.appendChild(img);
-  els.viewerMount.appendChild(stage);
+  tab.mountEl.appendChild(stage);
 }
 
 // =========================================================================
-// 8. Text / JSON / Code Fallback Viewer
+// 8. Text / JSON / Code Fallback Viewer (Per-Pane)
 // =========================================================================
 
-function renderTextViewer(data, meta) {
-  els.subToolbar.classList.remove("hidden");
-  els.subToolbar.innerHTML = `
+function renderTextViewer(tab, data, meta) {
+  clearPaneViewer(tab);
+  tab.toolbarEl.classList.remove("hidden");
+  tab.toolbarEl.innerHTML = `
     <span class="tb-label">文本 / 代码预览</span>
     <div class="subtoolbar-spacer"></div>
-    <button class="tb-btn" id="btnCopyText">复制内容</button>
+    <button class="tb-btn" data-role="copy">复制内容</button>
     <span class="tb-label">${formatBytes(meta.size)}</span>
   `;
 
@@ -1854,40 +2195,40 @@ function renderTextViewer(data, meta) {
   pre.className = "source-pre";
   pre.textContent = displayText;
   scroll.appendChild(pre);
-  els.viewerMount.appendChild(scroll);
+  tab.mountEl.appendChild(scroll);
 
-  document.getElementById("btnCopyText")?.addEventListener("click", () => {
+  tab.toolbarEl.querySelector("[data-role='copy']")?.addEventListener("click", () => {
     navigator.clipboard?.writeText(displayText).catch(() => {});
   });
 }
 
 // =========================================================================
-// Local File Upload & Drag-Drop Support
+// Local File Upload & Drag-Drop (Supports Dropping Multiple Files at Once!)
 // =========================================================================
 
-async function handleLocalBrowserFile(file) {
-  if (!file) return;
-  showLoading(`正在导入 ${file.name}...`);
-  try {
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+async function handleLocalBrowserFiles(fileList) {
+  const files = Array.from(fileList || []).slice(0, appState.settings.maxOpenTabs);
+  for (const file of files) {
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      const base64 = btoa(binary);
+      const up = await apiPost("/api/upload", { filename: file.name, base64 });
+      if (!up.ok) throw new Error(up.error || "导入失败");
+      await openFile(up.path, { mode: "auto" });
+    } catch (err) {
+      showGlobalNotice(`导入 ${file.name} 失败：${err instanceof Error ? err.message : err}`, 5000);
     }
-    const base64 = btoa(binary);
-    const up = await apiPost("/api/upload", { filename: file.name, base64 });
-    if (!up.ok) throw new Error(up.error || "导入失败");
-    await openFile(up.path, { mode: "auto" });
-  } catch (err) {
-    hideLoading();
-    showError(err instanceof Error ? err.message : String(err));
   }
 }
 
 // =========================================================================
-// Live Sync (Agent MCP Push) & File Hot-Reload Polling
+// Live Sync (Agent MCP Push & Settings Sync) + Multi-Pane Hot-Reload Polling
 // =========================================================================
 
 async function pollStateAndWatch() {
@@ -1898,10 +2239,18 @@ async function pollStateAndWatch() {
         appState.capabilities = st.capabilities;
         renderEngineFooter(st.capabilities);
       }
+      if (st.settings) {
+        const changed =
+          st.settings.maxOpenTabs !== appState.settings.maxOpenTabs ||
+          st.settings.layoutMode !== appState.settings.layoutMode;
+        if (changed) {
+          applySettings(st.settings, false);
+        }
+      }
       if (typeof st.seq === "number" && st.seq > appState.lastSeenSeq) {
         const isFirst = appState.lastSeenSeq === -1;
         appState.lastSeenSeq = st.seq;
-        if (st.activeFile && (!isFirst || !appState.currentPath)) {
+        if (st.activeFile && (!isFirst || appState.tabs.length === 0)) {
           await openFile(st.activeFile, { mode: st.preferredMode || "auto" });
           return;
         }
@@ -1911,14 +2260,20 @@ async function pollStateAndWatch() {
     // ignore transient poll error
   }
 
-  if (appState.autoReload && appState.currentPath) {
-    try {
-      const w = await apiPost("/api/watch", { path: appState.currentPath });
-      if (w.ok && w.exists && w.mtimeMs && w.mtimeMs !== appState.currentMtimeMs) {
-        await openFile(appState.currentPath, { mode: appState.currentMode, silent: true });
+  if (appState.autoReload && appState.tabs.length > 0) {
+    const toWatch =
+      appState.settings.layoutMode === "split"
+        ? [...appState.tabs]
+        : [getActiveTab()].filter(Boolean);
+    for (const tab of toWatch) {
+      try {
+        const w = await apiPost("/api/watch", { path: tab.path });
+        if (w.ok && w.exists && w.mtimeMs && tab.mtimeMs && w.mtimeMs !== tab.mtimeMs) {
+          await loadTabContent(tab, { mode: tab.mode, silent: true });
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore watch error
     }
   }
 }
@@ -1937,10 +2292,13 @@ els.pathForm.addEventListener("submit", (e) => {
   if (val) openFile(val, { mode: "auto", explicitUserPath: true });
 });
 
+els.filePicker.setAttribute("multiple", "true");
 els.filePicker.addEventListener("change", (e) => {
-  const f = e.target.files?.[0];
+  const files = e.target.files;
+  if (files && files.length > 0) {
+    handleLocalBrowserFiles(files);
+  }
   e.target.value = "";
-  if (f) handleLocalBrowserFile(f);
 });
 
 els.btnAutoReload.addEventListener("click", () => {
@@ -1952,23 +2310,68 @@ els.btnAutoReload.addEventListener("click", () => {
 });
 
 els.btnRefresh.addEventListener("click", () => {
-  if (appState.currentPath) {
-    openFile(appState.currentPath, { mode: appState.currentMode });
+  const active = getActiveTab();
+  if (active) {
+    loadTabContent(active, { mode: active.mode });
   } else {
     refreshFileLists();
   }
 });
 
 els.btnOpenExternal.addEventListener("click", () => {
-  if (appState.currentPath) apiPost("/api/open-external", { path: appState.currentPath });
+  const active = getActiveTab();
+  if (active) apiPost("/api/open-external", { path: active.path });
 });
 
-els.btnErrorRetry.addEventListener("click", () => {
-  if (appState.currentPath) openFile(appState.currentPath, { mode: appState.currentMode });
+// Settings Popover Controls
+const toggleSettingsPopover = (force) => {
+  const open =
+    typeof force === "boolean" ? force : els.settingsPopover.classList.contains("hidden");
+  els.settingsPopover.classList.toggle("hidden", !open);
+  els.btnSettings.classList.toggle("active", open);
+  if (open) syncSettingsUi();
+};
+
+els.btnSettings.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleSettingsPopover();
+});
+els.btnTabQuota.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleSettingsPopover();
+});
+els.btnCloseSettings.addEventListener("click", () => toggleSettingsPopover(false));
+document.addEventListener("click", (e) => {
+  if (
+    !els.settingsPopover.classList.contains("hidden") &&
+    !els.settingsPopover.contains(e.target) &&
+    !els.btnSettings.contains(e.target) &&
+    !els.btnTabQuota.contains(e.target)
+  ) {
+    toggleSettingsPopover(false);
+  }
 });
 
-els.btnErrorExternal.addEventListener("click", () => {
-  if (appState.currentPath) apiPost("/api/open-external", { path: appState.currentPath });
+els.btnMaxTabsMinus.addEventListener("click", () => {
+  applySettings({ maxOpenTabs: appState.settings.maxOpenTabs - 1 }, true);
+});
+els.btnMaxTabsPlus.addEventListener("click", () => {
+  applySettings({ maxOpenTabs: appState.settings.maxOpenTabs + 1 }, true);
+});
+els.settingMaxTabsRange.addEventListener("input", (e) => {
+  els.settingMaxTabsVal.textContent = e.target.value;
+});
+els.settingMaxTabsRange.addEventListener("change", (e) => {
+  applySettings({ maxOpenTabs: Number(e.target.value) }, true);
+});
+
+els.btnLayoutTabs.addEventListener("click", () => applySettings({ layoutMode: "tabs" }, true));
+els.btnLayoutSplit.addEventListener("click", () => applySettings({ layoutMode: "split" }, true));
+els.btnSetLayoutTabs.addEventListener("click", () => applySettings({ layoutMode: "tabs" }, true));
+els.btnSetLayoutSplit.addEventListener("click", () => applySettings({ layoutMode: "split" }, true));
+els.btnCloseUnpinned.addEventListener("click", () => {
+  closeAllUnpinnedTabs();
+  toggleSettingsPopover(false);
 });
 
 els.drawerSearch.addEventListener("input", (e) => {
@@ -1979,7 +2382,9 @@ els.drawerSearch.addEventListener("input", (e) => {
 els.filterPills.querySelectorAll(".pill").forEach((pill) => {
   pill.addEventListener("click", () => {
     appState.filterCat = pill.dataset.cat;
-    els.filterPills.querySelectorAll(".pill").forEach((p) => p.classList.toggle("active", p === pill));
+    els.filterPills
+      .querySelectorAll(".pill")
+      .forEach((p) => p.classList.toggle("active", p === pill));
     renderFileLists();
   });
 });
@@ -1994,7 +2399,6 @@ els.addRootForm.addEventListener("submit", async (e) => {
   await refreshFileLists([root]);
 });
 
-// Keyboard shortcut Ctrl+B toggles file drawer
 window.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
     e.preventDefault();
@@ -2002,7 +2406,7 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// Drag & Drop handlers
+// Drag & Drop handlers (supports dropping multiple files at once!)
 let dragDepth = 0;
 window.addEventListener("dragenter", (e) => {
   e.preventDefault();
@@ -2021,8 +2425,8 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   els.dropOverlay.classList.add("hidden");
-  const file = e.dataTransfer?.files?.[0];
-  if (file) handleLocalBrowserFile(file);
+  const files = e.dataTransfer?.files;
+  if (files && files.length > 0) handleLocalBrowserFiles(files);
 });
 
 // Boot with non-overlapping visibility-aware polling
@@ -2058,6 +2462,7 @@ document.addEventListener("visibilitychange", () => {
 
 async function boot() {
   setDrawerOpen(appState.drawerOpen);
+  syncSettingsUi();
   await Promise.all([refreshFileLists(), pollStateAndWatch()]);
   scheduleNextPoll();
 }

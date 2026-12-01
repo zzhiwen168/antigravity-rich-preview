@@ -20,8 +20,9 @@ Use this skill to render rich local documents inside Antigravity Desktop's side 
 1. Call the MCP tool `preview_file` (on server `rich-preview_rich_preview`) with the absolute file path:
    - `path`: absolute path to the generated or requested file.
    - `mode`: `"auto"` (default), `"office"` (force high-fidelity Office conversion), or `"fast"` (force instant pure-JS rendering).
-2. If the `rich-preview/file_preview` sidecar is enabled and running, include a single clickable pill in your response to open or focus the side pane:
+2. To adjust the maximum simultaneous preview windows/tabs (1–8, default `3`) or default layout (`"tabs"` vs `"split"`), call `configure_preview`.
+3. If the `rich-preview/file_preview` sidecar is enabled and running, include a single clickable pill in your response to open or focus the side pane:
 
    [File Preview](sidecar://rich-preview/file_preview/)
 
-3. If the sidecar is not enabled yet, guide the user to enable the plugin and its **Rich File Preview** sidecar on [Rich File Preview](customization://rich-preview).
+4. If the sidecar is not enabled yet, guide the user to enable the plugin and its **Rich File Preview** sidecar on [Rich File Preview](customization://rich-preview).

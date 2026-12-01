@@ -10,8 +10,10 @@ import {
   mergeWorkspaceRoots,
   normalizeFilePath,
   pruneMcpBlobs,
+  readState,
   saveUploadedFile,
   setActiveFile,
+  updateSettings,
 } from "../sidecars/file_preview/lib/shared-state.mjs";
 import {
   assertReadablePreviewFile,
@@ -156,6 +158,26 @@ const TOOLS = [
       required: ["root"],
     },
   },
+  {
+    name: "configure_preview",
+    title: "Configure Preview Settings",
+    description:
+      "Get or update Rich File Preview settings such as maximum simultaneous preview tabs/panes (maxOpenTabs, 1-8, default 3) and layout mode ('tabs' or 'split').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxOpenTabs: {
+          type: "number",
+          description: "Maximum number of files kept open simultaneously (1-8, default 3).",
+        },
+        layoutMode: {
+          type: "string",
+          enum: ["tabs", "split"],
+          description: "Default multi-file display mode: 'tabs' (tabbed switching) or 'split' (side-by-side panes).",
+        },
+      },
+    },
+  },
   // App-only backend tools (hidden from model, callable only by the file viewer MCP App)
   {
     name: "app_render_ppt_bytes",
@@ -251,12 +273,107 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ["app"] } },
   },
+  {
+    name: "app_session_tabs",
+    title: "Manage Multi-File Session Tabs",
+    description:
+      "App-only: maintain bounded multi-file preview tabs (default max 3, configurable 1-8) across clicks in Antigravity, including disk-backed blob retrieval and shared settings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "register", "get", "close", "pin", "clear_unpinned", "set_settings"],
+        },
+        resourceUri: { type: "string" },
+        name: { type: "string" },
+        base64: { type: "string" },
+        text: { type: "string" },
+        pinned: { type: "boolean" },
+        maxOpenTabs: { type: "number" },
+        layoutMode: { type: "string", enum: ["tabs", "split"] },
+      },
+      required: ["action"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
 ];
 
 // Bounded LRU in-memory lookup maps for app-only chunked/paged fetches
 const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, ext }
 const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, slides? }
 const pdfFilesByKey = new Map(); // cacheKey -> filePath (PDF or oversized PNG slide)
+// Bounded multi-file session tab registry (metadata only in RAM; bytes stored on disk in cache/mcp_blobs)
+const sessionTabs = []; // [{ resourceUri, name, ext, blobPath, isText, pinned, lastUsedAt }]
+
+function getPreviewSettings() {
+  return readState().settings;
+}
+
+function trimSessionTabs(maxTabs) {
+  const evicted = [];
+  while (sessionTabs.length > maxTabs) {
+    // Prefer evicting least-recently-used unpinned tab
+    let victimIdx = -1;
+    let oldestTs = Infinity;
+    for (let i = 0; i < sessionTabs.length; i++) {
+      if (!sessionTabs[i].pinned && sessionTabs[i].lastUsedAt < oldestTs) {
+        oldestTs = sessionTabs[i].lastUsedAt;
+        victimIdx = i;
+      }
+    }
+    if (victimIdx === -1) {
+      // All tabs are pinned: evict absolute oldest
+      for (let i = 0; i < sessionTabs.length; i++) {
+        if (sessionTabs[i].lastUsedAt < oldestTs) {
+          oldestTs = sessionTabs[i].lastUsedAt;
+          victimIdx = i;
+        }
+      }
+    }
+    if (victimIdx < 0) break;
+    const [removed] = sessionTabs.splice(victimIdx, 1);
+    if (removed) evicted.push(removed.name);
+  }
+  return evicted;
+}
+
+function serializeSessionTabs() {
+  return sessionTabs.map((t) => ({
+    resourceUri: t.resourceUri,
+    name: t.name,
+    ext: t.ext,
+    pinned: Boolean(t.pinned),
+    lastUsedAt: t.lastUsedAt,
+    hasCachedBlob: Boolean(t.blobPath && fs.existsSync(t.blobPath)),
+  }));
+}
+
+function upsertSessionTab({ resourceUri, name, blobPath = null, isText = false }) {
+  if (!resourceUri) return { evicted: [] };
+  const settings = getPreviewSettings();
+  const now = Date.now();
+  const ext = path.extname(String(name || "")).toLowerCase();
+  const existing = sessionTabs.find((t) => t.resourceUri === resourceUri);
+  if (existing) {
+    if (name) existing.name = name;
+    if (ext) existing.ext = ext;
+    if (blobPath) existing.blobPath = blobPath;
+    if (blobPath) existing.isText = Boolean(isText);
+    existing.lastUsedAt = now;
+    return { evicted: trimSessionTabs(settings.maxOpenTabs) };
+  }
+  sessionTabs.push({
+    resourceUri,
+    name: name || "Untitled",
+    ext,
+    blobPath,
+    isText: Boolean(isText),
+    pinned: false,
+    lastUsedAt: now,
+  });
+  return { evicted: trimSessionTabs(settings.maxOpenTabs) };
+}
 
 function lruSet(map, key, value, maxEntries = MAX_LRU_ITEMS) {
   if (map.has(key)) map.delete(key);
@@ -353,9 +470,41 @@ async function handleToolCall(name, args = {}) {
     // Never block opening the viewer on PowerShell COM probe (~430ms saved on cold start!)
     warmOfficeCapabilities();
     const caps = getCachedOfficeCapabilities();
+    const settings = getPreviewSettings();
+    let evicted = [];
+    if (file?.resourceUri) {
+      evicted = upsertSessionTab({ resourceUri: file.resourceUri, name: file.name }).evicted;
+    }
     return okStructured(
       file?.name ? `Opened ${file.name} in Rich File Preview.` : "Opened Rich File Preview.",
-      { ok: true, file, capabilities: caps }
+      {
+        ok: true,
+        file,
+        capabilities: caps,
+        settings,
+        tabs: serializeSessionTabs(),
+        evicted,
+      }
+    );
+  }
+
+  if (name === "configure_preview") {
+    const st = updateSettings(
+      {
+        ...(args.maxOpenTabs !== undefined ? { maxOpenTabs: args.maxOpenTabs } : {}),
+        ...(args.layoutMode !== undefined ? { layoutMode: args.layoutMode } : {}),
+      },
+      { throwOnError: true }
+    );
+    const evicted = trimSessionTabs(st.settings.maxOpenTabs);
+    return okStructured(
+      `Rich File Preview settings updated: maxOpenTabs=${st.settings.maxOpenTabs}, layoutMode=${st.settings.layoutMode}.`,
+      {
+        ok: true,
+        settings: st.settings,
+        tabs: serializeSessionTabs(),
+        evicted,
+      }
     );
   }
 
@@ -656,6 +805,133 @@ async function handleToolCall(name, args = {}) {
       seq: st.seq,
       path: saved,
     });
+  }
+
+  if (name === "app_session_tabs") {
+    const action = args.action;
+    const settings = getPreviewSettings();
+
+    if (action === "list") {
+      trimSessionTabs(settings.maxOpenTabs);
+      return okStructured(`Session tabs: ${sessionTabs.length}/${settings.maxOpenTabs}`, {
+        ok: true,
+        settings,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
+    if (action === "register") {
+      const resourceUri = String(args.resourceUri || "");
+      const tabName = path.basename(String(args.name || "Untitled"));
+      if (!resourceUri) return errResult("Missing resourceUri.");
+      let blobPath = null;
+      let isText = false;
+      if (typeof args.text === "string" && Buffer.byteLength(args.text, "utf8") <= MAX_MCP_INPUT_BYTES) {
+        const buf = Buffer.from(args.text, "utf8");
+        const entry = ensureHashFile(tabName, buf.toString("base64"));
+        blobPath = entry.filePath;
+        isText = true;
+      } else if (typeof args.base64 === "string" && args.base64.length > 0) {
+        const entry = ensureHashFile(tabName, args.base64);
+        blobPath = entry.filePath;
+        isText = false;
+      }
+      const { evicted } = upsertSessionTab({ resourceUri, name: tabName, blobPath, isText });
+      return okStructured(`Registered tab ${tabName}.`, {
+        ok: true,
+        settings,
+        tabs: serializeSessionTabs(),
+        evicted,
+      });
+    }
+
+    if (action === "get") {
+      const resourceUri = String(args.resourceUri || "");
+      const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+      if (!tab) return errResult("该标签页已被关闭或超出缓存上限。");
+      tab.lastUsedAt = Date.now();
+      if (!tab.blobPath || !fs.existsSync(tab.blobPath)) {
+        return errResult("该标签页缓存内容已过期，请重新点击文件打开。");
+      }
+      const st = fs.statSync(tab.blobPath);
+      if (st.size > MAX_INLINE_SLIDE_RAW_BYTES) {
+        // Large files (>600KB) stream via app_get_pdf_chunk so CallToolResult stays under 1 MiB cap!
+        const chunkKey = `tab:${crypto.createHash("sha256").update(resourceUri).digest("hex").slice(0, 16)}`;
+        lruSet(pdfFilesByKey, chunkKey, tab.blobPath);
+        return okStructured(`Tab ${tab.name} (chunked)`, {
+          ok: true,
+          resourceUri: tab.resourceUri,
+          name: tab.name,
+          isText: tab.isText,
+          chunked: true,
+          cacheKey: chunkKey,
+          totalBytes: st.size,
+          chunkSize: 524288,
+        });
+      }
+      const buf = await fs.promises.readFile(tab.blobPath);
+      return okStructured(`Tab ${tab.name}`, {
+        ok: true,
+        resourceUri: tab.resourceUri,
+        name: tab.name,
+        isText: tab.isText,
+        ...(tab.isText ? { text: buf.toString("utf8") } : { base64: buf.toString("base64") }),
+      });
+    }
+
+    if (action === "close") {
+      const resourceUri = String(args.resourceUri || "");
+      const idx = sessionTabs.findIndex((t) => t.resourceUri === resourceUri);
+      if (idx >= 0) sessionTabs.splice(idx, 1);
+      return okStructured(`Closed tab.`, {
+        ok: true,
+        settings,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
+    if (action === "pin") {
+      const resourceUri = String(args.resourceUri || "");
+      const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+      if (tab) {
+        tab.pinned = typeof args.pinned === "boolean" ? args.pinned : !tab.pinned;
+      }
+      return okStructured(`Updated tab pin.`, {
+        ok: true,
+        settings,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
+    if (action === "clear_unpinned") {
+      for (let i = sessionTabs.length - 1; i >= 0; i--) {
+        if (!sessionTabs[i].pinned) sessionTabs.splice(i, 1);
+      }
+      return okStructured(`Cleared unpinned tabs.`, {
+        ok: true,
+        settings,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
+    if (action === "set_settings") {
+      const st = updateSettings(
+        {
+          ...(args.maxOpenTabs !== undefined ? { maxOpenTabs: args.maxOpenTabs } : {}),
+          ...(args.layoutMode !== undefined ? { layoutMode: args.layoutMode } : {}),
+        },
+        { throwOnError: true }
+      );
+      const evicted = trimSessionTabs(st.settings.maxOpenTabs);
+      return okStructured(`Updated settings.`, {
+        ok: true,
+        settings: st.settings,
+        tabs: serializeSessionTabs(),
+        evicted,
+      });
+    }
+
+    return errResult(`Unknown app_session_tabs action: ${action}`);
   }
 
   return errResult(`Unknown tool: ${name}`);

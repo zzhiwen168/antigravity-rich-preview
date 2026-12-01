@@ -14,6 +14,7 @@ import {
   recordRecentFile,
   saveUploadedFile,
   setActiveFile,
+  updateSettings,
 } from "./lib/shared-state.mjs";
 import {
   assertReadablePreviewFile,
@@ -709,6 +710,24 @@ function handleSetActive(body = {}) {
   }
 }
 
+function handleSettings(body = {}) {
+  try {
+    const st = updateSettings(
+      {
+        ...(body.maxOpenTabs !== undefined ? { maxOpenTabs: body.maxOpenTabs } : {}),
+        ...(body.layoutMode !== undefined ? { layoutMode: body.layoutMode } : {}),
+      },
+      { throwOnError: true }
+    );
+    return { status: 200, body: { ok: true, settings: st.settings } };
+  } catch (err) {
+    return {
+      status: 400,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
 async function handleState() {
   const state = readState();
   const capabilities = getCachedOfficeCapabilities();
@@ -777,6 +796,7 @@ async function startSidecarSdkMode() {
   app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
   app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
   app.api("/api/set-active", async (data) => jsonResp(handleSetActive(data || {})), "POST");
+  app.api("/api/settings", async (data) => jsonResp(handleSettings(data || {})), "POST");
 
   let closing = false;
   const shutdown = async () => {
@@ -928,6 +948,7 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/upload") return sendJson(handleUpload(body));
         if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
         if (pathname === "/api/set-active") return sendJson(handleSetActive(body));
+        if (pathname === "/api/settings") return sendJson(handleSettings(body));
       }
       res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: false, error: `Not found: ${pathname}` }));

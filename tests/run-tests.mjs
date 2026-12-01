@@ -378,6 +378,8 @@ try {
     assert.ok(bundle.includes("首行表头"), "Sticky header toggle missing");
     assert.ok(bundle.includes("本地零延迟引擎"), "Zero-round-trip local CSV engine missing");
     assert.ok(bundle.includes("rp-col-resizer"), "Drag column resizer missing");
+    assert.ok(bundle.includes("rp-tabbar"), "MCP App multi-tab bar missing");
+    assert.ok(bundle.includes("rp-settings-pop"), "MCP App maxOpenTabs settings popover missing");
   });
 
   await test("Office COM PowerShell scripts enforce AutomationSecurity=3 and PID ownership", () => {
@@ -630,6 +632,45 @@ try {
       assert.equal(res.status, 200);
       assert.ok(res.text.includes("DOMPurify") || res.text.length > 5000);
     });
+
+    await test("Sidecar /api/settings defaults maxOpenTabs=3, clamps 1..8, and persists in /api/state", async () => {
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Rich-Preview-Token": sidecar.token,
+      };
+      const st0 = await httpRequest(sidecar.port, { reqPath: "/api/state", headers });
+      assert.equal(st0.status, 200);
+      assert.equal(st0.json.settings.maxOpenTabs, 3);
+      assert.equal(st0.json.settings.layoutMode, "tabs");
+
+      const hi = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/settings",
+        headers,
+        body: { maxOpenTabs: 99, layoutMode: "split" },
+      });
+      assert.equal(hi.status, 200);
+      assert.equal(hi.json.settings.maxOpenTabs, 8);
+      assert.equal(hi.json.settings.layoutMode, "split");
+
+      const lo = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/settings",
+        headers,
+        body: { maxOpenTabs: 0, layoutMode: "tabs" },
+      });
+      assert.equal(lo.status, 200);
+      assert.equal(lo.json.settings.maxOpenTabs, 1);
+
+      // Restore default 3
+      const reset = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/settings",
+        headers,
+        body: { maxOpenTabs: 3, layoutMode: "tabs" },
+      });
+      assert.equal(reset.json.settings.maxOpenTabs, 3);
+    });
   } finally {
     sidecar.close();
   }
@@ -738,6 +779,69 @@ try {
         arguments: { cacheKey: "nonexistent", offset: -5, length: 100 },
       });
       assert.equal(res.result.isError, true);
+    });
+
+    await test("MCP configure_preview & app_session_tabs enforce default max=3, pin protection, LRU eviction & retrieval", async () => {
+      // Reset settings to default 3
+      const cfg = await mcp.rpc("tools/call", {
+        name: "configure_preview",
+        arguments: { maxOpenTabs: 3, layoutMode: "tabs" },
+      });
+      assert.equal(cfg.result.structuredContent.settings.maxOpenTabs, 3);
+
+      // Register 3 tabs -> all 3 kept
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://t1", name: "a.html", text: "<h1>A</h1>" },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://t2", name: "b.csv", text: "k,v\n1,2" },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://t3", name: "c.html", text: "<h1>C</h1>" },
+      });
+
+      // Pin tab 1 so tab 2 becomes LRU victim when tab 4 opens
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "pin", resourceUri: "antigravity-file://t1", pinned: true },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const r4 = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://t4", name: "d.csv", text: "x,y\n3,4" },
+      });
+      const sc4 = r4.result.structuredContent;
+      assert.equal(sc4.tabs.length, 3);
+      assert.ok(sc4.tabs.some((t) => t.resourceUri === "antigravity-file://t1"), "Pinned tab 1 must survive eviction");
+      assert.ok(!sc4.tabs.some((t) => t.resourceUri === "antigravity-file://t2"), "Oldest unpinned tab 2 must be evicted");
+      assert.deepEqual(sc4.evicted, ["b.csv"]);
+
+      // Retrieve cached content for pinned tab 1
+      const got1 = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: "antigravity-file://t1" },
+      });
+      assert.equal(got1.result.structuredContent.text, "<h1>A</h1>");
+
+      // Lower maxOpenTabs to 2 -> immediately trims to 2 tabs
+      const shrink = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "set_settings", maxOpenTabs: 2 },
+      });
+      assert.equal(shrink.result.structuredContent.settings.maxOpenTabs, 2);
+      assert.equal(shrink.result.structuredContent.tabs.length, 2);
+
+      // Restore default 3
+      await mcp.rpc("tools/call", {
+        name: "configure_preview",
+        arguments: { maxOpenTabs: 3 },
+      });
     });
   } finally {
     mcp.close();
