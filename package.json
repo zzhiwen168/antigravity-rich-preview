@@ -1,6 +1,6 @@
 {
   "name": "antigravity-rich-preview",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "Zero-dependency Rich File Preview plugin for Google Antigravity Desktop: click-to-render MCP App file viewer & Sidecar panel for HTML, PPT/PPTX, Word, Excel, PDF, Markdown, and images.",

@@ -41,6 +41,18 @@ import {
   startBackgroundAutoUpdateLoop,
   triggerHostMcpRefresh,
 } from "./lib/plugin-updater.mjs";
+import {
+  assertAuthorizedSshTarget,
+  assertRemoteCachedFile,
+  assertSafeRemotePath,
+  buildRemoteCanonicalKey,
+  fetchRemoteFile,
+  isInsideRemoteCacheDir,
+  isSensitiveRemotePath,
+  listRemoteFiles,
+  listSshConfigHosts,
+  parseRemotePathSpec,
+} from "./lib/ssh-remote.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,6 +119,7 @@ const STATIC_ROUTES = {
 };
 
 const pptCacheByFile = new Map();
+const pptSnapshotsById = new Map(); // snapshotId -> { cacheDir, manifest, realPath, size, mtimeMs, isRemote, canonicalKey, sha256 }
 const pendingChunkUploads = new Map(); // uploadId -> { filename, chunks, totalChunks, received, totalBytes, createdAt }
 const PLUGIN_ROOT = resolvePluginRoot(SIDECAR_ROOT);
 const NO_STORE_HEADERS = { "Cache-Control": "no-store, no-cache, must-revalidate" };
@@ -124,14 +137,29 @@ function getAllowedRoots(state = readState()) {
   const { uploadsDir } = getDataPaths();
   const roots = new Set();
   if (uploadsDir) roots.add(uploadsDir);
+  // Intentionally NEVER add remoteCacheDir here: remote cached files must ONLY be opened via the dedicated SSH branch!
   for (const r of state.workspaceRoots || []) {
-    if (r) roots.add(r);
+    if (r && !isInsideRemoteCacheDir(r)) roots.add(r);
   }
-  if (state.activeFile) {
-    roots.add(path.dirname(state.activeFile));
+  if (state.activeFile && !state.activeFileRemote) {
+    try {
+      if (!parseRemotePathSpec(state.activeFile) && !isInsideRemoteCacheDir(state.activeFile)) {
+        roots.add(path.dirname(state.activeFile));
+      }
+    } catch {
+      // ignore invalid remote URI
+    }
   }
   for (const rec of state.recentFiles || []) {
-    if (rec && rec.path) roots.add(path.dirname(rec.path));
+    if (rec && rec.path && !rec.isRemote && !rec.remote) {
+      try {
+        if (!parseRemotePathSpec(rec.path) && !isInsideRemoteCacheDir(rec.path)) {
+          roots.add(path.dirname(rec.path));
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
   return Array.from(roots);
 }
@@ -141,12 +169,26 @@ function authorizeFile(rawPath, options = {}) {
   if (!absPath) {
     throw Object.assign(new Error("请提供有效的文件路径。"), { statusCode: 400 });
   }
+  // Strict decoupling: NEVER permit local preview branch to read SSH cache files (even with explicitUserPath!)
+  if (isInsideRemoteCacheDir(absPath)) {
+    throw Object.assign(
+      new Error("安全策略禁止将 SSH 远端缓存文件作为本地路径直接打开，请使用原始远程 SSH 路径预览。"),
+      { statusCode: 403 }
+    );
+  }
   const state = readState();
   const allowedRoots = getAllowedRoots(state);
-  return assertReadablePreviewFile(absPath, {
+  const checked = assertReadablePreviewFile(absPath, {
     allowedRoots,
     allowOutsideRoots: Boolean(options.allowOutsideRoots),
   });
+  if (isInsideRemoteCacheDir(checked.realPath)) {
+    throw Object.assign(
+      new Error("安全策略禁止通过符号链接访问 SSH 远端缓存文件。"),
+      { statusCode: 403 }
+    );
+  }
+  return checked;
 }
 
 async function readTextPrefixAsync(filePath, maxBytes) {
@@ -208,12 +250,29 @@ function readStaticText(filePath) {
 async function handlePreview(body = {}) {
   let realPath;
   let st;
+  let remoteMeta = null;
   try {
-    const checked = authorizeFile(body.path, {
-      allowOutsideRoots: Boolean(body.explicitUserPath),
+    const remoteSpec = parseRemotePathSpec(body.path || "", {
+      sshHost: body.sshHost,
+      sshUser: body.sshUser,
+      sshPort: body.sshPort,
     });
-    realPath = checked.realPath;
-    st = checked.stat;
+    if (remoteSpec) {
+      // Strictly enforce ~/.ssh/config configured host + user/port binding (never relaxed by client body flags!)
+      const fetched = await fetchRemoteFile(remoteSpec, {
+        forceRefresh: Boolean(body.forceRefresh),
+      });
+      const checked = assertRemoteCachedFile(fetched.localPath);
+      realPath = checked.realPath;
+      st = checked.stat;
+      remoteMeta = fetched.remote;
+    } else {
+      const checked = authorizeFile(body.path, {
+        allowOutsideRoots: Boolean(body.explicitUserPath),
+      });
+      realPath = checked.realPath;
+      st = checked.stat;
+    }
   } catch (err) {
     return {
       status: err?.statusCode || 400,
@@ -221,10 +280,14 @@ async function handlePreview(body = {}) {
     };
   }
 
-  const ext = path.extname(realPath).toLowerCase();
-  const rawName = path.basename(realPath);
-  const name = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
-  const category = classifyFile(realPath);
+  const ext = path.extname(remoteMeta?.name || realPath).toLowerCase();
+  const rawName = remoteMeta?.name || path.basename(realPath);
+  const name = remoteMeta
+    ? rawName
+    : rawName
+        .replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "")
+        .replace(/^[0-9a-f]{14}_/i, "") || rawName;
+  const category = classifyFile(remoteMeta?.name || realPath);
   const mode = body.mode || "auto";
   // Only block on Office COM detection when actually opening PPT/Word; fast formats return immediately!
   const caps =
@@ -234,10 +297,11 @@ async function handlePreview(body = {}) {
 
   if (body.recordRecent !== false) {
     try {
+      const stateTarget = remoteMeta ? remoteMeta.displayUri : realPath;
       if (body.syncActive) {
-        setActiveFile(realPath, { mode });
+        setActiveFile(stateTarget, { mode, remote: remoteMeta });
       } else {
-        recordRecentFile(realPath);
+        recordRecentFile(stateTarget, { remote: remoteMeta });
       }
     } catch {
       // ignore state write error
@@ -245,20 +309,24 @@ async function handlePreview(body = {}) {
   }
 
   const meta = {
-    path: realPath,
+    path: remoteMeta ? remoteMeta.displayUri : realPath,
     name,
     ext,
     category,
-    size: st.size,
-    mtimeMs: st.mtimeMs,
+    size: remoteMeta ? remoteMeta.size : st.size,
+    mtimeMs: remoteMeta ? remoteMeta.mtimeMs : st.mtimeMs,
     capabilities: caps,
+    ...(remoteMeta ? { isRemote: true, remote: remoteMeta } : {}),
   };
 
   try {
     // 1. HTML
     if (category === "html") {
       const rendered = renderHtmlFile(realPath, {
-        inlineScripts: body.inlineScripts !== false,
+        inlineScripts: remoteMeta ? body.inlineScripts === true : body.inlineScripts !== false,
+        source: remoteMeta ? "remote" : "local",
+        allowLocalAssetInlining: !remoteMeta,
+        isRemote: Boolean(remoteMeta),
       });
       return { status: 200, body: { ok: true, meta, data: rendered } };
     }
@@ -282,12 +350,29 @@ async function handlePreview(body = {}) {
       if (caps.powerpointCom) {
         try {
           const { cacheDir, manifest, fromCache } = await convertPptWithOfficeCom(realPath);
-          lruSet(
-            pptCacheByFile,
-            realPath.toLowerCase(),
-            { cacheDir, mtimeMs: st.mtimeMs, size: st.size, manifest },
-            MAX_PPT_CACHE_ENTRIES
-          );
+          // Cryptographically random snapshot token bound to exact file identity + immutable conversion directory
+          const snapshotId = crypto.randomBytes(18).toString("hex");
+          const snapEntry = {
+            cacheDir,
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            manifest,
+            realPath,
+            displayPath: meta.path,
+            isRemote: Boolean(remoteMeta),
+            remoteSpec: remoteMeta
+              ? {
+                  host: remoteMeta.host,
+                  user: remoteMeta.user,
+                  port: remoteMeta.port,
+                  remotePath: remoteMeta.realRemotePath,
+                  canonicalKey: remoteMeta.canonicalKey,
+                }
+              : null,
+            sha256: remoteMeta?.sha256 || null,
+          };
+          lruSet(pptCacheByFile, realPath.toLowerCase(), snapEntry, MAX_PPT_CACHE_ENTRIES);
+          lruSet(pptSnapshotsById, snapshotId, snapEntry, MAX_PPT_CACHE_ENTRIES);
           let firstSlideDataUri = null;
           if (manifest.slides && manifest.slides.length > 0) {
             const firstPng = path.join(cacheDir, manifest.slides[0].file);
@@ -305,6 +390,7 @@ async function handlePreview(body = {}) {
                 kind: "ppt-images",
                 engine: "powerpoint-com",
                 fromCache,
+                snapshotId,
                 canUseFast: ext === ".pptx",
                 width: manifest.width,
                 height: manifest.height,
@@ -568,12 +654,19 @@ async function handlePptSlide(body = {}) {
     return { status: 400, body: { ok: false, error: "无效的幻灯片页码。" } };
   }
 
-  let realPath;
-  let st;
+  const hasRawSnapshotId = body.snapshotId !== undefined && body.snapshotId !== null && body.snapshotId !== "";
+  if (hasRawSnapshotId && (typeof body.snapshotId !== "string" || !/^[0-9a-f]{36}$/i.test(body.snapshotId))) {
+    return { status: 400, body: { ok: false, error: "无效的演示文稿快照标识。" } };
+  }
+  const reqSnapshotId = hasRawSnapshotId ? body.snapshotId : null;
+
+  let remoteSpec = null;
   try {
-    const checked = authorizeFile(body.path, { allowOutsideRoots: false });
-    realPath = checked.realPath;
-    st = checked.stat;
+    remoteSpec = parseRemotePathSpec(body.path || "", {
+      sshHost: body.sshHost,
+      sshUser: body.sshUser,
+      sshPort: body.sshPort,
+    });
   } catch (err) {
     return {
       status: err?.statusCode || 400,
@@ -581,22 +674,105 @@ async function handlePptSlide(body = {}) {
     };
   }
 
-  const key = realPath.toLowerCase();
-  let entry = pptCacheByFile.get(key);
-  if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size || !fs.existsSync(entry.cacheDir)) {
-    const converted = await convertPptWithOfficeCom(realPath);
-    entry = {
-      cacheDir: converted.cacheDir,
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-      manifest: converted.manifest,
+  // Remote PPT slide fetches MUST carry a valid preview snapshotId (never silently mix slides across remote versions!)
+  if (remoteSpec && !reqSnapshotId) {
+    return {
+      status: 400,
+      body: { ok: false, error: "远端演示文稿翻页必须携带有效的预览快照标识，请重新刷新预览。" },
     };
-    lruSet(pptCacheByFile, key, entry, MAX_PPT_CACHE_ENTRIES);
+  }
+
+  let entry = null;
+  if (reqSnapshotId) {
+    const snap = pptSnapshotsById.get(reqSnapshotId);
+    if (!snap || !fs.existsSync(snap.cacheDir)) {
+      return {
+        status: 409,
+        body: { ok: false, error: "演示文稿预览快照已过期或文件已更新，请重新刷新预览。" },
+      };
+    }
+    // Always re-verify authorization & identity bound to this snapshot BEFORE reading any slide image!
+    try {
+      if (snap.isRemote) {
+        if (!remoteSpec || !snap.remoteSpec) {
+          return { status: 403, body: { ok: false, error: "远端演示文稿快照与请求目标不匹配。" } };
+        }
+        const cfg = assertAuthorizedSshTarget(remoteSpec);
+        assertSafeRemotePath(remoteSpec.remotePath, { isDir: false });
+        const reqCanonicalKey = buildRemoteCanonicalKey({
+          host: cfg.alias,
+          user: cfg.user,
+          port: cfg.port,
+          remotePath: remoteSpec.remotePath,
+        });
+        if (reqCanonicalKey !== snap.remoteSpec.canonicalKey) {
+          return { status: 403, body: { ok: false, error: "远端演示文稿快照与请求目标（主机/用户/端口/路径）不匹配。" } };
+        }
+        // Re-verify immutable cached blob still exists & stays inside cache/remote_ssh/data
+        assertRemoteCachedFile(snap.realPath);
+      } else {
+        const checked = authorizeFile(body.path || snap.realPath, { allowOutsideRoots: false });
+        if (checked.realPath.toLowerCase() !== snap.realPath.toLowerCase()) {
+          return { status: 403, body: { ok: false, error: "演示文稿快照与请求路径不匹配。" } };
+        }
+        if (checked.stat.size !== snap.size || checked.stat.mtimeMs !== snap.mtimeMs) {
+          return { status: 409, body: { ok: false, error: "演示文稿文件已变更，请重新刷新预览。" } };
+        }
+      }
+    } catch (err) {
+      return {
+        status: err?.statusCode || 403,
+        body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+    entry = snap;
+  } else {
+    // Local-only backwards-compatible fallback (authorized strictly within allowed roots)
+    let realPath;
+    let st;
+    try {
+      const checked = authorizeFile(body.path, { allowOutsideRoots: false });
+      realPath = checked.realPath;
+      st = checked.stat;
+    } catch (err) {
+      return {
+        status: err?.statusCode || 400,
+        body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+
+    const key = realPath.toLowerCase();
+    entry = pptCacheByFile.get(key);
+    if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size || !fs.existsSync(entry.cacheDir)) {
+      const converted = await convertPptWithOfficeCom(realPath);
+      entry = {
+        cacheDir: converted.cacheDir,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        manifest: converted.manifest,
+      };
+      lruSet(pptCacheByFile, key, entry, MAX_PPT_CACHE_ENTRIES);
+    }
   }
 
   const slideMeta = entry.manifest.slides?.find((s) => s.index === index);
   if (!slideMeta || !/^slide_\d{3,}\.png$/.test(slideMeta.file)) {
     return { status: 404, body: { ok: false, error: `未找到第 ${index} 页幻灯片。` } };
+  }
+  // Common on-disk manifest consistency check for BOTH snapshot & fallback paths (verifying exact index->file mapping!)
+  try {
+    const diskManifest = JSON.parse(fs.readFileSync(path.join(entry.cacheDir, "manifest.json"), "utf8"));
+    const diskSlide = diskManifest?.slides?.find((s) => s.index === index);
+    if (
+      !diskManifest ||
+      diskManifest.slideCount !== entry.manifest.slideCount ||
+      !diskSlide ||
+      diskSlide.file !== slideMeta.file
+    ) {
+      return { status: 409, body: { ok: false, error: "演示文稿转换缓存映射已变化，请重新刷新预览。" } };
+    }
+  } catch {
+    return { status: 409, body: { ok: false, error: "演示文稿转换清单不可用，请重新刷新预览。" } };
   }
   const imgPath = path.join(entry.cacheDir, slideMeta.file);
   if (!fs.existsSync(imgPath)) {
@@ -619,10 +795,11 @@ async function handleFiles(body = {}) {
   if (Array.isArray(body.roots) && body.roots.length > 0) {
     state = mergeWorkspaceRoots(body.roots);
   }
-  const roots =
+  const roots = (
     Array.isArray(body.roots) && body.roots.length > 0
       ? body.roots.map(normalizeFilePath).filter(Boolean)
-      : state.workspaceRoots;
+      : state.workspaceRoots
+  ).filter((r) => !isInsideRemoteCacheDir(r));
 
   const files = scanWorkspaces(roots, {
     query: body.query || "",
@@ -634,9 +811,15 @@ async function handleFiles(body = {}) {
 
   const existingRecent = state.recentFiles.filter((r) => {
     try {
+      if (!r || !r.path) return false;
+      const parsedRem = parseRemotePathSpec(r.path);
+      if (r.isRemote || r.remote || parsedRem) {
+        if (!parsedRem) return false;
+        const rp = r.remote?.remotePath || parsedRem.remotePath;
+        return !isSensitiveRemotePath(rp) && !isBlockedExecutable(rp);
+      }
+      if (isInsideRemoteCacheDir(r.path)) return false;
       return (
-        r &&
-        r.path &&
         fs.existsSync(r.path) &&
         !isSensitivePath(r.path) &&
         !isBlockedExecutable(r.path)
@@ -659,6 +842,9 @@ async function handleFiles(body = {}) {
 
 function handleWatch(body = {}) {
   try {
+    if (parseRemotePathSpec(body?.path || "")) {
+      return { status: 200, body: { ok: true, supported: false, remote: true } };
+    }
     const { stat } = authorizeFile(body.path, { allowOutsideRoots: false });
     return {
       status: 200,
@@ -698,12 +884,31 @@ function handleOpenExternal(body = {}) {
   // Security hardening: NEVER directly execute arbitrary files; only reveal/select in OS file manager!
   let realPath;
   try {
+    if (parseRemotePathSpec(body?.path || "")) {
+      return {
+        status: 400,
+        body: { ok: false, error: "远程 SSH 文件位于远端服务器，不支持在本地资源管理器中定位（可复制远程路径）。" },
+      };
+    }
     const absPath = normalizeFilePath(body.path || "");
+    if (isInsideRemoteCacheDir(absPath)) {
+      return {
+        status: 403,
+        body: { ok: false, error: "安全策略拒绝在资源管理器中直接定位 SSH 内部缓存目录。" },
+      };
+    }
     const state = readState();
     const checked = assertRevealableFile(absPath, {
       allowedRoots: getAllowedRoots(state),
       allowOutsideRoots: false,
     });
+    // Also reject symlinks / Windows junctions resolving into SSH internal cache!
+    if (isInsideRemoteCacheDir(checked.realPath)) {
+      return {
+        status: 403,
+        body: { ok: false, error: "安全策略拒绝通过符号链接定位 SSH 内部缓存目录。" },
+      };
+    }
     realPath = checked.realPath;
   } catch (err) {
     return {
@@ -729,8 +934,25 @@ function handleOpenExternal(body = {}) {
   }
 }
 
-function handleSetActive(body = {}) {
+async function handleSetActive(body = {}) {
   try {
+    const remoteSpec = parseRemotePathSpec(body?.path || "", {
+      sshHost: body?.sshHost,
+      sshUser: body?.sshUser,
+      sshPort: body?.sshPort,
+    });
+    if (remoteSpec) {
+      const fetched = await fetchRemoteFile(remoteSpec, {
+        forceRefresh: Boolean(body?.forceRefresh),
+      });
+      assertRemoteCachedFile(fetched.localPath);
+      const st = setActiveFile(fetched.remote.displayUri, {
+        mode: body?.mode || "auto",
+        remote: fetched.remote,
+        throwOnError: true,
+      });
+      return { status: 200, body: { ok: true, seq: st.seq, remote: fetched.remote } };
+    }
     const { realPath } = authorizeFile(body?.path, {
       allowOutsideRoots: Boolean(body?.explicitUserPath),
     });
@@ -739,6 +961,39 @@ function handleSetActive(body = {}) {
   } catch (err) {
     return {
       status: err?.statusCode || 400,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
+function handleSshHosts() {
+  return {
+    status: 200,
+    body: { ok: true, hosts: listSshConfigHosts() },
+  };
+}
+
+async function handleSshList(body = {}) {
+  try {
+    const spec = parseRemotePathSpec(body?.path || "~", {
+      sshHost: body?.host || body?.sshHost,
+      sshUser: body?.user || body?.sshUser,
+      sshPort: body?.port || body?.sshPort,
+      allowEmptyPath: true,
+    });
+    if (!spec) {
+      return { status: 400, body: { ok: false, error: "请选择 SSH 主机或输入有效远端目录路径（如 myserver-sz:~/work）。" } };
+    }
+    const listed = await listRemoteFiles(spec, {
+      query: body?.query || "",
+      includeAll: Boolean(body?.includeAll),
+      includeCode: Boolean(body?.includeCode || body?.includeAll),
+      maxFiles: 200,
+    });
+    return { status: 200, body: { ok: true, ...listed } };
+  } catch (err) {
+    return {
+      status: err?.statusCode || 500,
       body: { ok: false, error: err instanceof Error ? err.message : String(err) },
     };
   }
@@ -1046,8 +1301,10 @@ async function startSidecarSdkMode() {
   app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
   app.api("/api/upload-chunk", async (data) => jsonResp(handleUploadChunk(data || {})), "POST");
   app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
-  app.api("/api/set-active", async (data) => jsonResp(handleSetActive(data || {})), "POST");
+  app.api("/api/set-active", async (data) => jsonResp(await handleSetActive(data || {})), "POST");
   app.api("/api/settings", async (data) => jsonResp(handleSettings(data || {})), "POST");
+  app.api("/api/ssh/hosts", async () => jsonResp(handleSshHosts()), "GET");
+  app.api("/api/ssh/list", async (data) => jsonResp(await handleSshList(data || {})), "POST");
 
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
@@ -1232,6 +1489,10 @@ async function startStandaloneMode(port) {
         sendJson(handleUpdateStatus());
         return;
       }
+      if (req.method === "GET" && pathname === "/api/ssh/hosts") {
+        sendJson(handleSshHosts());
+        return;
+      }
       if (req.method === "POST") {
         const body = await readRequestJson(req, getRouteMaxJsonBytes(pathname));
         if (pathname === "/api/files") return sendJson(await handleFiles(body));
@@ -1241,8 +1502,9 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/upload") return sendJson(handleUpload(body));
         if (pathname === "/api/upload-chunk") return sendJson(handleUploadChunk(body));
         if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
-        if (pathname === "/api/set-active") return sendJson(handleSetActive(body));
+        if (pathname === "/api/set-active") return sendJson(await handleSetActive(body));
         if (pathname === "/api/settings") return sendJson(handleSettings(body));
+        if (pathname === "/api/ssh/list") return sendJson(await handleSshList(body));
         if (pathname === "/api/check-update") return sendJson(await handleCheckUpdate(body));
         if (pathname === "/api/apply-update") return sendJson(await handleApplyUpdate(null));
       }

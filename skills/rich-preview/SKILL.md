@@ -1,6 +1,6 @@
 ---
 name: rich-preview
-description: Preview local HTML pages, web PPT decks, PowerPoint (.pptx/.ppt), Word (.docx/.doc), Excel (.xlsx/.xls/.csv), PDF, Markdown, and image files directly inside Antigravity's side pane using the Rich File Preview sidecar panel. Use whenever the user wants to preview, inspect, or render HTML/PPT/Word/Excel/PDF files, or right after generating or updating one of these files.
+description: Preview local OR remote SSH server HTML pages, web PPT decks, PowerPoint (.pptx/.ppt), Word (.docx/.doc), Excel (.xlsx/.xls/.csv), PDF, Markdown, and image files directly inside Antigravity's side pane using the Rich File Preview sidecar panel. Use whenever the user wants to preview, inspect, or render local or SSH remote HTML/PPT/Word/Excel/PDF files, or right after generating or updating one of these files.
 ---
 
 # Rich File Preview
@@ -15,12 +15,16 @@ Use this skill to render rich local documents inside Antigravity Desktop's side 
 - **Excel & CSV (`.xlsx`, `.xlsm`, `.csv`, `.tsv`)**: Multi-sheet spreadsheet viewer powered by **ExcelJS** with compact paginated 50-row default layout, generous 2-axis scrolling space, single-line ellipsis + optional bounded wrap, expandable formula/cell inspector, merged cells, and UTF-8/GB18030 Chinese CSV auto-detection.
 - **PDF / Markdown / SVG / Images**: Lazy-rendered offline PDF.js, DOMPurify-sanitized GFM Markdown renderer, and zoomable image/SVG viewer.
 
+- **Remote SSH Server Preview**: Directly preview files stored on any SSH server configured in `~/.ssh/config` (e.g. `myserver-sz:/path/to/report.html` or `ssh://user@host:port/path`). Uses non-interactive `BatchMode=yes` OpenSSH transport with symlink/sensitive-path guards, 64 MB cap, and mtime-verified local cache so remote HTML, Office, PDF, CSV/Excel, Markdown, and image files render locally with full fidelity.
+
 ## Workflow
 
-1. Call the MCP tool `preview_file` (on server `rich-preview_rich_preview`) with the absolute file path:
-   - `path`: absolute path to the generated or requested file.
+1. Call the MCP tool `preview_file` (on server `rich-preview_rich_preview`):
+   - Local file: pass `path` (absolute path).
+   - Remote SSH file: pass `path` as `"myserver-sz:/path/to/file.html"` / `"ssh://host/path/to/file.pdf"`, OR pass `sshHost: "myserver-sz"` with POSIX `path: "/path/to/file.html"` (optional `sshUser`, `sshPort`, `refresh: true`).
    - `mode`: `"auto"` (default), `"office"` (force high-fidelity Office conversion), or `"fast"` (force instant pure-JS rendering).
-2. To adjust the maximum simultaneous preview windows/tabs (1–8, default `3`) or default layout (`"tabs"` vs `"split"`), call `configure_preview`.
+2. To list previewable files in a local or remote SSH directory, call `list_previewable_files` (with `root` and optional `sshHost`).
+3. To adjust the maximum simultaneous preview windows/tabs (1–8, default `3`) or default layout (`"tabs"` vs `"split"`), call `configure_preview`.
 3. If the `rich-preview/file_preview` sidecar is enabled and running, include a single clickable pill in your response to open or focus the side pane:
 
    [File Preview](sidecar://rich-preview/file_preview/)

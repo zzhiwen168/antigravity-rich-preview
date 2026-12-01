@@ -28,17 +28,6 @@ const app = new App(
 const els = {
   root: document.getElementById("rp-root"),
   viewerStyle: document.getElementById("rp-viewer-style"),
-  tabBar: document.getElementById("rp-tabbar"),
-  tabList: document.getElementById("rp-tab-list"),
-  quotaBtn: document.getElementById("rp-quota-btn"),
-  settingsPop: document.getElementById("rp-settings-pop"),
-  setUsage: document.getElementById("rp-set-usage"),
-  setMinus: document.getElementById("rp-set-minus"),
-  setPlus: document.getElementById("rp-set-plus"),
-  setRange: document.getElementById("rp-set-range"),
-  setVal: document.getElementById("rp-set-val"),
-  setClear: document.getElementById("rp-set-clear"),
-  setClose: document.getElementById("rp-set-close"),
   badge: document.getElementById("rp-badge"),
   filename: document.getElementById("rp-filename"),
   controls: document.getElementById("rp-controls"),
@@ -55,6 +44,10 @@ const state = {
   lastServerEpoch: null,
   retiredEpochs: new Set(),
   lastTabRev: 0,
+  activeToolInputUri: null,
+  pendingInputAwaitingResult: false,
+  hostVerifiedRead: null, // { uri, gen, contentVer } bound strictly to the current host-served readServerResource result!
+  userInteractiveOptIn: null, // { uri, gen, contentVer } set ONLY on explicit trusted user click for this exact document!
   file: null, // { name, resourceUri }
   settings: { maxOpenTabs: 3, layoutMode: "tabs" },
   sessionTabs: [], // [{ resourceUri, name, ext, pinned, hasCachedBlob }]
@@ -67,9 +60,9 @@ const state = {
   cleanup: null,
   loadedUri: null,
   objectUrls: [],
-  // HTML interactive-by-default (in opaque sandboxed iframe) + 1-click safe-static toggle
-  htmlInteractive: true,
-  htmlStaticUris: new Set(),
+  // Strict fail-closed default: MCP App HTML ALWAYS starts in scriptless Safe Static (sandbox="" + DOMPurify)
+  // and enters isolated sandbox="allow-scripts" ONLY via explicit per-document/per-version user click!
+  htmlInteractive: false,
   htmlStaticMode: "auto", // auto | w1440 | mobile | source
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
   htmlAutoTargetW: null,
@@ -80,7 +73,6 @@ const state = {
   htmlSandboxFrame: null,
   htmlHudHost: null,
   htmlHudShadow: null,
-  htmlHudOutsideHandler: null,
   htmlSourceOpen: false,
   htmlResizeHandler: null,
   sessionBlobKey: null,
@@ -310,6 +302,161 @@ function isFullViewportAppHtml(html) {
   );
 }
 
+// Strict fail-closed policy for MCP App HTML interactive mode:
+// The MCP protocol has no host-signed script-execution authorization signal, so HTML ALWAYS starts in Safe Static
+// (sandbox="" + single-pass DOMPurify). Interactive execution in minimal sandbox="allow-scripts" (subresource/Fetch CSP
+// restricted, no same-origin/popups/modals/downloads/forms; note iframe scripts can still self-navigate) is ONLY
+// permitted after an explicit trusted user click bound to THIS exact (uri, loadGen, htmlContentVer) AND direct host read!
+function isCurrentLoadHostVerified(file = state.file, gen = state.loadGen, contentVer = state.htmlContentVer) {
+  return Boolean(
+    file?.resourceUri &&
+      state.hostVerifiedRead &&
+      state.hostVerifiedRead.uri === file.resourceUri &&
+      state.hostVerifiedRead.gen === gen &&
+      state.hostVerifiedRead.contentVer === contentVer
+  );
+}
+
+function hasExplicitUserInteractiveOptIn(file = state.file, gen = state.loadGen, contentVer = state.htmlContentVer) {
+  return Boolean(
+    file?.resourceUri &&
+      state.userInteractiveOptIn &&
+      state.userInteractiveOptIn.uri === file.resourceUri &&
+      state.userInteractiveOptIn.gen === gen &&
+      state.userInteractiveOptIn.contentVer === contentVer &&
+      isCurrentLoadHostVerified(file, gen, contentVer)
+  );
+}
+
+function decodeMinimalViewerEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    });
+}
+
+function buildOpaqueInteractiveShim() {
+  return `<script data-rp-shim="1">(function(){for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a[href],area[href]"):null;if(!el)return;var raw=(el.getAttribute("href")||"").trim();if(!raw){e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}e.preventDefault()},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);})();<\\/script>`.replace(
+    "<\\/script>",
+    "</" + "script>"
+  );
+}
+
+function findViewerCommentEnd(src, startIdx) {
+  const end1 = src.indexOf("-->", startIdx);
+  const end2 = src.indexOf("--!>", startIdx);
+  if (end1 < 0 && end2 < 0) return src.length;
+  if (end1 < 0) return end2 + 4;
+  if (end2 < 0) return end1 + 3;
+  return end1 < end2 ? end1 + 3 : end2 + 4;
+}
+
+// Zero-tokenizer fixed HTML5 preamble insertion (mirrors html-renderer.mjs):
+// Only skips leading ASCII whitespace + optional exact simple `<!DOCTYPE html>`, guaranteeing CSP + <base> precede byte 0 of author markup!
+function findViewerSafeHeadOffset(src) {
+  const m = src.match(/^[\t\n\f\r ]*(?:<!doctype[\t\n\f\r ]+html[\t\n\f\r ]*>)?/i);
+  return m ? m[0].length : 0;
+}
+
+// Tag-aware HTML head rewriter for user-opted-in interactive HTML: strips author <base> & <meta http-equiv="refresh"> and injects subresource-restricted CSP + opaque compat shim at verified HTML5 head offset
+function injectInteractiveOpaqueShim(rawHtml) {
+  const src = String(rawHtml || "");
+  const inject =
+    `<base href="about:srcdoc" />\n` +
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; base-uri about:; form-action 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';" />\n` +
+    `${buildOpaqueInteractiveShim()}\n`;
+  const RAW_OR_INERT_TAGS = new Set([
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+    "template",
+    "noscript",
+    "iframe",
+    "noembed",
+    "noframes",
+  ]);
+  let out = "";
+  let pos = 0;
+  const len = src.length;
+
+  while (pos < len) {
+    const lt = src.indexOf("<", pos);
+    if (lt < 0) {
+      out += src.slice(pos);
+      break;
+    }
+    if (lt > pos) out += src.slice(pos, lt);
+    if (src.startsWith("<!--", lt)) {
+      const nextPos = findViewerCommentEnd(src, lt + 4);
+      out += src.slice(lt, nextPos);
+      pos = nextPos;
+      continue;
+    }
+    if (src.startsWith("<!", lt)) {
+      const gt = src.indexOf(">", lt + 2);
+      const nextPos = gt < 0 ? len : gt + 1;
+      out += src.slice(lt, nextPos);
+      pos = nextPos;
+      continue;
+    }
+    let i = lt + 1;
+    let quote = 0;
+    while (i < len) {
+      const ch = src.charCodeAt(i);
+      if (quote) {
+        if (ch === quote) quote = 0;
+      } else if (ch === 34 || ch === 39) {
+        quote = ch;
+      } else if (ch === 62) {
+        break;
+      }
+      i++;
+    }
+    const nextPos = i < len ? i + 1 : len;
+    const tagText = src.slice(lt, nextPos);
+    const nameMatch = tagText.match(/^<(\/?)([A-Za-z][A-Za-z0-9:-]*)(?=[\t\n\f\r />]|$)/);
+    if (!nameMatch) {
+      out += tagText;
+      pos = nextPos;
+      continue;
+    }
+    const isClose = nameMatch[1] === "/";
+    const tagName = nameMatch[2].toLowerCase();
+    if (tagName === "base") {
+      pos = nextPos;
+      continue;
+    }
+    if (
+      !isClose &&
+      tagName === "meta" &&
+      /(?:^|[\t\n\f\r /])http-equiv\s*=\s*(?:["']?\s*refresh\b)/i.test(decodeMinimalViewerEntities(tagText))
+    ) {
+      pos = nextPos;
+      continue;
+    }
+    out += tagText;
+    pos = nextPos;
+    if (!isClose && RAW_OR_INERT_TAGS.has(tagName) && !/\/>\s*$/.test(tagText)) {
+      const closeRe = new RegExp(`</${tagName}[\\t\\n\\f\\r ]*>`, "ig");
+      closeRe.lastIndex = pos;
+      const m = closeRe.exec(src);
+      const endRaw = m ? m.index + m[0].length : len;
+      out += src.slice(pos, endRaw);
+      pos = endRaw;
+    }
+  }
+
+  const insertAt = findViewerSafeHeadOffset(out);
+  return `${out.slice(0, insertAt)}\n${inject}${out.slice(insertAt)}`;
+}
+
 function ensureHtmlHud() {
   if (state.htmlHudHost) return;
   const host = document.createElement("div");
@@ -334,14 +481,14 @@ function ensureHtmlHud() {
         flex-direction: column;
         align-items: stretch;
         gap: 4px;
-        padding: 5px 7px;
-        border-radius: 12px;
-        background: rgba(15, 23, 42, 0.88);
-        border: 1px solid rgba(148, 163, 184, 0.34);
+        padding: 4px 7px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.86);
+        border: 1px solid rgba(148, 163, 184, 0.32);
         backdrop-filter: blur(12px);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
         color: #f1f5f9;
-        opacity: 0.86;
+        opacity: 0.82;
         transition: opacity 0.16s ease;
         user-select: none;
         box-sizing: border-box;
@@ -353,8 +500,8 @@ function ensureHtmlHud() {
         flex-direction: row;
         align-items: center;
         border-radius: 999px;
-        padding: 3px 9px;
-        opacity: 0.78;
+        padding: 2px 8px;
+        opacity: 0.62;
       }
       .hud-wrap.collapsed:hover {
         opacity: 1;
@@ -365,123 +512,6 @@ function ensureHtmlHud() {
         flex-wrap: wrap;
         gap: 4px;
         min-width: 0;
-      }
-      .hud-tabs-row {
-        flex-wrap: nowrap;
-        padding-bottom: 4px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
-      }
-      .hud-tabs-scroll {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        flex: 1;
-        min-width: 0;
-        overflow-x: auto;
-        scrollbar-width: none;
-      }
-      .hud-tabs-scroll::-webkit-scrollbar {
-        display: none;
-      }
-      .hud-tab {
-        display: inline-flex;
-        align-items: center;
-        gap: 3px;
-        height: 22px;
-        max-width: 176px;
-        padding: 0 4px 0 8px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid transparent;
-        color: #cbd5e1;
-        font-size: 11px;
-        cursor: pointer;
-        flex-shrink: 0;
-      }
-      .hud-tab:hover {
-        background: rgba(255, 255, 255, 0.15);
-        color: #ffffff;
-      }
-      .hud-tab.active {
-        background: #3b82f6;
-        color: #ffffff;
-      }
-      .hud-tab-lbl {
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        min-width: 0;
-      }
-      .hud-tab-act {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 16px;
-        height: 16px;
-        border: none;
-        border-radius: 999px;
-        background: transparent;
-        color: inherit;
-        font-size: 11px;
-        line-height: 1;
-        cursor: pointer;
-        padding: 0;
-        opacity: 0.72;
-        flex-shrink: 0;
-      }
-      .hud-tab-act:hover {
-        background: rgba(0, 0, 0, 0.28);
-        opacity: 1;
-      }
-      .hud-tab-act.pinned {
-        color: #fbbf24;
-        opacity: 1;
-      }
-      .hud-tab-close:hover {
-        background: rgba(239, 68, 68, 0.85);
-        color: #ffffff;
-      }
-      .hud-set-pop {
-        position: fixed;
-        top: 52px;
-        right: 10px;
-        z-index: 2147483647;
-        pointer-events: auto;
-        width: min(246px, calc(100vw - 16px));
-        max-height: calc(100vh - 64px);
-        overflow-y: auto;
-        padding: 10px 12px;
-        border-radius: 10px;
-        background: rgba(15, 23, 42, 0.96);
-        border: 1px solid rgba(148, 163, 184, 0.34);
-        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
-        color: #f1f5f9;
-        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-        font-size: 11.5px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .hud-set-pop.hidden {
-        display: none;
-      }
-      .hud-set-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        font-weight: 600;
-      }
-      .hud-set-row {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-      }
-      .hud-set-foot {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding-top: 6px;
-        border-top: 1px solid rgba(148, 163, 184, 0.22);
       }
       .hud-btn {
         height: 22px;
@@ -561,7 +591,6 @@ function ensureHtmlHud() {
       }
     </style>
     <div id="hudWrap" class="hud-wrap"></div>
-    <div id="hudSetPop" class="hud-set-pop hidden"></div>
     <div id="srcOverlay" class="src-overlay hidden">
       <div class="src-bar">
         <span id="srcTitle">HTML 源码</span>
@@ -579,18 +608,6 @@ function ensureHtmlHud() {
   document.documentElement.appendChild(host);
   state.htmlHudHost = host;
   state.htmlHudShadow = shadow;
-
-  // Dismiss HTML HUD settings popover cleanly when clicking anywhere outside it
-  state.htmlHudOutsideHandler = (e) => {
-    const pop = shadow.getElementById("hudSetPop");
-    if (!pop || pop.classList.contains("hidden")) return;
-    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
-    const quotaBtn = shadow.getElementById("hudQuota");
-    if (!path.includes(pop) && (!quotaBtn || !path.includes(quotaBtn))) {
-      pop.classList.add("hidden");
-    }
-  };
-  nativeDocAddEvt("click", state.htmlHudOutsideHandler);
 
   shadow.getElementById("srcClose")?.addEventListener("click", () => {
     state.htmlSourceOpen = false;
@@ -610,43 +627,50 @@ function ensureHtmlHud() {
     const snapFileObj = { name: state.file?.name || "preview.html", resourceUri: sessionUri };
     const saveGen = state.loadGen;
     const saveRenderId = state.htmlRenderId;
+    const saveContentVer = state.htmlContentVer;
     const snapshotText = ta.value;
     if (!sessionUri) return;
     try {
       btn.disabled = true;
       btn.textContent = "保存中...";
-      await app.request(
+      const writeRes = await app.request(
         {
           method: "com.google.antigravity/resources/write",
           params: { uri: sessionUri, text: snapshotText },
         },
         PassthroughSchema
       );
-      // Always sync saved content to server via bounded chunked transport; invalidate old blob if re-caching fails!
-      const stillSameTab = state.file?.resourceUri === sessionUri && state.loadGen === saveGen;
+      if (writeRes?.isError || writeRes?.error) {
+        throw new Error(writeRes?.error?.message || "宿主写入返回错误");
+      }
+      // Re-verify directly via host readServerResource (zero reliance on write response shape!)
+      const hostWriteVerified = await verifyHostWriteByReadback(sessionUri, snapshotText);
+      const stillSameTab =
+        state.file?.resourceUri === sessionUri &&
+        state.loadGen === saveGen &&
+        state.htmlContentVer === saveContentVer;
       if (stillSameTab) {
-        invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen);
+        // Atomic commit + Safe Static teardown: ALWAYS pair invalidateAndRecacheHtml with renderHtmlSafeStatic()
+        // so even if htmlRenderId changed mid-readback (e.g. exit + re-enable interactive on the old version),
+        // any running interactive iframe is torn down immediately and the new version renders in Safe Static!
+        invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen, { hostWriteVerified });
+        if (state.htmlRenderId === saveRenderId) {
+          btn.disabled = false;
+          btn.textContent = "保存并刷新";
+          shadow.getElementById("srcOverlay")?.classList.add("hidden");
+        }
+        state.htmlSourceOpen = false;
+        state.htmlStaticMode = "auto";
+        renderHtmlSafeStatic();
+        showNotice(
+          hostWriteVerified
+            ? "已保存修改并返回安全静态预览；如需对新版本启用交互，请重新点击右上角「信任并启用交互」。"
+            : "已写入修改并返回安全静态预览（未能复核宿主读回，已锁定静态模式）。"
+        );
       } else {
         void syncSavedHtmlCrossTab(snapFileObj, snapshotText);
         return;
       }
-      if (state.htmlRenderId !== saveRenderId) return;
-      btn.textContent = "已保存";
-      setTimeout(() => {
-        if (
-          state.file?.resourceUri !== sessionUri ||
-          state.loadGen !== saveGen ||
-          state.htmlRenderId !== saveRenderId ||
-          !state.htmlMounted
-        ) {
-          return;
-        }
-        btn.disabled = false;
-        btn.textContent = "保存并刷新";
-        state.htmlSourceOpen = false;
-        shadow.getElementById("srcOverlay").classList.add("hidden");
-        mountNativeHtmlDocument(true);
-      }, 400);
     } catch (err) {
       if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen || state.htmlRenderId !== saveRenderId) return;
       btn.disabled = false;
@@ -658,17 +682,12 @@ function ensureHtmlHud() {
 function updateHtmlHud() {
   if (!state.htmlHudShadow) return;
   const wrap = state.htmlHudShadow.getElementById("hudWrap");
-  const setPop = state.htmlHudShadow.getElementById("hudSetPop");
   if (!wrap) return;
 
   if (state.htmlHudCollapsed) {
-    setPop?.classList.add("hidden");
     wrap.className = "hud-wrap collapsed";
-    const tabCount = state.sessionTabs.length;
-    const maxTabs = state.settings.maxOpenTabs || 3;
     const tag = virtualViewport ? `${virtualViewport.width} (${Math.round(virtualViewport.scale * 100)}%)` : "预览";
-    const tabBadge = tabCount > 0 ? `📑${tabCount}/${maxTabs} · ` : "";
-    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开预览视口、多文件标签与设置控制条">${tabBadge}${tag} ▾</button>`;
+    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开视口缩放、源码与安全静态切换">${tag} ▾</button>`;
     state.htmlHudShadow.getElementById("hudExpand")?.addEventListener("click", () => {
       state.htmlHudCollapsed = false;
       state.htmlHudUserCollapsed = false;
@@ -680,135 +699,23 @@ function updateHtmlHud() {
   const m = state.htmlMode;
   const pct = virtualViewport ? `${Math.round(virtualViewport.scale * 100)}%` : "100%";
   const dim = virtualViewport ? `${virtualViewport.width}×${virtualViewport.height} (${pct})` : `${getRealWindowWidth()}×${getRealWindowHeight()}`;
-  const tabs = state.sessionTabs || [];
-  const maxTabs = state.settings.maxOpenTabs || 3;
-
-  const tabsRowHtml =
-    tabs.length > 0
-      ? `<div class="hud-row hud-tabs-row">
-          <div class="hud-tabs-scroll">
-            ${tabs
-              .map((t) => {
-                const active = state.file?.resourceUri === t.resourceUri;
-                const shortName = t.name.length > 18 ? `${t.name.slice(0, 17)}…` : t.name;
-                return `<div class="hud-tab ${active ? "active" : ""}" data-tab-uri="${escapeHtml(t.resourceUri)}" title="${escapeHtml(t.name)}">
-                  <span class="hud-tab-lbl">${escapeHtml(shortName)}</span>
-                  <button class="hud-tab-act ${t.pinned ? "pinned" : ""}" data-pin-uri="${escapeHtml(t.resourceUri)}" title="${t.pinned ? "取消固定" : "固定（不被自动关闭）"}">📌</button>
-                  <button class="hud-tab-act hud-tab-close" data-close-uri="${escapeHtml(t.resourceUri)}" title="关闭此预览标签">×</button>
-                </div>`;
-              })
-              .join("")}
-          </div>
-          <span class="hud-sep"></span>
-          <button class="hud-btn" id="hudQuota" title="设置最大同时预览窗口数（默认 3）">⚙️${tabs.length}/${maxTabs}</button>
-          <button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>
-        </div>`
-      : "";
 
   wrap.className = "hud-wrap";
   wrap.innerHTML = `
-    ${tabsRowHtml}
     <div class="hud-row">
-      <button class="hud-btn ${m === "auto" ? "active" : ""}" data-m="auto" title="默认原生自适应，仅在页面溢出时自动等比缩放">自动</button>
-      <button class="hud-btn ${m === "native" ? "active" : ""}" data-m="native" title="强制 1:1 原生侧边栏尺寸（永不缩放）">原生</button>
-      <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口完整缩放">1440</button>
-      <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口完整缩放">1600</button>
-      <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口完整缩放">1920</button>
+      <button class="hud-btn ${m === "auto" || m === "native" ? "active" : ""}" data-m="auto" title="原生 1:1 自适应渲染（交互控件与翻页按钮保持清晰原尺寸）">自适应</button>
+      <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口等比缩放">1440</button>
+      <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口等比缩放">1600</button>
+      <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口等比缩放">1920</button>
       <button class="hud-btn ${m === "mobile" ? "active" : ""}" data-m="mobile" title="390px 移动端视口">移动</button>
       <span class="hud-sep"></span>
       <span class="hud-info">${dim}</span>
       <span class="hud-sep"></span>
       <button class="hud-btn ${state.htmlSourceOpen ? "active" : ""}" id="hudSrc">源码</button>
       <button class="hud-btn" id="hudExitSafe" title="切换到 DOMPurify 安全静态视图">安全静态</button>
-      ${tabs.length === 0 ? `<button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>` : ""}
+      <button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>
     </div>
   `;
-
-  wrap.querySelectorAll("[data-tab-uri]").forEach((el) => {
-    el.addEventListener("click", async (e) => {
-      const pinBtn = e.target.closest("[data-pin-uri]");
-      if (pinBtn) {
-        e.stopPropagation();
-        try {
-          const res = await callTool("app_session_tabs", {
-            action: "pin",
-            resourceUri: pinBtn.dataset.pinUri,
-          });
-          applySessionSnapshot(res, { reconcile: true });
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      const closeBtn = e.target.closest("[data-close-uri]");
-      if (closeBtn) {
-        e.stopPropagation();
-        await closeSessionTab(closeBtn.dataset.closeUri);
-        return;
-      }
-      const uri = el.dataset.tabUri;
-      const target = state.sessionTabs.find((t) => t.resourceUri === uri);
-      if (target && uri !== state.file?.resourceUri) {
-        loadFile({ name: target.name, resourceUri: target.resourceUri });
-      }
-    });
-  });
-
-  const renderHudSettingsPop = () => {
-    if (!setPop) return;
-    const curMax = state.settings.maxOpenTabs || 3;
-    const curCount = (state.sessionTabs || []).length;
-    setPop.innerHTML = `
-      <div class="hud-set-head">
-        <span>最大同时预览窗口数</span>
-        <span style="color:#60a5fa;font-family:monospace;">${curCount}/${curMax}</span>
-      </div>
-      <div class="hud-set-row">
-        <button class="hud-btn" id="hSetMinus" ${curMax <= 1 ? "disabled" : ""}>-</button>
-        <input id="hSetRange" type="range" min="1" max="8" step="1" value="${curMax}" style="flex:1;accent-color:#3b82f6;" />
-        <button class="hud-btn" id="hSetPlus" ${curMax >= 8 ? "disabled" : ""}>+</button>
-        <span id="hSetVal" style="min-width:16px;text-align:center;font-weight:700;color:#60a5fa;">${curMax}</span>
-      </div>
-      <div style="font-size:10.5px;color:#94a3b8;line-height:1.45;">默认 3 个（可设 1–8）。超出上限自动关闭最早未固定标签。</div>
-      <div class="hud-set-foot">
-        <button class="hud-btn" id="hSetClear">关闭其他/未固定</button>
-        <button class="hud-btn active" id="hSetDone">完成</button>
-      </div>
-    `;
-    setPop.querySelector("#hSetMinus")?.addEventListener("click", () => {
-      updateSessionSettings({ maxOpenTabs: Math.max(1, curMax - 1) }).then(renderHudSettingsPop);
-    });
-    setPop.querySelector("#hSetPlus")?.addEventListener("click", () => {
-      updateSessionSettings({ maxOpenTabs: Math.min(8, curMax + 1) }).then(renderHudSettingsPop);
-    });
-    setPop.querySelector("#hSetRange")?.addEventListener("input", (e) => {
-      const v = setPop.querySelector("#hSetVal");
-      if (v) v.textContent = e.target.value;
-    });
-    setPop.querySelector("#hSetRange")?.addEventListener("change", (e) => {
-      updateSessionSettings({ maxOpenTabs: Number(e.target.value) || 3 }).then(renderHudSettingsPop);
-    });
-    setPop.querySelector("#hSetClear")?.addEventListener("click", async () => {
-      try {
-        const res = await callTool("app_session_tabs", { action: "clear_unpinned" });
-        setPop.classList.add("hidden");
-        applySessionSnapshot(res, { reconcile: true });
-      } catch {
-        // ignore
-      }
-    });
-    setPop.querySelector("#hSetDone")?.addEventListener("click", () => {
-      setPop.classList.add("hidden");
-    });
-  };
-
-  state.htmlHudShadow.getElementById("hudQuota")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (!setPop) return;
-    const willOpen = setPop.classList.contains("hidden");
-    if (willOpen) renderHudSettingsPop();
-    setPop.classList.toggle("hidden", !willOpen);
-  });
 
   wrap.querySelectorAll("[data-m]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -841,7 +748,7 @@ function updateHtmlHud() {
   });
 
   state.htmlHudShadow.getElementById("hudExitSafe")?.addEventListener("click", () => {
-    if (state.file?.resourceUri) state.htmlStaticUris.add(state.file.resourceUri);
+    state.userInteractiveOptIn = null;
     state.htmlInteractive = false;
     teardownInteractiveHtml();
     renderHtmlSafeStatic();
@@ -850,24 +757,18 @@ function updateHtmlHud() {
   state.htmlHudShadow.getElementById("hudCollapse")?.addEventListener("click", () => {
     state.htmlHudCollapsed = true;
     state.htmlHudUserCollapsed = true;
-    setPop?.classList.add("hidden");
     updateHtmlHud();
   });
 }
 
 function computeHtmlTargetWidth() {
   const mode = state.htmlMode;
-  if (mode === "native") return null;
+  if (mode === "native" || mode === "auto") return null;
   if (mode === "w1280") return 1280;
   if (mode === "w1440") return 1440;
   if (mode === "w1600") return 1600;
   if (mode === "w1920") return 1920;
   if (mode === "mobile") return 390;
-  // "auto": fit full-viewport presentations smoothly on narrow side panes, otherwise stay 1:1 responsive
-  const realW = Math.max(240, getRealWindowWidth());
-  if (isFullViewportAppHtml(state.rawText) && realW < 1080) {
-    return 1440;
-  }
   return null;
 }
 
@@ -945,13 +846,11 @@ function sanitizeCssForStatic(cssText) {
 }
 
 function buildSafeStaticHtmlDoc(rawHtml) {
-  const parsed = new DOMParser().parseFromString(rawHtml || "", "text/html");
-  let combinedCss = "";
-  parsed.querySelectorAll("style").forEach((st) => {
-    combinedCss += `\n${sanitizeCssForStatic(st.textContent || "")}\n`;
-  });
-
-  const cleanBodyHtml = DOMPurify.sanitize(parsed.body ? parsed.body.innerHTML : rawHtml || "", {
+  // Single-pass inert sanitization via DOMPurify (WHOLE_DOCUMENT + RETURN_DOM — ZERO raw pre-sanitization DOMParser!)
+  const cleanRoot = DOMPurify.sanitize(String(rawHtml || ""), {
+    WHOLE_DOCUMENT: true,
+    RETURN_DOM: true,
+    ADD_TAGS: ["style"],
     FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
     FORBID_ATTR: [
       "onerror",
@@ -966,14 +865,31 @@ function buildSafeStaticHtmlDoc(rawHtml) {
       "formaction",
       "srcdoc",
     ],
-    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+    ALLOWED_URI_REGEXP: /^(?:#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
   });
 
-  const tmp = document.createElement("div");
-  tmp.innerHTML = cleanBodyHtml;
-  tmp.querySelectorAll("a[href]").forEach((a) => {
-    a.setAttribute("rel", "noopener noreferrer");
-    a.setAttribute("target", "_blank");
+  let combinedCss = "";
+  cleanRoot.querySelectorAll("style").forEach((st) => {
+    combinedCss += `\n${sanitizeCssForStatic(st.textContent || "")}\n`;
+    st.remove();
+  });
+
+  const bodyEl = cleanRoot.querySelector("body") || cleanRoot;
+  const XLINK_NS = "http://www.w3.org/1999/xlink";
+  bodyEl.querySelectorAll("a, area").forEach((a) => {
+    const href = (a.getAttribute("href") || a.getAttributeNS(XLINK_NS, "href") || a.getAttribute("xlink:href") || "").trim();
+    if (!href) return;
+    if (href.startsWith("#")) {
+      a.removeAttribute("target");
+    } else {
+      // Zero-network safe-static guarantee: neutralize HTML href AND SVG xlink:href (only #fragment stays navigable)
+      a.removeAttribute("href");
+      a.removeAttribute("xlink:href");
+      a.removeAttributeNS(XLINK_NS, "href");
+      a.removeAttribute("target");
+      a.setAttribute("data-blocked-url", href);
+      a.setAttribute("title", "安全静态模式已禁用外链跳转");
+    }
   });
 
   const safeStyle = combinedCss.replace(/<\/style/gi, "<\\/style");
@@ -981,15 +897,16 @@ function buildSafeStaticHtmlDoc(rawHtml) {
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <base href="about:srcdoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https: http:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri about:; form-action 'none';" />
   <style>
     html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
     img, svg, video { max-width: 100%; }
     ${safeStyle}
   </style>
 </head>
-<body>${tmp.innerHTML}</body>
+<body>${bodyEl.innerHTML}</body>
 </html>`;
 }
 
@@ -1002,10 +919,6 @@ function teardownInteractiveHtml() {
   if (state.htmlResizeHandler) {
     nativeWinRemEvt("resize", state.htmlResizeHandler);
     state.htmlResizeHandler = null;
-  }
-  if (state.htmlHudOutsideHandler) {
-    nativeDocRemEvt("click", state.htmlHudOutsideHandler);
-    state.htmlHudOutsideHandler = null;
   }
 
   // Destroying the sandboxed iframe immediately terminates all document timers, WebGL contexts, and listeners!
@@ -1041,10 +954,10 @@ function renderHtmlSafeStatic() {
   clearMount();
   hideLoading();
 
-  const parsed = new DOMParser().parseFromString(state.rawText || "", "text/html");
-  const hasScripts = parsed.querySelectorAll("script").length > 0;
+  const hasScripts = /<script\b/i.test(state.rawText || "");
   const m = state.htmlStaticMode;
 
+  const canOptInInteractive = isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer);
   els.controls.innerHTML = `
     <div class="rp-group">
       <span class="rp-safe-pill" title="已通过无脚本沙箱 iframe + CSP + DOMPurify 彻底禁止脚本执行">安全静态</span>
@@ -1055,7 +968,11 @@ function renderHtmlSafeStatic() {
     </div>
     <div class="rp-spacer"></div>
     <div class="rp-group">
-      <button class="rp-btn warn" id="rpTrustInteractive" title="在独立异源沙箱 iframe 中启用完整交互脚本与演示模式（与宿主完全隔离）">信任并启用交互</button>
+      ${
+        canOptInInteractive
+          ? `<button class="rp-btn warn" id="rpTrustInteractive" title="在异源沙箱（sandbox='allow-scripts'）中启用交互：禁止同源宿主访问、表单、弹窗、下载及子资源/Fetch 请求；注意页面脚本仍可能触发当前框架自身跳转，请仅对可信页面启用">信任并启用交互</button>`
+          : ""
+      }
       <button class="rp-btn" id="rpOpenSidecar" title="推送至 Sidecar 侧边栏独立沙箱预览">隔离沙箱打开</button>
     </div>
   `;
@@ -1067,8 +984,14 @@ function renderHtmlSafeStatic() {
     });
   });
 
-  document.getElementById("rpTrustInteractive")?.addEventListener("click", () => {
-    if (state.file?.resourceUri) state.htmlStaticUris.delete(state.file.resourceUri);
+  document.getElementById("rpTrustInteractive")?.addEventListener("click", (e) => {
+    if (!e.isTrusted) return;
+    if (!state.file?.resourceUri || !isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer)) return;
+    state.userInteractiveOptIn = {
+      uri: state.file.resourceUri,
+      gen: state.loadGen,
+      contentVer: state.htmlContentVer,
+    };
     state.htmlInteractive = true;
     showNotice("");
     mountNativeHtmlDocument(false);
@@ -1187,29 +1110,43 @@ function renderHtmlSafeStatic() {
       const snapFileObj = { name: state.file?.name || "preview.html", resourceUri: sessionUri };
       const saveGen = state.loadGen;
       const saveRenderId = renderId;
+      const saveContentVer = state.htmlContentVer;
       const snapshotText = ta.value;
       if (!sessionUri) return;
       try {
         saveBtn.disabled = true;
         saveBtn.textContent = "保存中...";
-        await app.request(
+        const writeRes = await app.request(
           {
             method: "com.google.antigravity/resources/write",
             params: { uri: sessionUri, text: snapshotText },
           },
           PassthroughSchema
         );
-        // Always sync saved content to server via bounded chunked transport; invalidate old blob if re-caching fails!
-        const stillSameTab = state.file?.resourceUri === sessionUri && state.loadGen === saveGen;
+        if (writeRes?.isError || writeRes?.error) {
+          throw new Error(writeRes?.error?.message || "宿主写入返回错误");
+        }
+        // Re-verify directly via host readServerResource (zero reliance on write response shape!)
+        const hostWriteVerified = await verifyHostWriteByReadback(sessionUri, snapshotText);
+        const stillSameTab =
+          state.file?.resourceUri === sessionUri &&
+          state.loadGen === saveGen &&
+          state.htmlContentVer === saveContentVer;
         if (stillSameTab) {
-          invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen);
+          // Atomic commit + Safe Static teardown: never skip renderHtmlSafeStatic() on htmlRenderId drift!
+          invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen, { hostWriteVerified });
+          state.htmlSourceOpen = false;
+          state.htmlStaticMode = "auto";
+          renderHtmlSafeStatic();
+          showNotice(
+            hostWriteVerified
+              ? "已保存修改并返回安全静态预览；如需对新版本启用交互，请重新点击右上角「信任并启用交互」。"
+              : "已写入修改并返回安全静态预览（未能复核宿主读回，已锁定静态模式）。"
+          );
         } else {
           void syncSavedHtmlCrossTab(snapFileObj, snapshotText);
           return;
         }
-        if (state.htmlRenderId !== saveRenderId) return;
-        state.htmlStaticMode = "auto";
-        renderHtmlSafeStatic();
       } catch (err) {
         if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen || state.htmlRenderId !== saveRenderId) return;
         saveBtn.disabled = false;
@@ -1271,6 +1208,13 @@ function renderHtmlSafeStatic() {
 // =========================================================================
 
 async function mountNativeHtmlDocument(isReload = false) {
+  // Strict fail-closed policy: interactive execution requires BOTH direct host read verification AND explicit
+  // per-document user click opt-in bound to THIS exact (uri, loadGen, htmlContentVer). Never auto-enabled!
+  if (!hasExplicitUserInteractiveOptIn(state.file, state.loadGen, state.htmlContentVer)) {
+    state.htmlInteractive = false;
+    renderHtmlSafeStatic();
+    return;
+  }
   const myGen = state.loadGen;
   state.htmlRenderId++;
   state.htmlMounted = true;
@@ -1303,12 +1247,22 @@ async function mountNativeHtmlDocument(isReload = false) {
     state.htmlStageHost.innerHTML = "";
   }
 
-  // Strictly isolated opaque-origin sandbox iframe: allow-scripts WITHOUT allow-same-origin!
+  // Minimal opaque sandbox iframe: ONLY allow-scripts (blocks same-origin host access, top-level navigation,
+  // forms, popups, modals, and downloads; CSP restricts subresources/Fetch; iframe self-navigation remains possible
+  // for trusted user-opted-in documents).
   const iframe = document.createElement("iframe");
   iframe.className = "rp-html-sandbox-frame";
-  iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-popups");
+  iframe.setAttribute("sandbox", "allow-scripts");
   iframe.setAttribute("referrerpolicy", "no-referrer");
   iframe.style.cssText = "display:block;border:none;width:100%;height:100%;background:#ffffff;";
+  iframe.addEventListener("load", () => {
+    if (myGen !== state.loadGen || !state.htmlMounted) return;
+    try {
+      iframe.focus();
+    } catch {
+      // ignore
+    }
+  });
   state.htmlStageHost.appendChild(iframe);
   state.htmlSandboxFrame = iframe;
 
@@ -1317,7 +1271,7 @@ async function mountNativeHtmlDocument(isReload = false) {
   updateHtmlHud();
 
   if (myGen !== state.loadGen || !state.htmlMounted) return;
-  iframe.srcdoc = state.rawText || "";
+  iframe.srcdoc = injectInteractiveOpaqueShim(state.rawText || "");
 
   // Register a single deduplicated host resize listener (cleaned up on teardown)
   if (!state.htmlResizeHandler) {
@@ -2799,26 +2753,61 @@ function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = 
     if (preserveOptimisticUri && state.file?.resourceUri === preserveOptimisticUri) {
       ensureOptimisticTab(state.file);
     }
-  }
-  if (reconcile) {
-    reconcileActiveTabAfterMutation();
+    if (reconcile && state.file?.resourceUri) {
+      const stillOpen = state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri);
+      if (!stillOpen) {
+        state.loadGen++;
+        state.hostVerifiedRead = null;
+        state.userInteractiveOptIn = null;
+        state.htmlInteractive = false;
+        if (state.htmlMounted) teardownInteractiveHtml();
+        hideLoading();
+        clearMount();
+        if (els.controls) els.controls.innerHTML = "";
+        state.loadedUri = null;
+        state.file = null;
+        state.rawText = "";
+        state.rawBase64 = "";
+        state.rawBytes = null;
+        state.sessionBlobKey = null;
+        state.sessionBlobPromise = null;
+        state.pptBlobKey = null;
+        state.xlCacheKey = null;
+        state.csvRawText = null;
+        state.csvParsed = null;
+        const fallback = state.sessionTabs[state.sessionTabs.length - 1];
+        if (fallback?.resourceUri) {
+          void loadFile({
+            ...fallback,
+            resourceUri: fallback.resourceUri,
+            name: fallback.name,
+          });
+        } else {
+          if (els.badge) {
+            els.badge.textContent = "FILE";
+            delete els.badge.dataset.cat;
+          }
+          if (els.filename) {
+            els.filename.textContent = "未打开文件";
+            els.filename.title = "";
+          }
+          showNotice("");
+          if (els.mount) {
+            els.mount.innerHTML = `
+              <div class="rp-center-card">
+                <div class="rp-card-box">
+                  <div class="rp-error-title">当前无打开的预览文件</div>
+                  <p style="margin:6px 0 0;opacity:0.78;font-size:13px;">点击工作区文件或让 Agent 预览文件即可重新打开。</p>
+                </div>
+              </div>
+            `;
+          }
+        }
+      }
+    }
   }
   syncSessionUi();
   return true;
-}
-
-function reconcileActiveTabAfterMutation() {
-  if (!state.file?.resourceUri) return;
-  const stillOpen = state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri);
-  if (!stillOpen) {
-    if (state.sessionTabs.length > 0) {
-      const next = state.sessionTabs[state.sessionTabs.length - 1];
-      state.loadedUri = null;
-      loadFile({ name: next.name, resourceUri: next.resourceUri });
-    } else {
-      showEmptyClosedState();
-    }
-  }
 }
 
 async function syncSavedHtmlCrossTab(file, snapshotText) {
@@ -2841,12 +2830,48 @@ async function syncSavedHtmlCrossTab(file, snapshotText) {
   }
 }
 
-function invalidateAndRecacheHtml(file, snapshotText, myGen) {
+async function verifyHostWriteByReadback(uri, expectedText) {
+  try {
+    const res = await app.readServerResource({ uri });
+    const item = res?.contents?.[0];
+    if (!item) return false;
+    const expected = String(expectedText ?? "");
+    if (typeof item.blob === "string") {
+      const actualBytes = base64ToUint8Array(item.blob);
+      const expectedBytes = new TextEncoder().encode(expected);
+      if (actualBytes.length !== expectedBytes.length) return false;
+      for (let i = 0; i < actualBytes.length; i++) {
+        if (actualBytes[i] !== expectedBytes[i]) return false;
+      }
+      return true;
+    }
+    if (typeof item.text === "string") {
+      return item.text === expected;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function invalidateAndRecacheHtml(file, snapshotText, myGen, { hostWriteVerified = false } = {}) {
   state.rawText = snapshotText;
   state.rawBytes = new TextEncoder().encode(snapshotText);
   state.rawBase64 = uint8ArrayToBase64(state.rawBytes);
   state.sessionBlobKey = null;
+  const prevVer = state.htmlContentVer;
   const nextVer = ++state.htmlContentVer;
+  // Content changed: ALWAYS revoke prior interactive opt-in — saving never authorizes script execution on new content!
+  state.userInteractiveOptIn = null;
+  state.htmlInteractive = false;
+  // Bind host-read credential strictly to contentVer: only advance after verified host readback on exact prior (uri, gen, prevVer), else revoke!
+  const prevHostOk =
+    hostWriteVerified &&
+    state.hostVerifiedRead &&
+    state.hostVerifiedRead.uri === file.resourceUri &&
+    state.hostVerifiedRead.gen === myGen &&
+    state.hostVerifiedRead.contentVer === prevVer;
+  state.hostVerifiedRead = prevHostOk ? { uri: file.resourceUri, gen: myGen, contentVer: nextVer } : null;
   state.sessionBlobPromise = (async () => {
     try {
       // Advance server fenceToken FIRST so any slower in-flight initial cache upload can NEVER overwrite this save!
@@ -2929,173 +2954,7 @@ async function cacheTabBlobSafely(
 }
 
 function syncSessionUi() {
-  const tabs = state.sessionTabs || [];
-  const maxTabs = state.settings?.maxOpenTabs || 3;
-
-  // Auto-expand HTML HUD when >=2 tabs are open (unless user explicitly collapsed it)
-  if (tabs.length >= 2 && !state.htmlHudUserCollapsed) {
-    state.htmlHudCollapsed = false;
-  }
-
-  if (els.quotaBtn) els.quotaBtn.textContent = `⚙️ ${tabs.length}/${maxTabs}`;
-  if (els.setUsage) els.setUsage.textContent = `${tabs.length} / ${maxTabs}`;
-  if (els.setVal) els.setVal.textContent = String(maxTabs);
-  if (els.setRange) els.setRange.value = String(maxTabs);
-  if (els.setMinus) els.setMinus.disabled = maxTabs <= 1;
-  if (els.setPlus) els.setPlus.disabled = maxTabs >= 8;
-
-  if (els.tabBar && els.tabList) {
-    // Always show tab bar once at least 1 file is loaded so user can see quota & open settings
-    els.tabBar.classList.toggle("rp-hidden", tabs.length === 0);
-    els.tabList.innerHTML = "";
-    for (const t of tabs) {
-      const cat = categoryOf(t.ext || extOf(t.name));
-      const isActive = state.file?.resourceUri === t.resourceUri;
-      const item = document.createElement("div");
-      item.className = "rp-tab" + (isActive ? " active" : "");
-      item.title = t.name;
-      item.innerHTML = `
-        <span class="rp-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(
-          isDelimitedExt(t.ext) ? t.ext.slice(1).toUpperCase() : badgeLabel(cat)
-        )}</span>
-        <span class="rp-tab-name">${escapeHtml(t.name)}</span>
-        <button class="rp-tab-act ${t.pinned ? "pinned" : ""}" data-act="pin" title="${
-          t.pinned ? "取消固定" : "固定（不被自动关闭）"
-        }">📌</button>
-        <button class="rp-tab-act" data-act="close" title="关闭此预览标签">✕</button>
-      `;
-      item.addEventListener("click", async (e) => {
-        if (e.target.closest("[data-act='pin']")) {
-          e.stopPropagation();
-          try {
-            const res = await callTool("app_session_tabs", {
-              action: "pin",
-              resourceUri: t.resourceUri,
-            });
-            applySessionSnapshot(res, { reconcile: true });
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        if (e.target.closest("[data-act='close']")) {
-          e.stopPropagation();
-          await closeSessionTab(t.resourceUri);
-          return;
-        }
-        if (!isActive) {
-          loadFile({ name: t.name, resourceUri: t.resourceUri });
-        }
-      });
-      els.tabList.appendChild(item);
-    }
-  }
-
   if (state.htmlMounted) updateHtmlHud();
-}
-
-function showEmptyClosedState() {
-  state.loadGen++;
-  if (state.htmlMounted) teardownInteractiveHtml();
-  clearMount();
-  hideLoading();
-  state.file = null;
-  state.loadedUri = null;
-  state.rawBase64 = "";
-  state.rawBytes = null;
-  state.rawText = "";
-  state.sessionBlobKey = null;
-  state.sessionBlobPromise = null;
-  if (els.badge) els.badge.textContent = "FILE";
-  if (els.filename) els.filename.textContent = "已关闭预览";
-  if (els.controls) els.controls.innerHTML = "";
-  if (els.mount) {
-    els.mount.innerHTML = `
-      <div class="rp-center-card">
-        <div class="rp-card-box" style="text-align:center;">
-          <div style="font-weight:600;font-size:14px;margin-bottom:6px;">预览标签已关闭</div>
-          <div style="font-size:12px;color:var(--rp-muted);">点击文件树或对话中的任意支持文件即可重新打开预览。</div>
-        </div>
-      </div>
-    `;
-  }
-}
-
-async function closeSessionTab(resourceUri) {
-  try {
-    const res = await callTool("app_session_tabs", { action: "close", resourceUri });
-    applySessionSnapshot(res, { reconcile: true });
-  } catch {
-    // ignore
-  }
-}
-
-async function updateSessionSettings(partial) {
-  try {
-    const res = await callTool("app_session_tabs", {
-      action: "set_settings",
-      ...(partial.maxOpenTabs !== undefined ? { maxOpenTabs: partial.maxOpenTabs } : {}),
-      ...(partial.layoutMode !== undefined ? { layoutMode: partial.layoutMode } : {}),
-    });
-    const accepted = applySessionSnapshot(res, { reconcile: true });
-    if (accepted && Array.isArray(res.evicted) && res.evicted.length > 0) {
-      showNotice(`上限已设为 ${state.settings.maxOpenTabs}，已自动释放：${res.evicted.join("、")}`);
-    }
-  } catch (err) {
-    showNotice(`保存设置失败：${err?.message || err}`);
-  }
-}
-
-function wireSettingsPopover() {
-  const toggle = (force) => {
-    if (!els.settingsPop) return;
-    const open =
-      typeof force === "boolean" ? force : els.settingsPop.classList.contains("rp-hidden");
-    els.settingsPop.classList.toggle("rp-hidden", !open);
-    if (open) syncSessionUi();
-  };
-  els.quotaBtn?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    toggle();
-  });
-  els.setClose?.addEventListener("click", () => toggle(false));
-  document.addEventListener("click", (e) => {
-    if (
-      els.settingsPop &&
-      !els.settingsPop.classList.contains("rp-hidden") &&
-      !els.settingsPop.contains(e.target) &&
-      !els.quotaBtn?.contains(e.target)
-    ) {
-      toggle(false);
-    }
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      toggle(false);
-      state.htmlHudShadow?.getElementById("hudSetPop")?.classList.add("hidden");
-    }
-  });
-  els.setMinus?.addEventListener("click", () => {
-    updateSessionSettings({ maxOpenTabs: Math.max(1, (state.settings.maxOpenTabs || 3) - 1) });
-  });
-  els.setPlus?.addEventListener("click", () => {
-    updateSessionSettings({ maxOpenTabs: Math.min(8, (state.settings.maxOpenTabs || 3) + 1) });
-  });
-  els.setRange?.addEventListener("input", (e) => {
-    if (els.setVal) els.setVal.textContent = e.target.value;
-  });
-  els.setRange?.addEventListener("change", (e) => {
-    updateSessionSettings({ maxOpenTabs: Number(e.target.value) || 3 });
-  });
-  els.setClear?.addEventListener("click", async () => {
-    try {
-      const res = await callTool("app_session_tabs", { action: "clear_unpinned" });
-      applySessionSnapshot(res, { reconcile: true });
-      toggle(false);
-    } catch {
-      // ignore
-    }
-  });
 }
 
 async function readResourceWithSessionFallback(file, myGen) {
@@ -3109,12 +2968,7 @@ async function readResourceWithSessionFallback(file, myGen) {
   })
     .then((reg) => {
       if (myGen !== state.loadGen) return null;
-      const accepted = applySessionSnapshot(reg, { reconcile: true });
-      if (accepted && Array.isArray(reg?.evicted) && reg.evicted.length > 0) {
-        showNotice(
-          `已达最大预览窗口数 (${state.settings.maxOpenTabs})，已自动关闭「${reg.evicted.join("、")}」释放内存。`
-        );
-      }
+      applySessionSnapshot(reg, { reconcile: false });
       return typeof reg?.contentGen === "string" && reg.contentGen ? reg.contentGen : null;
     })
     .catch(() => null);
@@ -3124,6 +2978,13 @@ async function readResourceWithSessionFallback(file, myGen) {
     if (myGen !== state.loadGen) return null;
     const item = res?.contents?.[0];
     if (item && (typeof item.blob === "string" || typeof item.text === "string")) {
+      const hostUriMatches = !item.uri || item.uri === file.resourceUri;
+      const isHostFileUri =
+        typeof file.resourceUri === "string" &&
+        /^antigravity-file:\/\/[^\s\u0000-\u001f]+$/i.test(file.resourceUri);
+      if (hostUriMatches && isHostFileUri) {
+        state.hostVerifiedRead = { uri: file.resourceUri, gen: myGen, contentVer: state.htmlContentVer };
+      }
       // Capture content version BEFORE awaiting register AND bind to server's registered fenceToken!
       const initialContentVer = state.htmlContentVer;
       state.sessionBlobPromise = regPromise
@@ -3169,9 +3030,22 @@ async function readResourceWithSessionFallback(file, myGen) {
 
 async function loadFile(file) {
   if (!file || !file.resourceUri) return;
-  if (state.loadedUri === file.resourceUri) return;
+  // Same URI metadata sync: NEVER auto-enable interactive scripts from tool input/result!
+  const sameUri = state.loadedUri === file.resourceUri;
+  if (sameUri) {
+    state.file = { ...state.file, name: file.name || state.file?.name, resourceUri: file.resourceUri };
+    if (state.category === "html" && state.htmlInteractive && !hasExplicitUserInteractiveOptIn(state.file, state.loadGen)) {
+      state.userInteractiveOptIn = null;
+      state.htmlInteractive = false;
+      teardownInteractiveHtml();
+      if (state.rawText) renderHtmlSafeStatic();
+    }
+    return;
+  }
 
   const myGen = ++state.loadGen;
+  state.hostVerifiedRead = null;
+  state.userInteractiveOptIn = null;
   if (state.htmlMounted) {
     teardownInteractiveHtml();
   }
@@ -3179,10 +3053,11 @@ async function loadFile(file) {
   if (els.controls) els.controls.innerHTML = "";
 
   state.loadedUri = file.resourceUri;
-  state.file = file;
+  state.file = { name: file.name, resourceUri: file.resourceUri };
   state.ext = extOf(file.name);
   state.category = categoryOf(state.ext);
-  state.htmlInteractive = !state.htmlStaticUris.has(file.resourceUri);
+  // Always start in Safe Static (sandbox="" + DOMPurify); scripts require explicit per-document user click opt-in!
+  state.htmlInteractive = false;
   state.htmlStaticMode = "auto";
   state.pptBlobKey = null;
   state.pptSlideIdx = 0;
@@ -3236,11 +3111,10 @@ async function loadFile(file) {
     }
 
     if (state.category === "html") {
-      if (state.htmlInteractive) {
-        await mountNativeHtmlDocument(false);
-      } else {
-        renderHtmlSafeStatic();
-      }
+      // Strict fail-closed default: ALWAYS render scriptless Safe Static until explicit per-document user click!
+      state.htmlInteractive = false;
+      state.userInteractiveOptIn = null;
+      renderHtmlSafeStatic();
     } else if (state.category === "ppt") {
       await renderPptFlow("auto", myGen);
     } else if (state.category === "word") {
@@ -3276,19 +3150,33 @@ async function loadFile(file) {
 app.ontoolinput = (params) => {
   const file = params?.arguments?.file;
   if (file?.resourceUri) {
-    loadFile(file);
+    state.activeToolInputUri = file.resourceUri;
+    state.pendingInputAwaitingResult = true;
+    loadFile({ name: file.name, resourceUri: file.resourceUri });
   }
 };
 
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (!sc) return;
-  const accepted = applySessionSnapshot(sc, { reconcile: false });
-  if (!accepted) return;
   const file = sc.file;
-  if (file?.resourceUri) {
-    const stillOpen = !Array.isArray(sc.tabs) || sc.tabs.some((t) => t.resourceUri === file.resourceUri);
-    if (stillOpen) loadFile(file);
+  // While awaiting the result of a pending ontoolinput, ignore results belonging to earlier superseded URIs
+  // (update session tabs via reconcile: false without clobbering the active preview).
+  // Once no ontoolinput is pending, result-only tool calls are accepted if non-stale (applySessionSnapshot enforces monotonic tabRev).
+  if (state.pendingInputAwaitingResult && file?.resourceUri && file.resourceUri !== state.activeToolInputUri) {
+    applySessionSnapshot(sc, { reconcile: false });
+    return;
+  }
+  const accepted = applySessionSnapshot(sc, { reconcile: true });
+  if (!accepted) return;
+  if (state.pendingInputAwaitingResult && (!file?.resourceUri || file.resourceUri === state.activeToolInputUri)) {
+    state.pendingInputAwaitingResult = false;
+  }
+  if (!file?.resourceUri) return;
+  const stillOpen = !Array.isArray(sc.tabs) || sc.tabs.some((t) => t.resourceUri === file.resourceUri);
+  if (stillOpen) {
+    state.activeToolInputUri = file.resourceUri;
+    loadFile(file);
   }
 };
 
@@ -3297,7 +3185,6 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot() {
-  wireSettingsPopover();
   try {
     await app.connect();
     applyTheme(app.getHostContext());

@@ -20,6 +20,7 @@ import {
   assertReadablePreviewFile,
   isBlockedExecutable,
   isSensitivePath,
+  safeRealpath,
 } from "../sidecars/file_preview/lib/path-auth.mjs";
 import { classifyFile, scanWorkspaces } from "../sidecars/file_preview/lib/file-scanner.mjs";
 import {
@@ -37,6 +38,13 @@ import {
   resolvePluginRoot,
   triggerHostMcpRefresh,
 } from "../sidecars/file_preview/lib/plugin-updater.mjs";
+import {
+  assertRemoteCachedFile,
+  fetchRemoteFile,
+  isInsideRemoteCacheDir,
+  listRemoteFiles,
+  parseRemotePathSpec,
+} from "../sidecars/file_preview/lib/ssh-remote.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,7 +115,8 @@ const TOOLS = [
       },
     },
     _meta: {
-      ui: { resourceUri: VIEWER_RESOURCE_URI },
+      // Hide from model so only Antigravity's local file-viewer host entrypoint / app invokes this tool
+      ui: { resourceUri: VIEWER_RESOURCE_URI, visibility: ["app"] },
       "com.google.antigravity/ui": {
         entrypoints: [
           {
@@ -123,13 +132,31 @@ const TOOLS = [
     name: "preview_file",
     title: "Preview File in Side Pane",
     description:
-      "Push a local file (HTML, PPTX/PPT, DOCX/DOC, XLSX/XLS/CSV, PDF, Markdown, SVG, image) to Antigravity's Rich File Preview sidecar panel so it renders immediately in the side pane.",
+      "Push a local OR remote SSH file (HTML, PPTX/PPT, DOCX/DOC, XLSX/XLS/CSV, PDF, Markdown, SVG, image) to Antigravity's Rich File Preview sidecar panel so it renders locally in the side pane. Supports local paths as well as remote SSH specs ('myserver-sz:/path/file.html', 'ssh://host/path/file.pdf', or sshHost + POSIX path).",
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "Absolute path (or file:// URI) of the local file to preview.",
+          description:
+            "Absolute local path (or file:// URI), OR remote SSH path ('myserver-sz:/path/to/file.html', 'ssh://user@host:port/path', or POSIX '/path/to/file' when sshHost is set).",
+        },
+        sshHost: {
+          type: "string",
+          description:
+            "Optional SSH host alias from ~/.ssh/config (e.g. 'myserver-sz') or hostname to fetch a remote server file for local rendering.",
+        },
+        sshUser: {
+          type: "string",
+          description: "Optional SSH username override (omit if configured in ~/.ssh/config).",
+        },
+        sshPort: {
+          type: "number",
+          description: "Optional SSH port override (1-65535; omit if configured in ~/.ssh/config).",
+        },
+        refresh: {
+          type: "boolean",
+          description: "For remote SSH files, set true to bypass local cache and force a fresh fetch.",
         },
         mode: {
           type: "string",
@@ -139,7 +166,7 @@ const TOOLS = [
         },
         workspaceRoot: {
           type: "string",
-          description: "Optional workspace root directory to register in the previewer file list.",
+          description: "Optional local workspace root directory to register in the previewer file list.",
         },
       },
       required: ["path"],
@@ -149,13 +176,26 @@ const TOOLS = [
     name: "list_previewable_files",
     title: "List Previewable Files",
     description:
-      "List previewable HTML, PowerPoint, Word, Excel, PDF, Markdown, and image files inside a directory.",
+      "List previewable HTML, PowerPoint, Word, Excel, PDF, Markdown, and image files inside a local directory OR a remote SSH server directory.",
     inputSchema: {
       type: "object",
       properties: {
         root: {
           type: "string",
-          description: "Directory path to scan.",
+          description:
+            "Local directory path to scan, OR remote SSH directory ('myserver-sz:~/work', 'ssh://host/path', or POSIX path when sshHost is set).",
+        },
+        sshHost: {
+          type: "string",
+          description: "Optional SSH host alias from ~/.ssh/config or hostname for remote directory scanning.",
+        },
+        sshUser: {
+          type: "string",
+          description: "Optional SSH username override.",
+        },
+        sshPort: {
+          type: "number",
+          description: "Optional SSH port override (1-65535).",
         },
         query: {
           type: "string",
@@ -564,7 +604,10 @@ function errResult(msg) {
 
 async function handleToolCall(name, args = {}) {
   if (name === "open_rich_file_viewer") {
-    const file = args.file || null;
+    // Do NOT mint any script-execution trust flag from MCP tool arguments (the MCP transport cannot prove host
+    // script-execution authorization). viewer.mjs always opens HTML in scriptless Safe Static by default and
+    // requires an explicit per-document user click to enable zero-network sandbox="allow-scripts" interactivity.
+    const file = args.file ? { name: args.file.name, resourceUri: args.file.resourceUri } : null;
     // Never block opening the viewer on PowerShell COM probe (~430ms saved on cold start!)
     warmOfficeCapabilities();
     const caps = getCachedOfficeCapabilities();
@@ -635,13 +678,65 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "preview_file") {
+    let remoteSpec = null;
+    try {
+      remoteSpec = parseRemotePathSpec(args.path || "", {
+        sshHost: args.sshHost,
+        sshUser: args.sshUser,
+        sshPort: args.sshPort,
+      });
+    } catch (err) {
+      return errResult(err instanceof Error ? err.message : String(err));
+    }
+
+    if (remoteSpec) {
+      let fetched;
+      try {
+        // SSH target authorization (configured ~/.ssh/config alias + bound user/port) is always enforced in ssh-remote.mjs
+        fetched = await fetchRemoteFile(remoteSpec, {
+          forceRefresh: Boolean(args.refresh),
+        });
+        assertRemoteCachedFile(fetched.localPath);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+      let state;
+      try {
+        state = setActiveFile(fetched.remote.displayUri, {
+          mode: args.mode || "auto",
+          remote: fetched.remote,
+          throwOnError: true,
+        });
+      } catch (err) {
+        return errResult(`Failed to update Rich File Preview state: ${err instanceof Error ? err.message : err}`);
+      }
+      const category = classifyFile(fetched.localPath);
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `Fetched remote SSH file and loaded into Rich File Preview side pane (seq=${state.seq}, type=${category}, cached=${fetched.remote.cached ? "yes" : "no"}): ${fetched.remote.displayUri}\n` +
+              `Surface this clickable pill to open/focus the side pane if not already visible:\n` +
+              `[File Preview](sidecar://rich-preview/file_preview/)`,
+          },
+        ],
+      };
+    }
+
     const absPath = normalizeFilePath(args.path || "");
     if (!absPath) {
       return errResult(`File not found: ${args.path || "(empty)"}`);
     }
+    if (isInsideRemoteCacheDir(absPath)) {
+      return errResult("安全策略禁止直接通过本地路径打开 SSH 缓存文件，请传入原始远程 SSH 路径。");
+    }
     let realPath;
     try {
       const checked = assertReadablePreviewFile(absPath, { allowOutsideRoots: true });
+      if (isInsideRemoteCacheDir(checked.realPath)) {
+        return errResult("安全策略禁止通过符号链接访问 SSH 缓存文件。");
+      }
       realPath = checked.realPath;
     } catch (err) {
       return errResult(err instanceof Error ? err.message : String(err));
@@ -672,19 +767,53 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "list_previewable_files") {
+    let remoteSpec = null;
+    try {
+      remoteSpec = parseRemotePathSpec(args.root || "", {
+        sshHost: args.sshHost,
+        sshUser: args.sshUser,
+        sshPort: args.sshPort,
+        allowEmptyPath: true,
+      });
+    } catch (err) {
+      return errResult(err instanceof Error ? err.message : String(err));
+    }
+
+    if (remoteSpec) {
+      try {
+        const listed = await listRemoteFiles(remoteSpec, {
+          query: args.query || "",
+          maxFiles: 100,
+        });
+        const summary =
+          listed.files.length === 0
+            ? `No previewable files found on ${listed.host}:${listed.resolvedRoot}.`
+            : listed.files
+                .map((f) => `- [${f.category.toUpperCase()}] ${f.relPath} (${f.displayUri})`)
+                .join("\n");
+        return { content: [{ type: "text", text: summary }] };
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+
     const root = normalizeFilePath(args.root || "");
     if (!root || !fs.existsSync(root)) {
       return errResult(`Directory not found: ${args.root || "(empty)"}`);
     }
-    if (isSensitivePath(root)) {
+    const realRoot = safeRealpath(root);
+    if (isInsideRemoteCacheDir(root) || isInsideRemoteCacheDir(realRoot)) {
+      return errResult("安全策略禁止扫描 SSH 远端缓存目录，请直接使用远程 SSH 路径。");
+    }
+    if (isSensitivePath(root) || isSensitivePath(realRoot)) {
       return errResult("安全策略拒绝扫描敏感凭证目录。");
     }
-    mergeWorkspaceRoots([root]);
-    const files = scanWorkspaces([root], {
+    mergeWorkspaceRoots([realRoot]);
+    const files = scanWorkspaces([realRoot], {
       query: args.query || "",
       maxDepth: 5,
       maxFiles: 100,
-    });
+    }).filter((f) => !isInsideRemoteCacheDir(f.path));
     const summary =
       files.length === 0
         ? "No previewable files found."

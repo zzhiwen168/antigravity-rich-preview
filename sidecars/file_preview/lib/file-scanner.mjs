@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { normalizeFilePath } from "./shared-state.mjs";
-import { isSensitivePath } from "./path-auth.mjs";
+import { getDataPaths, normalizeFilePath } from "./shared-state.mjs";
+import { isPathInsideDir, isSensitivePath, safeRealpath } from "./path-auth.mjs";
 
 export const CATEGORY_BY_EXT = {
   ".html": "html",
@@ -76,10 +76,22 @@ export function scanWorkspaces(roots = [], options = {}) {
 
   const results = [];
   const seen = new Set();
+  const { cacheDir } = getDataPaths();
+  const remoteCacheRoot = path.join(cacheDir, "remote_ssh");
+  const realRemoteCacheRoot = safeRealpath(remoteCacheRoot);
+  const isInRemoteCache = (p) => {
+    try {
+      if (isPathInsideDir(p, remoteCacheRoot) || isPathInsideDir(p, realRemoteCacheRoot)) return true;
+      const rp = safeRealpath(p);
+      return isPathInsideDir(rp, remoteCacheRoot) || isPathInsideDir(rp, realRemoteCacheRoot);
+    } catch {
+      return true;
+    }
+  };
 
   for (const rawRoot of roots) {
     const root = normalizeFilePath(rawRoot);
-    if (!root) continue;
+    if (!root || isInRemoteCache(root)) continue;
     let st;
     try {
       st = fs.statSync(root);
@@ -91,6 +103,7 @@ export function scanWorkspaces(roots = [], options = {}) {
     const stack = [{ dir: root, depth: 0 }];
     while (stack.length > 0 && results.length < maxFiles) {
       const { dir, depth } = stack.pop();
+      if (isInRemoteCache(dir)) continue;
       let dirents;
       try {
         dirents = fs.readdirSync(dir, { withFileTypes: true });
@@ -104,6 +117,7 @@ export function scanWorkspaces(roots = [], options = {}) {
         if (!name || name.startsWith("~$")) continue; // skip Office temp lock files
 
         const full = path.join(dir, name);
+        if (isInRemoteCache(full)) continue;
         if (entry.isDirectory()) {
           if (depth < maxDepth && !SKIP_DIRS.has(name.toLowerCase())) {
             stack.push({ dir: full, depth: depth + 1 });

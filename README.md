@@ -8,12 +8,12 @@
 
 ## 核心特性 / Features
 
-### 1. 点击即自动渲染 + 多文件会话标签栏（MCP App Custom File Viewer）
-通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖），并内置 **多文件标签栏（默认最多保留 3 个窗口，可在右上角 `⚙️` 调整 1–8 个）**，点击新文件不再丢失上一个预览，支持固定标签（`📌`）与超出上限自动 LRU 淘汰释放内存：
+### 1. 点击即自动渲染（MCP App Custom File Viewer）
+通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖），直接复用 Antigravity 顶部原生标签栏，视图内无冗余重复标签条：
 
 - **HTML / 网页 PPT（`.html`, `.htm`）**
-  - **默认完整交互渲染**：点击 `.html`/`.htm` 直接原生挂载真实 `<html>`/`<body>` 并完整运行页面脚本、Canvas/SVG 动画与网页 PPT 演示，右上角零占位悬浮控制条支持 `自动 / 原生 / 1440 / 1600 / 1920 / 移动` 虚拟视口缩放与页码保持。
-  - **一键切换安全静态 / 隔离沙箱**：悬浮控制条内置 **`安全静态`** 切换（DOMPurify + Shadow DOM 零脚本净化预览），静态视图亦支持一键 **「隔离沙箱打开」**（推送至 Sidecar 的异源 `sandbox="allow-scripts"` iframe 运行）。
+  - **默认完整交互渲染（异源沙箱隔离）**：点击 `.html`/`.htm` 直接在无 `allow-same-origin` 的独立沙箱 `<iframe>` 中完整运行页面脚本、翻页按钮、键盘快捷键（`←`/`→`/`F` 全屏）、Canvas/SVG 动画与导出 PDF，内置安全内存态 `localStorage`/`sessionStorage`/`history`/`BroadcastChannel` 兼容垫片；右上角极简折叠胶囊可随时展开切换 `自动 / 原生 / 1440 / 1600 / 1920 / 移动 / 源码 / 安全静态`。
+  - **一键切换安全静态 / 隔离沙箱**：悬浮控制条内置 **`安全静态`** 切换（无脚本 `sandbox=""` + CSP + DOMPurify 零脚本净化预览），静态视图亦支持一键 **「隔离沙箱打开」**（推送至 Sidecar 预览）。
   - 内置 **`源码`** 视图，支持在具备写权限时直接编辑并保存写回本地文件（严格绑定当前文件会话 URI）。
 - **PowerPoint（`.pptx`, `.ppt`）**
   - **双引擎自动选择**：Windows 本机检测到 Microsoft PowerPoint 时，经跨进程锁与 `AutomationSecurity=3`（强制禁用宏）静默调用 COM 导出高清 PNG 幻灯片 + 提取演讲备注（原子发布缓存）；跨平台支持 LibreOffice 无头转换；无 Office 环境或失败时自动回退内置零依赖纯 JS **OOXML 解析渲染器**（内置 ZIP 炸弹体积上限保护）。
@@ -30,7 +30,8 @@
 在 Antigravity 右侧栏 **`+`** 菜单或左侧栏 **Plugins** 打开 **File Preview** 面板，补足 `antigravity-file://` 的 10 MiB 单文件边界：
 - **多文件同时预览与分屏对比**：支持一次打开多个文件（含一次拖入/多选多个文件），顶部标签栏可一键切换 **`标签`**（0ms 秒切且保留滚动/页码状态）或 **`分屏`**（同时并排显示 2–3 个窗口对比查看）；点击右上角 **`⚙️`** 可自定义 **最大同时预览窗口数（1–8，默认 3 个）**，支持固定关键窗口（`📌`），超出上限自动关闭最早未固定窗口并彻底销毁 PDF/iframe 释放内存。
 - **文件右键菜单与快捷定位**：在文件列表（支持切换「全部文件」显示代码/配置等全部工作区文件）及标签栏上右键任意文件，提供 **复制绝对路径（Copy Path）**、**复制相对路径**、**复制文件名**、**在资源管理器中显示（Show in Explorer）** 与 **并排分屏打开**；列表项悬停亦带一键复制路径与打开资源管理器快捷图标。
-- **严格隔离安全**：HTML 预览采用无 `allow-same-origin` 的异源 `<iframe sandbox="allow-scripts allow-forms allow-downloads">`（可选关闭 JS），Markdown 经 DOMPurify 净化，本地资源内联严格限制在当前 HTML 所在目录内，敏感凭证文件与可执行程序一律拒绝读取或启动（文件操作仅在系统文件管理器中定位选中）。
+- **远程 SSH 服务器文件本地渲染**：自动发现 `~/.ssh/config` 主机别名（如 `myserver-sz`），支持在顶部路径栏直接输入 `myserver-sz:/path/file.html` / `ssh://host/path/file.pdf` 或在左侧「远程 SSH 服务器」抽屉浏览远端目录，通过无交互 `BatchMode=yes` 安全拉取至本地有界缓存并调用全部本地引擎高保真渲染（支持 Office/PDF/Excel/CSV/HTML/Markdown/图片，右键支持重新拉取与复制远程路径）。
+- **严格隔离安全**：HTML 预览采用无 `allow-same-origin` 的异源 `<iframe sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads">`（可选关闭 JS），Markdown 经 DOMPurify 净化，本地资源内联严格限制在当前 HTML 所在目录内（远程缓存 HTML 禁用同目录内联防跨文件泄漏），敏感凭证文件与可执行程序一律拒绝读取或启动（文件操作仅在系统文件管理器中定位选中）。
 - 自动扫描当前工作区可预览文件、支持拖拽/本地文件选择器、历史记录与路径直达，并支持保存时自动热刷新。
 - 附带 **PDF（懒加载）、Markdown、SVG 与图片** 离线预览。
 

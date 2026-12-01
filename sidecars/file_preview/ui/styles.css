@@ -1998,3 +1998,56 @@ label.primary-btn {
   align-items: center;
   gap: 6px;
 }
+
+.ssh-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--rp-border);
+}
+
+.ssh-browse-form {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.ssh-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ssh-select,
+.ssh-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--rp-border);
+  background: var(--rp-surface-2);
+  color: var(--rp-fg);
+  font-size: 11.5px;
+  font-family: var(--rp-font);
+  outline: none;
+}
+
+.ssh-select:focus,
+.ssh-input:focus {
+  border-color: var(--rp-accent);
+}
+
+.ssh-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(14, 165, 233, 0.16);
+  color: #38bdf8;
+  border: 1px solid rgba(14, 165, 233, 0.34);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  flex-shrink: 0;
+  white-space: nowrap;
+}

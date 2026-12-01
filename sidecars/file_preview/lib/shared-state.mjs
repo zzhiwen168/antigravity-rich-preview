@@ -21,9 +21,11 @@ function tryPrepareDir(baseDir) {
   try {
     fs.mkdirSync(baseDir, { recursive: true });
     const cacheDir = path.join(baseDir, "cache");
+    const remoteCacheDir = path.join(cacheDir, "remote_ssh");
     const uploadsDir = path.join(baseDir, "uploads");
     const locksDir = path.join(baseDir, "locks");
     fs.mkdirSync(cacheDir, { recursive: true });
+    fs.mkdirSync(remoteCacheDir, { recursive: true });
     fs.mkdirSync(uploadsDir, { recursive: true });
     fs.mkdirSync(locksDir, { recursive: true });
     const probe = path.join(baseDir, `.probe_${process.pid}_${Date.now()}`);
@@ -32,6 +34,7 @@ function tryPrepareDir(baseDir) {
     return {
       dataDir: baseDir,
       cacheDir,
+      remoteCacheDir,
       uploadsDir,
       locksDir,
       stateFile: path.join(baseDir, "state.json"),
@@ -60,6 +63,7 @@ export function getDataPaths() {
   resolvedPaths = {
     dataDir: fallback,
     cacheDir: path.join(fallback, "cache"),
+    remoteCacheDir: path.join(fallback, "cache", "remote_ssh"),
     uploadsDir: path.join(fallback, "uploads"),
     locksDir: path.join(fallback, "locks"),
     stateFile: path.join(fallback, "state.json"),
@@ -358,6 +362,7 @@ export function defaultState() {
   return {
     seq: 0,
     activeFile: null,
+    activeFileRemote: null,
     preferredMode: "auto",
     workspaceRoots: [],
     recentFiles: [],
@@ -476,26 +481,106 @@ export function writeState(nextState, { throwOnError = false } = {}) {
   }
 }
 
+const SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
+const SSH_USER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function sanitizeRemoteMeta(remote) {
+  if (!remote || typeof remote !== "object") return null;
+  const host = String(remote.host || "").trim();
+  if (!host || !SSH_HOST_RE.test(host)) return null;
+  const rawUser = remote.user ? String(remote.user).trim() : null;
+  const user = rawUser && SSH_USER_RE.test(rawUser) ? rawUser : null;
+  if (rawUser && !user) return null;
+  const rawPort = remote.port !== undefined && remote.port !== null && remote.port !== "" ? Number(remote.port) : null;
+  const port = rawPort !== null && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : null;
+  if (rawPort !== null && port === null) return null;
+  const rawRemotePath = remote.realRemotePath ?? remote.remotePath ?? "";
+  const remotePath = typeof rawRemotePath === "string" ? rawRemotePath : "";
+  if (
+    !remotePath ||
+    remotePath.length > 2048 ||
+    /[\x00-\x1f\x7f]/.test(remotePath) ||
+    !(remotePath.startsWith("/") || remotePath === "~" || remotePath.startsWith("~/"))
+  ) {
+    return null;
+  }
+  let encodedUriPath;
+  if (remotePath === "~" || remotePath.startsWith("~/")) {
+    const tail = remotePath === "~" ? "" : remotePath.slice(2);
+    encodedUriPath =
+      "/~" +
+      (tail
+        ? "/" +
+          tail
+            .split("/")
+            .map((seg) => encodeURIComponent(seg))
+            .join("/")
+        : "");
+  } else {
+    // Match ssh-remote.mjs lossless encoding: literal "/~/..." encodes leading "~" as "%7E" so "~/" and "/~/" stay distinct!
+    encodedUriPath = remotePath
+      .split("/")
+      .map((seg, idx) => {
+        const enc = encodeURIComponent(seg);
+        if (idx === 1 && seg === "~") return "%7E";
+        return enc;
+      })
+      .join("/");
+  }
+  const displayUri =
+    user || port
+      ? `ssh://${user ? `${user}@` : ""}${host}${port ? `:${port}` : ""}${encodedUriPath}`
+      : `${host}:${remotePath}`;
+  const canonicalKey = `${user || ""}@${host.toLowerCase()}:${port || ""}|${remotePath}`;
+  const name = remote.name ? String(remote.name) : path.posix.basename(remotePath) || "remote-file";
+  return { host, user, port, remotePath, displayUri, canonicalKey, name };
+}
+
+function recentEntryDedupKey(item) {
+  if (!item || !item.path) return "";
+  if (item.isRemote || item.remote) {
+    const clean = sanitizeRemoteMeta(item.remote);
+    if (clean) return `ssh:${clean.canonicalKey}`;
+    return `ssh_raw:${String(item.path)}`;
+  }
+  return process.platform === "win32" ? `local:${String(item.path).toLowerCase()}` : `local:${String(item.path)}`;
+}
+
 export function setActiveFile(filePath, options = {}) {
-  const normalized = normalizeFilePath(filePath);
+  const remoteMeta = options.remote ? sanitizeRemoteMeta(options.remote) : null;
+  if (options.remote && !remoteMeta) {
+    throw new Error("Invalid remote file metadata.");
+  }
+  const normalized = remoteMeta ? remoteMeta.displayUri : normalizeFilePath(filePath);
   if (!normalized) return readState();
   return withSyncFileLock("state", () => {
     const state = readState();
     const mode = options.mode || "auto";
-    const ext = path.extname(normalized).toLowerCase();
-    const rawName = path.basename(normalized);
-    const name = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
+    const rawName = remoteMeta?.name || path.basename(normalized);
+    const name = remoteMeta
+      ? rawName
+      : rawName
+          .replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "")
+          .replace(/^[0-9a-f]{14}_/i, "") || rawName;
+    const ext = path.extname(name).toLowerCase();
     const now = new Date().toISOString();
 
+    const recentEntry = {
+      path: normalized,
+      name,
+      ext,
+      openedAt: now,
+      ...(remoteMeta ? { remote: remoteMeta, isRemote: true, canonicalKey: remoteMeta.canonicalKey } : {}),
+    };
+    const targetKey = recentEntryDedupKey(recentEntry);
+
     const recent = [
-      { path: normalized, name, ext, openedAt: now },
-      ...state.recentFiles.filter(
-        (item) => item && item.path && item.path.toLowerCase() !== normalized.toLowerCase()
-      ),
+      recentEntry,
+      ...state.recentFiles.filter((item) => item && item.path && recentEntryDedupKey(item) !== targetKey),
     ].slice(0, MAX_RECENT);
 
     let roots = state.workspaceRoots;
-    if (options.workspaceRoot) {
+    if (!remoteMeta && options.workspaceRoot) {
       const normRoot = normalizeFilePath(options.workspaceRoot);
       if (normRoot && !roots.some((r) => r.toLowerCase() === normRoot.toLowerCase())) {
         roots = [normRoot, ...roots].slice(0, 12);
@@ -507,6 +592,7 @@ export function setActiveFile(filePath, options = {}) {
         ...state,
         seq: (Number(state.seq) || 0) + 1,
         activeFile: normalized,
+        activeFileRemote: remoteMeta,
         preferredMode: mode,
         workspaceRoots: roots,
         recentFiles: recent,
@@ -517,20 +603,32 @@ export function setActiveFile(filePath, options = {}) {
   });
 }
 
-export function recordRecentFile(filePath) {
-  const normalized = normalizeFilePath(filePath);
+export function recordRecentFile(filePath, options = {}) {
+  const remoteMeta = options.remote ? sanitizeRemoteMeta(options.remote) : null;
+  if (options.remote && !remoteMeta) return readState();
+  const normalized = remoteMeta ? remoteMeta.displayUri : normalizeFilePath(filePath);
   if (!normalized) return readState();
   return withSyncFileLock("state", () => {
     const state = readState();
-    const ext = path.extname(normalized).toLowerCase();
-    const rawName = path.basename(normalized);
-    const name = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
+    const rawName = remoteMeta?.name || path.basename(normalized);
+    const name = remoteMeta
+      ? rawName
+      : rawName
+          .replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "")
+          .replace(/^[0-9a-f]{14}_/i, "") || rawName;
+    const ext = path.extname(name).toLowerCase();
     const now = new Date().toISOString();
+    const recentEntry = {
+      path: normalized,
+      name,
+      ext,
+      openedAt: now,
+      ...(remoteMeta ? { remote: remoteMeta, isRemote: true, canonicalKey: remoteMeta.canonicalKey } : {}),
+    };
+    const targetKey = recentEntryDedupKey(recentEntry);
     const recent = [
-      { path: normalized, name, ext, openedAt: now },
-      ...state.recentFiles.filter(
-        (item) => item && item.path && item.path.toLowerCase() !== normalized.toLowerCase()
-      ),
+      recentEntry,
+      ...state.recentFiles.filter((item) => item && item.path && recentEntryDedupKey(item) !== targetKey),
     ].slice(0, MAX_RECENT);
     return writeState({
       ...state,
@@ -590,7 +688,7 @@ export function pruneMcpBlobs() {
 
 export function pruneCache() {
   const { cacheDir } = getDataPaths();
-  pruneDirectory(cacheDir, MAX_CACHE_ENTRIES, 400 * 1024 * 1024, new Set(["mcp_blobs"]));
+  pruneDirectory(cacheDir, MAX_CACHE_ENTRIES, 400 * 1024 * 1024, new Set(["mcp_blobs", "remote_ssh"]));
   pruneMcpBlobs();
 }
 

@@ -13,7 +13,7 @@ import {
   isBlockedExecutable,
   isSensitivePath,
 } from "../sidecars/file_preview/lib/path-auth.mjs";
-import { renderHtmlFile } from "../sidecars/file_preview/lib/html-renderer.mjs";
+import { renderHtmlFile, rewriteHtmlSrcdocHead } from "../sidecars/file_preview/lib/html-renderer.mjs";
 import { withSyncFileLock, withAsyncFileLock } from "../sidecars/file_preview/lib/shared-state.mjs";
 import {
   detectDelimiter,
@@ -32,6 +32,15 @@ import {
   recoverInterruptedUpdateIfNeeded,
   safeExtractZipBuffer,
 } from "../sidecars/file_preview/lib/plugin-updater.mjs";
+import {
+  assertAuthorizedSshTarget,
+  assertSafeRemotePath,
+  buildRemoteCanonicalKey,
+  isSensitiveRemotePath,
+  normalizeValidatedSpec,
+  parseRemotePathSpec,
+  parseSshConfigText,
+} from "../sidecars/file_preview/lib/ssh-remote.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -381,43 +390,195 @@ try {
     const appJs = fs.readFileSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "app.js"), "utf8");
     const noComments = appJs.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
     assert.ok(!noComments.includes("allow-same-origin"), "allow-same-origin must not appear in Sidecar UI code");
-    assert.ok(noComments.includes("allow-scripts allow-forms allow-downloads"), "Isolated sandbox token missing");
+    assert.ok(!noComments.includes("allow-forms"), "allow-forms must not be granted to preview iframes");
+    assert.ok(!noComments.includes("allow-top-navigation"), "allow-top-navigation must not appear in Sidecar UI code");
+    assert.ok(!noComments.includes("allow-popups-to-escape-sandbox"), "allow-popups-to-escape-sandbox must not be granted");
+    assert.ok(
+      noComments.includes("allow-scripts allow-popups allow-modals allow-downloads"),
+      "Isolated local interactive sandbox token missing"
+    );
+    assert.ok(noComments.includes('? "allow-scripts"'), "Remote HTML opt-in must use minimal sandbox='allow-scripts'");
+    assert.ok(noComments.includes("htmlAllowScripts: !isRemote"), "Remote HTML must default to scriptless sandbox");
     assert.ok(noComments.includes("DOMPurify.sanitize"), "Markdown rendering must sanitize via DOMPurify");
     assert.ok(noComments.includes("excel-grid-canvas"), "Compact scrollable spreadsheet canvas missing");
     assert.ok(noComments.includes("复制绝对路径"), "Right-click Copy Path menu missing");
     assert.ok(noComments.includes("复制相对路径"), "Right-click Copy Relative Path menu missing");
     assert.ok(noComments.includes("在资源管理器中显示"), "Right-click Show in Explorer menu missing");
+    assert.ok(noComments.includes("/api/ssh/hosts"), "Sidecar SSH host discovery wiring missing");
     const sidecarCss = fs.readFileSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "styles.css"), "utf8");
     const viewerCss = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.css"), "utf8");
     assert.match(sidecarCss, /\.pdf-page-wrap\s*\{[^}]*flex-shrink:\s*0/, ".pdf-page-wrap must set flex-shrink: 0");
     assert.match(viewerCss, /\.rp-pdf-page\s*\{[^}]*flex-shrink:\s*0/, ".rp-pdf-page must set flex-shrink: 0");
   });
 
-  await test("MCP App bundle isolates interactive HTML in opaque sandbox iframe & supports 1-click safe static", () => {
+  await test("MCP App bundle defaults to scriptless Safe Static, gates restricted allow-scripts on explicit per-version user click, & drops redundant HUD tabs", () => {
     const src = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.mjs"), "utf8");
     const srcNoComments = src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-    assert.ok(srcNoComments.includes("htmlInteractive: true"), "HTML viewer should default to interactive mode");
+    assert.ok(srcNoComments.includes("htmlInteractive: false"), "MCP App HTML viewer must default to scriptless Safe Static");
+    assert.ok(!srcNoComments.includes("trustedLocal"), "MCP App viewer must NOT rely on unverified server trustedLocal heuristics");
+    assert.ok(!srcNoComments.includes("preserveOptIn"), "Saving edited HTML must always revoke prior interactive opt-in");
+    assert.ok(!srcNoComments.includes("与外网完全隔离"), "Interactive opt-in tooltip must not overclaim full outbound network isolation");
+    assert.ok(srcNoComments.includes("hasExplicitUserInteractiveOptIn"), "Explicit per-doc user opt-in guard missing");
+    assert.ok(srcNoComments.includes("e.isTrusted"), "Interactive opt-in click must verify event.isTrusted");
     assert.ok(!srcNoComments.includes("allow-same-origin"), "MCP App viewer must NEVER grant allow-same-origin to untrusted HTML");
+    assert.ok(!srcNoComments.includes("allow-top-navigation"), "MCP App viewer must NEVER grant allow-top-navigation");
+    assert.ok(!srcNoComments.includes("allow-forms"), "MCP App viewer must NEVER grant allow-forms");
+    assert.ok(!srcNoComments.includes("allow-popups"), "MCP App viewer must NEVER grant allow-popups");
+    assert.ok(!srcNoComments.includes("allow-downloads"), "MCP App viewer must NEVER grant allow-downloads");
     assert.ok(
-      srcNoComments.includes('sandbox", "allow-scripts allow-forms allow-popups"'),
-      "Interactive HTML must run inside opaque sandboxed iframe"
+      srcNoComments.includes('sandbox", "allow-scripts"'),
+      "User-opted-in interactive HTML must run inside minimal sandbox='allow-scripts'"
     );
     assert.ok(
       srcNoComments.includes('sandbox", ""'),
       "Safe static HTML must run inside scriptless sandbox='' iframe"
     );
+    assert.ok(srcNoComments.includes("connect-src 'none'"), "Interactive MCP App HTML must restrict subresource/Fetch CSP");
+    assert.ok(srcNoComments.includes("injectInteractiveOpaqueShim"), "Opaque storage/history shim missing");
+    assert.ok(!srcNoComments.includes("hud-tabs-row"), "Redundant HUD tab bar must be removed from MCP App viewer");
     const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
     assert.ok(bundle.includes("安全静态"), "Safe static HTML toggle missing from MCP App bundle");
-    assert.ok(bundle.includes("信任并启用交互"), "Return-to-interactive button missing");
+    assert.ok(bundle.includes("信任并启用交互"), "Explicit per-doc interactive opt-in button missing");
     assert.ok(bundle.includes("隔离沙箱打开"), "Sidecar isolated sandbox handoff button missing");
     assert.ok(bundle.includes("rp-xl-canvas"), "Scrollable Excel canvas missing");
     assert.ok(bundle.includes("50行/页"), "50-row pagination option missing");
     assert.ok(bundle.includes("首行表头"), "Sticky header toggle missing");
     assert.ok(bundle.includes("本地零延迟引擎"), "Zero-round-trip local CSV engine missing");
     assert.ok(bundle.includes("rp-col-resizer"), "Drag column resizer missing");
-    assert.ok(bundle.includes("rp-tabbar"), "MCP App multi-tab bar missing");
-    assert.ok(bundle.includes("rp-settings-pop"), "MCP App maxOpenTabs settings popover missing");
-    assert.ok(bundle.includes("data-close-uri"), "HTML HUD per-tab close button missing");
+    assert.ok(!bundle.includes('id="rp-tabbar"'), "Redundant #rp-tabbar must be removed from MCP App bundle");
+    assert.ok(!bundle.includes("hud-tabs-row"), "Redundant HUD tab strip must be removed from MCP App bundle");
+  });
+
+  await test("SSH remote parser, path security guards, config parser & remote HTML asset confinement", () => {
+    // Windows local paths & non-SSH URLs must NEVER be parsed as SSH specs
+    assert.equal(parseRemotePathSpec("C:\\Users\\demo\\report.html"), null);
+    assert.equal(parseRemotePathSpec("D:/work/slides.pptx"), null);
+    assert.equal(parseRemotePathSpec("https://example.com/a.html"), null);
+    assert.equal(parseRemotePathSpec("file:///D:/work/a.html"), null);
+
+    // Supported SSH formats
+    const s1 = parseRemotePathSpec("myserver-sz:/home/zhangzhiwen/report.html");
+    assert.equal(s1.host, "myserver-sz");
+    assert.equal(s1.remotePath, "/home/zhangzhiwen/report.html");
+    assert.equal(s1.displayUri, "myserver-sz:/home/zhangzhiwen/report.html");
+
+    const s2 = parseRemotePathSpec("myserver-sz:~/agent_tmp/demo.pdf");
+    assert.equal(s2.host, "myserver-sz");
+    assert.equal(s2.remotePath, "~/agent_tmp/demo.pdf");
+
+    const s3 = parseRemotePathSpec("ssh://alice@192.168.11.100:1022/~/out/deck.pptx");
+    assert.equal(s3.user, "alice");
+    assert.equal(s3.host, "192.168.11.100");
+    assert.equal(s3.port, 1022);
+    assert.equal(s3.remotePath, "~/out/deck.pptx");
+
+    const s4 = parseRemotePathSpec("/var/data/a.csv", { sshHost: "myserver-sz" });
+    assert.equal(s4.host, "myserver-sz");
+    assert.equal(s4.remotePath, "/var/data/a.csv");
+
+    // Host conflict, SSH flag injection & control characters must throw
+    assert.throws(() => parseRemotePathSpec("other:/a.html", { sshHost: "myserver-sz" }), /冲突/);
+    assert.throws(() => parseRemotePathSpec("/a.html", { sshHost: "-oProxyCommand=id" }), /无效的 SSH 主机名/);
+    assert.throws(() => parseRemotePathSpec("myserver-sz:/a.html\nrm -rf /"), /非法控制字符/);
+
+    // Remote sensitive & executable path guards
+    assert.equal(isSensitiveRemotePath("/home/u/.ssh/id_rsa"), true);
+    assert.equal(isSensitiveRemotePath("/etc/shadow"), true);
+    assert.equal(isSensitiveRemotePath("/proc/self/environ"), true);
+    assert.equal(isSensitiveRemotePath("/dev/zero"), true);
+    assert.equal(isSensitiveRemotePath("/home/u/proj/.env.production"), true);
+    assert.equal(isSensitiveRemotePath("/home/u/cert.pem"), true);
+    assert.throws(() => assertSafeRemotePath("/home/u/deploy.sh"), /可执行/);
+    assert.equal(assertSafeRemotePath("~/results/report.html"), "~/results/report.html");
+
+    // ~/.ssh/config parsing: skips wildcards and never leaks IdentityFile
+    const parsedHosts = parseSshConfigText(`
+      # comment
+      Host *
+        ServerAliveInterval 60
+      Host myserver-sz
+        HostName 192.168.11.100
+        Port 1022
+        User zhangzhiwen
+        IdentityFile ~/.ssh/id_ed25519
+      Host prod-? gpu-node
+        HostName 10.0.0.5
+        User ops
+    `);
+    assert.equal(parsedHosts.length, 2);
+    assert.deepEqual(parsedHosts[0], {
+      alias: "myserver-sz",
+      hostName: "192.168.11.100",
+      user: "zhangzhiwen",
+      port: 1022,
+    });
+    assert.equal(parsedHosts[1].alias, "gpu-node");
+    assert.equal("identityFile" in parsedHosts[0], false);
+
+    // Remote cached HTML must NOT inline sibling files when allowLocalAssetInlining: false
+    const remoteHtmlDir = path.join(wsDir, "remote_cache_sim");
+    fs.mkdirSync(remoteHtmlDir, { recursive: true });
+    fs.writeFileSync(path.join(remoteHtmlDir, "sibling.css"), "body{background:red}", "utf8");
+    const remHtml = path.join(remoteHtmlDir, "cached.html");
+    fs.writeFileSync(remHtml, '<!doctype html><html><head><link rel="stylesheet" href="sibling.css"></head><body>Hi</body></html>', "utf8");
+    const renderedNoInline = renderHtmlFile(remHtml, { allowLocalAssetInlining: false });
+    assert.equal(renderedNoInline.inlinedAssets, 0);
+    assert.ok(!renderedNoInline.html.includes("background:red"), "Remote cached HTML must not inline sibling cache files");
+    // Object-entry validation, canonical case preservation & strict configured-host + user/port binding
+    assert.throws(() => normalizeValidatedSpec({ host: "-oProxyCommand=id", remotePath: "/a.html" }), /无效的 SSH 主机名/);
+    const tmpSshCfg = path.join(tmpBase, "test_ssh_config");
+    fs.writeFileSync(
+      tmpSshCfg,
+      "Host test-srv\n  HostName 10.0.0.1\n  User alice\n  Port 2222\n",
+      "utf8"
+    );
+    assert.throws(
+      () => assertAuthorizedSshTarget(normalizeValidatedSpec({ host: "unlisted-evil-host-99999.invalid", remotePath: "/a.html" }), { sshConfigPath: tmpSshCfg }),
+      /未在 ~\/\.ssh\/config 中配置/
+    );
+    assert.throws(
+      () => assertAuthorizedSshTarget(normalizeValidatedSpec({ host: "test-srv", user: "root", remotePath: "/a.html" }), { sshConfigPath: tmpSshCfg }),
+      /禁止覆盖.*用户名/
+    );
+    assert.throws(
+      () => assertAuthorizedSshTarget(normalizeValidatedSpec({ host: "test-srv", port: 22, remotePath: "/a.html" }), { sshConfigPath: tmpSshCfg }),
+      /禁止覆盖.*端口/
+    );
+    assert.equal(
+      assertAuthorizedSshTarget(normalizeValidatedSpec({ host: "test-srv", remotePath: "/a.html" }), { sshConfigPath: tmpSshCfg }).alias,
+      "test-srv"
+    );
+    const kUpper = buildRemoteCanonicalKey({ host: "MyServer-SZ", user: "Alice", remotePath: "/Home/Report.html" });
+    const kLower = buildRemoteCanonicalKey({ host: "myserver-sz", user: "Alice", remotePath: "/Home/report.html" });
+    assert.notEqual(kUpper, kLower, "POSIX remote path case MUST be preserved in canonical keys");
+    assert.equal(
+      buildRemoteCanonicalKey({ host: "MyServer-SZ", user: "Alice", remotePath: "/Home/Report.html" }),
+      buildRemoteCanonicalKey({ host: "myserver-sz", user: "Alice", remotePath: "/Home/Report.html" }),
+      "SSH host alias case should normalize cleanly"
+    );
+
+    // Tag-aware HTML srcdoc rewriter: strips real <base> tags, skips <template>/<textarea>/<script>, injects default-src 'none' remote CSP
+    const trickyHtml = `<!doctype html><html><head><base href="http://127.0.0.1:9999/" /><base target="_self"><!-- <base href="ignored"> --><template><head><base href="inert"></head></template><textarea><base href="kept-in-ta"></textarea><script>var s = "<base href=kept-in-js>";</script></head><body>Hi</body></html>`;
+    const rewrittenRemote = rewriteHtmlSrcdocHead(trickyHtml, { includeShim: true, isRemote: true, allowScripts: true });
+    assert.ok(!rewrittenRemote.includes("http://127.0.0.1:9999/"), "Real author <base href> must be stripped");
+    assert.ok(!rewrittenRemote.includes('target="_self"'), "Real author <base target> must be stripped");
+    assert.ok(rewrittenRemote.includes('<base href="about:srcdoc" />'), "Trusted about:srcdoc base must be injected");
+    assert.ok(rewrittenRemote.includes("default-src 'none'") && rewrittenRemote.includes("connect-src 'none'"), "Remote HTML must inject zero-network default-src 'none' CSP");
+    assert.ok(rewrittenRemote.includes("form-action 'none'"), "HTML must block form submissions via CSP");
+    assert.ok(rewrittenRemote.includes("kept-in-ta") && rewrittenRemote.includes("kept-in-js"), "Fake <base> inside raw-text tags must stay untouched");
+    const rewrittenRemoteDefault = rewriteHtmlSrcdocHead(trickyHtml, { isRemote: true });
+    assert.ok(rewrittenRemoteDefault.includes("script-src 'none'"), "Direct rewriteHtmlSrcdocHead({ isRemote: true }) must default to script-src 'none'");
+
+    // Fail-closed: renderHtmlFile WITHOUT explicit source="local" & allowLocalAssetInlining=true MUST NOT inline sibling files AND MUST default to script-src 'none'!
+    const renderedDefault = renderHtmlFile(remHtml);
+    assert.equal(renderedDefault.inlinedAssets, 0, "Omitting source='local' must fail closed with zero asset inlining");
+    assert.ok(renderedDefault.html.includes("default-src 'none'"), "Omitting source='local' must default to strict remote CSP");
+    assert.ok(renderedDefault.html.includes("script-src 'none'"), "Remote HTML must default to script-src 'none' when inlineScripts is omitted");
+
+    assert.ok(renderedNoInline.html.startsWith("<!doctype html>"), "Injected preamble must never precede DOCTYPE");
+    assert.ok(renderedNoInline.html.includes('<base href="about:srcdoc" />'), "HTML srcdoc must isolate base URI to prevent recursive Sidecar nesting on #anchor links");
+    const renderedInteractiveLocal = renderHtmlFile(remHtml, { source: "local", allowLocalAssetInlining: false, inlineScripts: true });
+    assert.ok(renderedInteractiveLocal.html.includes("scrollIntoView"), "Interactive HTML opaque shim must handle in-page #anchor scrolling");
   });
 
   await test("Office COM PowerShell scripts enforce AutomationSecurity=3 and PID ownership", () => {
@@ -481,7 +642,7 @@ try {
       </head><body><h1>Deck</h1></body></html>`
     );
 
-    const rendered = renderHtmlFile(htmlPath);
+    const rendered = renderHtmlFile(htmlPath, { source: "local", allowLocalAssetInlining: true });
     assert.ok(rendered.html.includes("#123456"), "Same-dir CSS should be inlined");
     assert.ok(!rendered.html.includes("LEAKED"), "Parent-dir CSS traversal must be blocked");
     assert.ok(!rendered.html.includes("SECRET=1"), ".env must never be inlined");
@@ -1089,14 +1250,27 @@ try {
       assert.ok(dt < 200, `open_rich_file_viewer should not block on PowerShell COM probe (took ${dt.toFixed(1)}ms)`);
     });
 
-    await test("MCP tools/list claims accurate extensions (no unsupported .xls), exposes update_plugin, and resources/read works", async () => {
+    await test("MCP tools/list claims accurate extensions (no unsupported .xls), hides open_rich_file_viewer from model, exposes update_plugin, and resources/read works", async () => {
       const tl = await mcp.rpc("tools/list");
       const viewerTool = tl.result.tools.find((t) => t.name === "open_rich_file_viewer");
+      assert.deepEqual(viewerTool._meta.ui.visibility, ["app"], "open_rich_file_viewer must hide from model via visibility: ['app']");
       const exts = viewerTool._meta["com.google.antigravity/ui"].entrypoints[0].extensions;
       assert.ok(exts.includes(".html"));
       assert.ok(exts.includes(".xlsx"));
       assert.ok(!exts.includes(".xls"), ".xls must not be claimed when ExcelJS does not parse BIFF8");
       assert.ok(tl.result.tools.some((t) => t.name === "update_plugin"), "update_plugin MCP tool must be registered");
+
+      // Verify open_rich_file_viewer never mints unverified script-execution trust flags
+      const openOk = await mcp.rpc("tools/call", {
+        name: "open_rich_file_viewer",
+        arguments: { file: { name: "trust.html", resourceUri: "antigravity-file://trust-1" } },
+      });
+      assert.equal("trustedLocal" in openOk.result.structuredContent.file, false, "open_rich_file_viewer must not mint trustedLocal");
+      assert.equal(
+        "trustedLocal" in openOk.result.structuredContent.tabs.find((t) => t.resourceUri === "antigravity-file://trust-1"),
+        false,
+        "session tabs must not carry unverified trustedLocal"
+      );
 
       const rr = await mcp.rpc("resources/read", { uri: "ui://rich-preview/file-viewer.html" });
       assert.equal(rr.result.contents[0].mimeType, "text/html;profile=mcp-app");
@@ -1109,6 +1283,34 @@ try {
         arguments: { path: path.join(wsDir, ".env") },
       });
       assert.equal(bad.result.isError, true);
+
+      const badRemote = await mcp.rpc("tools/call", {
+        name: "preview_file",
+        arguments: { path: "myserver-sz:/home/user/.ssh/id_rsa" },
+      });
+      assert.equal(badRemote.result.isError, true);
+
+      const badRemoteFlag = await mcp.rpc("tools/call", {
+        name: "preview_file",
+        arguments: { path: "/tmp/a.html", sshHost: "-oProxyCommand=calc" },
+      });
+      assert.equal(badRemoteFlag.result.isError, true);
+
+      const badUnlistedHost = await mcp.rpc("tools/call", {
+        name: "preview_file",
+        arguments: { path: "/tmp/a.html", sshHost: "unlisted-evil-host-99999.invalid" },
+      });
+      assert.equal(badUnlistedHost.result.isError, true);
+
+      // Direct local path inside cache/remote_ssh MUST be rejected by local preview branch!
+      const fakeRemoteCacheFile = path.join(dataDir, "cache", "remote_ssh", "data", "deadbeef.html");
+      fs.mkdirSync(path.dirname(fakeRemoteCacheFile), { recursive: true });
+      fs.writeFileSync(fakeRemoteCacheFile, "<h1>remote cached</h1>", "utf8");
+      const badLocalCacheOpen = await mcp.rpc("tools/call", {
+        name: "preview_file",
+        arguments: { path: fakeRemoteCacheFile },
+      });
+      assert.equal(badLocalCacheOpen.result.isError, true, "MCP local preview_file must reject direct SSH cache path");
 
       const good = await mcp.rpc("tools/call", {
         name: "preview_file",

@@ -27,7 +27,7 @@
             id="pathInput"
             type="text"
             class="path-input"
-            placeholder="输入或粘贴本地文件路径（HTML / PPTX / DOCX / XLSX / PDF）后回车..."
+            placeholder="输入本地路径或远程 SSH 路径（如 myserver-sz:~/report.html）后回车..."
             autocomplete="off"
             spellcheck="false"
           />
@@ -169,6 +169,27 @@
               <button type="submit" class="mini-btn">扫描</button>
             </form>
           </div>
+
+          <div id="sshSection" class="drawer-section ssh-section">
+            <div class="section-title-row">
+              <span class="section-title">远程 SSH 服务器</span>
+              <button type="button" id="btnRefreshSshHosts" class="mini-link" title="重新读取 ~/.ssh/config 主机列表">刷新主机</button>
+            </div>
+            <form id="sshBrowseForm" class="ssh-browse-form">
+              <div class="ssh-row">
+                <select id="sshHostSelect" class="ssh-select" title="选择 ~/.ssh/config 中配置的受信任主机">
+                  <option value="">选择 ~/.ssh/config 主机...</option>
+                </select>
+              </div>
+              <div class="ssh-row">
+                <input id="sshPathInput" type="text" class="ssh-input" value="~" placeholder="远端目录或文件路径（如 ~/work）" autocomplete="off" spellcheck="false" />
+                <button type="submit" id="btnSshBrowse" class="mini-btn" title="扫描远端目录中的可预览文件">浏览</button>
+                <button type="button" id="btnSshOpenFile" class="mini-btn" title="直接按文件路径拉取并预览">打开</button>
+              </div>
+            </form>
+            <div id="sshStatusText" class="drawer-empty-note hidden"></div>
+            <div id="sshFileList" class="file-list"></div>
+          </div>
         </div>
 
         <div id="engineFooter" class="drawer-footer">检测渲染引擎中...</div>
@@ -194,7 +215,7 @@
               <label for="filePicker" id="btnEmptyPick" class="primary-btn" role="button" tabindex="0">选择本地文件</label>
               <button type="button" id="btnEmptyDrawer" class="secondary-btn">浏览工作区文件</button>
             </div>
-            <p class="empty-hint">也可以直接将任意文件拖拽到此窗口，或在对话中让 Agent 打开预览</p>
+            <p class="empty-hint">也可以直接拖拽文件到此窗口、在顶部输入远程 SSH 路径（如 <code>myserver-sz:~/report.html</code>），或在对话中让 Agent 打开预览</p>
             <div id="emptyRecentWrap" class="empty-recent hidden">
               <div class="section-title">最近预览</div>
               <div id="emptyRecentList" class="file-list"></div>

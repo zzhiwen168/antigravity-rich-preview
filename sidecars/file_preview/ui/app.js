@@ -1,6 +1,11 @@
 (function () {
 "use strict";
 
+// Defense-in-depth: refuse to initialize Sidecar UI inside an opaque sandboxed preview iframe BEFORE any DOM/event wiring!
+if (window.origin === "null" && window.top !== window) {
+  return;
+}
+
 const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.5.0" };
 
 const els = {
@@ -46,6 +51,14 @@ const els = {
   btnRescan: document.getElementById("btnRescan"),
   addRootForm: document.getElementById("addRootForm"),
   addRootInput: document.getElementById("addRootInput"),
+  btnRefreshSshHosts: document.getElementById("btnRefreshSshHosts"),
+  sshBrowseForm: document.getElementById("sshBrowseForm"),
+  sshHostSelect: document.getElementById("sshHostSelect"),
+  sshPathInput: document.getElementById("sshPathInput"),
+  btnSshBrowse: document.getElementById("btnSshBrowse"),
+  btnSshOpenFile: document.getElementById("btnSshOpenFile"),
+  sshStatusText: document.getElementById("sshStatusText"),
+  sshFileList: document.getElementById("sshFileList"),
   engineFooter: document.getElementById("engineFooter"),
   stage: document.getElementById("stage"),
   emptyState: document.getElementById("emptyState"),
@@ -75,6 +88,7 @@ const appState = {
   tabs: [], // TabSession[]
   activeTabId: null,
   nextTabSeq: 1,
+  nextLoadSeq: 0,
   lastSeenSeq: -1,
   autoReload: true,
   drawerOpen: BOOT.viewMode === "sidebar",
@@ -84,8 +98,76 @@ const appState = {
   workspaceRoots: [],
   workspaceFiles: [],
   recentFiles: [],
+  sshHosts: [],
+  sshActiveHost: "",
+  sshResolvedRoot: "",
+  sshFiles: [],
+  sshHostSeq: 0,
+  sshListSeq: 0,
   capabilities: null,
 };
+
+function isRemotePathString(p) {
+  const s = String(p || "").trim();
+  if (!s) return false;
+  if (/^(?:ssh|sftp):\/\//i.test(s)) return true;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) || /^[A-Za-z]:[\\/]/.test(s)) return false;
+  return /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{1,252}:(?:\/|~\/|~)/.test(s);
+}
+
+function tabMatchKey(pathStr, isRemoteHint = false, canonicalKeyHint = "") {
+  if (canonicalKeyHint) return `ssh:${canonicalKeyHint}`;
+  const raw = String(pathStr || "").trim();
+  if (isRemoteHint || isRemotePathString(raw)) {
+    // Preserve POSIX path & user case; lowercase only the host/scheme portion when possible
+    const sshM = raw.match(/^(?:ssh|sftp):\/\/(?:([^@]+)@)?([^/:]+)(?::(\d+))?(\/.*)$/i);
+    if (sshM) {
+      // Match backend ssh-remote.mjs: distinguish home-relative "/~/" BEFORE decoding "/%7E/" (literal "/~/")!
+      const rawUriPath = sshM[4];
+      const safeDec = (s) => {
+        try {
+          return decodeURIComponent(s);
+        } catch {
+          return s;
+        }
+      };
+      let rp;
+      if (rawUriPath === "/~") rp = "~";
+      else if (rawUriPath.startsWith("/~/")) rp = `~/${safeDec(rawUriPath.slice(3))}`;
+      else rp = safeDec(rawUriPath);
+      return `ssh:${sshM[1] || ""}@${sshM[2].toLowerCase()}:${sshM[3] || ""}|${rp}`;
+    }
+    const scpM = raw.match(/^(?:([^@]+)@)?([^:]+):(\/.*|~\/.*|~)$/);
+    if (scpM) {
+      return `ssh:${scpM[1] || ""}@${scpM[2].toLowerCase()}:|${scpM[3]}`;
+    }
+    return `ssh:${raw}`;
+  }
+  // Local Windows paths are case-insensitive; POSIX paths stay exact
+  const isWinLocal = /^[A-Za-z]:[\\/]/.test(raw) || raw.includes("\\");
+  return isWinLocal ? `local:${raw.toLowerCase()}` : `local:${raw}`;
+}
+
+function tabMatchesTarget(tab, pathStr, isRemoteHint = false, canonicalKeyHint = "") {
+  if (!tab) return false;
+  const targetKey = tabMatchKey(pathStr, isRemoteHint, canonicalKeyHint);
+  if (tabMatchKey(tab.path, tab.isRemote, tab.canonicalKey) === targetKey) return true;
+  if (!canonicalKeyHint && tab.canonicalKey) {
+    if (tabMatchKey(tab.path, tab.isRemote, "") === targetKey) return true;
+  }
+  return false;
+}
+
+function extractDisplayNameFromPath(filePath) {
+  const raw = String(filePath || "").trim();
+  const cleanPart = isRemotePathString(raw) ? raw.replace(/^(?:ssh|sftp):\/\/[^/]+/i, "").replace(/^[^:]+:/, "") : raw;
+  const rawName = cleanPart.split(/[\\/]/).filter(Boolean).pop() || raw;
+  return (
+    rawName
+      .replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "")
+      .replace(/^[0-9a-f]{14}_/i, "") || rawName
+  );
+}
 
 let pdfjsLibPromise = null;
 let globalNoticeTimer = null;
@@ -166,16 +248,17 @@ function openFileContextMenu(event, target) {
   event.stopPropagation();
 
   const filePath = target.path;
-  const fileName = target.name || filePath.split(/[\\/]/).pop() || filePath;
-  const relPath = computeRelativePath(filePath, target.relPath || "");
+  const isRemote = Boolean(target.isRemote || isRemotePathString(filePath));
+  const fileName = target.name || extractDisplayNameFromPath(filePath);
+  const relPath = isRemote ? target.relPath || filePath : computeRelativePath(filePath, target.relPath || "");
   const existingTab =
     (target.tabId && appState.tabs.find((t) => t.id === target.tabId)) ||
-    appState.tabs.find((t) => t.path.toLowerCase() === filePath.toLowerCase()) ||
+    appState.tabs.find((t) => tabMatchesTarget(t, filePath, isRemote, target.canonicalKey || "")) ||
     null;
 
   const menu = els.fileContextMenu;
   menu.innerHTML = `
-    <div class="ctx-header" title="${escapeHtml(filePath)}">${escapeHtml(fileName)}</div>
+    <div class="ctx-header" title="${escapeHtml(filePath)}">${isRemote ? "🌐 " : ""}${escapeHtml(fileName)}</div>
     <button class="ctx-item" data-act="open">
       <span class="ctx-ico">👁</span>
       <span class="ctx-lbl">${existingTab ? "切换到此窗口" : "预览文件"}</span>
@@ -187,24 +270,36 @@ function openFileContextMenu(event, target) {
     <div class="ctx-sep"></div>
     <button class="ctx-item" data-act="copy-path">
       <span class="ctx-ico">📋</span>
-      <span class="ctx-lbl">复制绝对路径</span>
-      <span class="ctx-sub">Copy Path</span>
+      <span class="ctx-lbl">${isRemote ? "复制远程路径" : "复制绝对路径"}</span>
+      <span class="ctx-sub">${isRemote ? "SSH URI" : "Copy Path"}</span>
     </button>
-    <button class="ctx-item" data-act="copy-rel">
+    ${
+      isRemote
+        ? ""
+        : `<button class="ctx-item" data-act="copy-rel">
       <span class="ctx-ico">📄</span>
       <span class="ctx-lbl">复制相对路径</span>
       <span class="ctx-sub">Relative</span>
-    </button>
+    </button>`
+    }
     <button class="ctx-item" data-act="copy-name">
       <span class="ctx-ico">🏷</span>
       <span class="ctx-lbl">复制文件名</span>
     </button>
     <div class="ctx-sep"></div>
-    <button class="ctx-item" data-act="explorer">
+    ${
+      isRemote
+        ? `<button class="ctx-item" data-act="ssh-refresh">
+      <span class="ctx-ico">↻</span>
+      <span class="ctx-lbl">从远端重新拉取</span>
+      <span class="ctx-sub">SSH Sync</span>
+    </button>`
+        : `<button class="ctx-item" data-act="explorer">
       <span class="ctx-ico">📂</span>
       <span class="ctx-lbl">在资源管理器中显示</span>
       <span class="ctx-sub">Explorer</span>
-    </button>
+    </button>`
+    }
     ${
       existingTab
         ? `
@@ -225,15 +320,18 @@ function openFileContextMenu(event, target) {
   menu.querySelectorAll("[data-act]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const act = btn.dataset.act;
+      const canonKey = target.canonicalKey || "";
       closeContextMenu();
       if (act === "open") {
-        openFile(filePath, { mode: "auto" });
+        openFile(filePath, { mode: "auto", canonicalKey: canonKey });
+      } else if (act === "ssh-refresh") {
+        openFile(filePath, { mode: "auto", forceReload: true, forceRefresh: true, canonicalKey: canonKey });
       } else if (act === "split") {
         await applySettings({ layoutMode: "split" }, true);
-        await openFile(filePath, { mode: "auto" });
+        await openFile(filePath, { mode: "auto", canonicalKey: canonKey });
       } else if (act === "copy-path") {
         const ok = await copyTextSafe(filePath);
-        showToast(ok ? `已复制绝对路径：${filePath}` : "复制失败");
+        showToast(ok ? `已复制${isRemote ? "远程" : "绝对"}路径：${filePath}` : "复制失败");
       } else if (act === "copy-rel") {
         const ok = await copyTextSafe(relPath);
         showToast(ok ? `已复制相对路径：${relPath}` : "复制失败");
@@ -391,17 +489,22 @@ function updateHeaderForTab(tab) {
     return;
   }
   const cat = tab.meta?.category || categoryFromExt(tab.ext);
+  const isRemote = Boolean(tab.isRemote || tab.meta?.isRemote);
   els.pathInput.value = tab.path;
   els.fileBadge.textContent = labelForCategory(cat, tab.ext);
   els.fileBadge.dataset.cat = cat;
   els.fileBadge.classList.remove("hidden");
   els.btnCopyActivePath.disabled = false;
-  els.btnOpenExternal.disabled = false;
+  els.btnCopyActivePath.title = isRemote ? "复制远程 SSH 路径" : "复制当前文件绝对路径";
+  els.btnOpenExternal.disabled = isRemote;
+  els.btnOpenExternal.title = isRemote
+    ? "远程 SSH 文件不支持在本地资源管理器中定位"
+    : "在资源管理器中显示 (Show in Explorer)";
 }
 
 function renderEngineFooter(caps) {
   if (!caps) return;
-  const parts = ["HTML", "docx-preview", "ExcelJS", "CSV极速", "PDF.js"];
+  const parts = ["HTML", "docx-preview", "ExcelJS", "CSV极速", "PDF.js", "SSH远程"];
   if (caps.powerpointCom) parts.push("PowerPoint COM");
   if (caps.wordCom) parts.push("Word COM");
   if (caps.libreOfficePath) parts.push("LibreOffice");
@@ -479,8 +582,8 @@ async function applySettings(partial, persist = true) {
 
 function createTabSession(filePath, mode = "auto") {
   const id = `tab_${appState.nextTabSeq++}`;
-  const rawName = filePath.split(/[\\/]/).pop() || filePath;
-  const cleanName = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
+  const isRemote = isRemotePathString(filePath);
+  const cleanName = extractDisplayNameFromPath(filePath);
   const dotIdx = cleanName.lastIndexOf(".");
   const ext = dotIdx >= 0 ? cleanName.slice(dotIdx).toLowerCase() : "";
   const isDelimited = ext === ".csv" || ext === ".tsv";
@@ -520,8 +623,10 @@ function createTabSession(filePath, mode = "auto") {
   const tab = {
     id,
     path: filePath,
+    canonicalKey: "",
     name: cleanName,
     ext,
+    isRemote,
     mode,
     mtimeMs: 0,
     meta: null,
@@ -529,6 +634,8 @@ function createTabSession(filePath, mode = "auto") {
     pinned: false,
     lastUsedAt: Date.now(),
     loadGen: 0,
+    lastReqSeq: 0,
+    lastCommittedReqSeq: 0,
     cleanup: null,
     paneEl,
     headerEl,
@@ -538,7 +645,9 @@ function createTabSession(filePath, mode = "auto") {
     loadingEl,
     state: {
       htmlViewMode: "fill",
-      htmlAllowScripts: true,
+      // Remote SSH HTML defaults to scriptless zero-network sandbox (per-document 1-click opt-in JS toggle in toolbar)
+      htmlAllowScripts: !isRemote,
+      remoteJsOptInKey: null,
       pptSlideIdx: 0,
       pptZoom: "fit",
       pptShowThumbs: BOOT.viewMode === "sidebar",
@@ -570,14 +679,17 @@ function createTabSession(filePath, mode = "auto") {
 
 function renderPaneHeader(tab) {
   const cat = tab.meta?.category || categoryFromExt(tab.ext);
+  const isRemote = Boolean(tab.isRemote || tab.meta?.isRemote);
+  const remoteHost = tab.meta?.remote?.host || "";
   tab.headerEl.innerHTML = `
     <div class="pane-header-left">
       <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, tab.ext))}</span>
+      ${isRemote ? `<span class="ssh-tag" title="远程 SSH 文件${remoteHost ? ` (${escapeHtml(remoteHost)})` : ""}">SSH${remoteHost ? `·${escapeHtml(remoteHost)}` : ""}</span>` : ""}
       <span class="pane-header-title" title="${escapeHtml(tab.path)}">${escapeHtml(tab.name)}</span>
     </div>
     <div class="pane-header-actions">
       <button class="tab-pin-btn ${tab.pinned ? "pinned" : ""}" data-role="pane-pin" title="${tab.pinned ? "取消固定" : "固定窗口（不被自动淘汰）"}">📌</button>
-      <button class="tab-close-btn" data-role="pane-refresh" title="刷新此窗口">↻</button>
+      <button class="tab-close-btn" data-role="pane-refresh" title="${isRemote ? "从远端服务器重新拉取并刷新" : "刷新此窗口"}">↻</button>
       <button class="tab-close-btn" data-role="pane-close" title="关闭此窗口">✕</button>
     </div>
   `;
@@ -587,14 +699,14 @@ function renderPaneHeader(tab) {
   });
   tab.headerEl.querySelector("[data-role='pane-refresh']")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    loadTabContent(tab, { mode: tab.mode });
+    loadTabContent(tab, { mode: tab.mode, forceRefresh: isRemote });
   });
   tab.headerEl.querySelector("[data-role='pane-close']")?.addEventListener("click", (e) => {
     e.stopPropagation();
     closeTab(tab.id);
   });
   tab.headerEl.oncontextmenu = (e) => {
-    openFileContextMenu(e, { path: tab.path, name: tab.name, tabId: tab.id });
+    openFileContextMenu(e, { path: tab.path, name: tab.name, tabId: tab.id, isRemote });
   };
 }
 
@@ -650,6 +762,7 @@ function setPaneNotice(tab, text) {
 function showPaneError(tab, msg) {
   clearPaneViewer(tab);
   tab.toolbarEl.classList.add("hidden");
+  const isRemote = Boolean(tab.isRemote || isRemotePathString(tab.path));
   tab.mountEl.innerHTML = `
     <div class="pane-error">
       <div class="error-card">
@@ -657,16 +770,24 @@ function showPaneError(tab, msg) {
         <pre class="error-msg">${escapeHtml(msg || "未知错误")}</pre>
         <div class="error-actions">
           <button class="primary-btn" data-role="retry">重试</button>
-          <button class="secondary-btn" data-role="reveal">在文件管理器中定位</button>
+          ${
+            isRemote
+              ? `<button class="secondary-btn" data-role="copy-remote">复制远程路径</button>`
+              : `<button class="secondary-btn" data-role="reveal">在文件管理器中定位</button>`
+          }
         </div>
       </div>
     </div>
   `;
   tab.mountEl.querySelector("[data-role='retry']")?.addEventListener("click", () => {
-    loadTabContent(tab, { mode: tab.mode });
+    loadTabContent(tab, { mode: tab.mode, forceRefresh: isRemote });
   });
   tab.mountEl.querySelector("[data-role='reveal']")?.addEventListener("click", () => {
-    apiPost("/api/open-external", { path: tab.path });
+    void revealInExplorer(tab.path);
+  });
+  tab.mountEl.querySelector("[data-role='copy-remote']")?.addEventListener("click", async () => {
+    const ok = await copyTextSafe(tab.path);
+    showToast(ok ? `已复制远程路径：${tab.path}` : "复制失败");
   });
 }
 
@@ -773,11 +894,13 @@ function renderTabBar() {
   els.tabList.innerHTML = "";
   for (const tab of appState.tabs) {
     const cat = tab.meta?.category || categoryFromExt(tab.ext);
+    const isRemote = Boolean(tab.isRemote || tab.meta?.isRemote);
     const item = document.createElement("div");
     item.className = "tab-item" + (tab.id === appState.activeTabId ? " active" : "");
     item.title = tab.path;
     item.innerHTML = `
       <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, tab.ext))}</span>
+      ${isRemote ? `<span class="ssh-tag">SSH</span>` : ""}
       <span class="tab-item-name">${escapeHtml(tab.name)}</span>
       <button class="tab-pin-btn ${tab.pinned ? "pinned" : ""}" data-role="pin" title="${tab.pinned ? "取消固定" : "固定此窗口"}">📌</button>
       <button class="tab-close-btn" data-role="close" title="关闭">✕</button>
@@ -796,7 +919,7 @@ function renderTabBar() {
       activateTab(tab.id);
     });
     item.addEventListener("contextmenu", (e) => {
-      openFileContextMenu(e, { path: tab.path, name: tab.name, tabId: tab.id });
+      openFileContextMenu(e, { path: tab.path, name: tab.name, tabId: tab.id, isRemote });
     });
     els.tabList.appendChild(item);
   }
@@ -808,26 +931,35 @@ function renderTabBar() {
 // =========================================================================
 
 function buildFileItemButton(item, subtitle) {
+  const itemPath = item.path || item.displayUri || "";
   const cat = item.category || categoryFromExt(item.ext);
+  const isRemote = Boolean(item.isRemote || item.remote || isRemotePathString(itemPath));
+  const itemCanon = item.canonicalKey || item.remote?.canonicalKey || "";
   const activeTab = getActiveTab();
-  const isOpen = appState.tabs.some((t) => t.path.toLowerCase() === item.path.toLowerCase());
+  const isOpen = appState.tabs.some((t) => tabMatchesTarget(t, itemPath, isRemote, itemCanon));
   const row = document.createElement("div");
   row.className = "file-item";
   row.setAttribute("role", "button");
   row.tabIndex = 0;
-  if (activeTab && item.path.toLowerCase() === activeTab.path.toLowerCase()) {
+  if (activeTab && tabMatchesTarget(activeTab, itemPath, isRemote, itemCanon)) {
     row.classList.add("active");
   }
-  row.title = `${item.path}\n（右键：复制路径 / 在资源管理器中显示 / 分屏打开）`;
+  row.title = isRemote
+    ? `${itemPath}\n（右键：复制远程路径 / 重新拉取 / 分屏打开）`
+    : `${itemPath}\n（右键：复制路径 / 在资源管理器中显示 / 分屏打开）`;
   row.innerHTML = `
     <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, item.ext))}</span>
     <span class="file-item-meta">
-      <span class="file-item-name">${isOpen ? "● " : ""}${escapeHtml(item.name)}</span>
-      <span class="file-item-sub">${escapeHtml(subtitle || item.path)}</span>
+      <span class="file-item-name">${isRemote ? `<span class="ssh-tag">SSH</span> ` : ""}${isOpen ? "● " : ""}${escapeHtml(item.name)}</span>
+      <span class="file-item-sub">${escapeHtml(subtitle || itemPath)}</span>
     </span>
     <span class="file-item-actions">
-      <button type="button" class="file-act-btn" data-act="copy" title="复制绝对路径">📋</button>
-      <button type="button" class="file-act-btn" data-act="explorer" title="在资源管理器中显示">📂</button>
+      <button type="button" class="file-act-btn" data-act="copy" title="${isRemote ? "复制远程路径" : "复制绝对路径"}">📋</button>
+      ${
+        isRemote
+          ? `<button type="button" class="file-act-btn" data-act="ssh-refresh" title="从远端重新拉取">↻</button>`
+          : `<button type="button" class="file-act-btn" data-act="explorer" title="在资源管理器中显示">📂</button>`
+      }
     </span>
   `;
   row.addEventListener("click", async (e) => {
@@ -835,27 +967,37 @@ function buildFileItemButton(item, subtitle) {
     if (actBtn) {
       e.stopPropagation();
       if (actBtn.dataset.act === "copy") {
-        const ok = await copyTextSafe(item.path);
-        showToast(ok ? `已复制绝对路径：${item.path}` : "复制失败");
+        const ok = await copyTextSafe(itemPath);
+        showToast(ok ? `已复制${isRemote ? "远程" : "绝对"}路径：${itemPath}` : "复制失败");
       } else if (actBtn.dataset.act === "explorer") {
-        await revealInExplorer(item.path);
+        await revealInExplorer(itemPath);
+      } else if (actBtn.dataset.act === "ssh-refresh") {
+        openFile(itemPath, {
+          mode: "auto",
+          forceReload: true,
+          forceRefresh: true,
+          explicitUserPath: true,
+          canonicalKey: itemCanon,
+        });
       }
       return;
     }
-    openFile(item.path, { mode: "auto" });
+    openFile(itemPath, { mode: "auto", explicitUserPath: isRemote, canonicalKey: itemCanon });
     if (window.innerWidth <= 760) setDrawerOpen(false);
   });
   row.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      openFile(item.path, { mode: "auto" });
+      openFile(itemPath, { mode: "auto", explicitUserPath: isRemote, canonicalKey: itemCanon });
     }
   });
   row.addEventListener("contextmenu", (e) => {
     openFileContextMenu(e, {
-      path: item.path,
+      path: itemPath,
       name: item.name,
       relPath: item.relPath || "",
+      canonicalKey: item.canonicalKey || item.remote?.canonicalKey || "",
+      isRemote,
     });
   });
   return row;
@@ -914,6 +1056,164 @@ function renderFileLists() {
       const sub = `${f.relPath || f.path} · ${formatBytes(f.size)}`;
       els.workspaceList.appendChild(buildFileItemButton(f, sub));
     }
+  }
+
+  renderSshFileList();
+}
+
+function renderSshFileList() {
+  if (!els.sshFileList) return;
+  const q = appState.filterQuery.trim().toLowerCase();
+  const cat = appState.filterCat;
+  els.sshFileList.innerHTML = "";
+  if (!appState.sshFiles || appState.sshFiles.length === 0) return;
+
+  const filtered = appState.sshFiles.filter((f) => {
+    if (cat !== "all" && f.category !== cat) return false;
+    if (q && !f.name.toLowerCase().includes(q) && !(f.relPath || "").toLowerCase().includes(q)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    const note = document.createElement("div");
+    note.className = "drawer-empty-note";
+    note.textContent = "该筛选条件下远端目录暂无匹配文件。";
+    els.sshFileList.appendChild(note);
+    return;
+  }
+
+  for (const f of filtered.slice(0, 150)) {
+    const sub = `${f.relPath || f.remotePath}${f.size ? ` · ${formatBytes(f.size)}` : ""}`;
+    els.sshFileList.appendChild(buildFileItemButton(f, sub));
+  }
+}
+
+function resetSshDrawerResults(statusMsg = "") {
+  appState.sshListSeq++;
+  appState.sshFiles = [];
+  appState.sshResolvedRoot = "";
+  renderSshFileList();
+  if (els.btnSshBrowse) els.btnSshBrowse.disabled = false;
+  if (els.sshStatusText) {
+    if (statusMsg) {
+      els.sshStatusText.textContent = statusMsg;
+      els.sshStatusText.classList.remove("hidden");
+    } else {
+      els.sshStatusText.textContent = "";
+      els.sshStatusText.classList.add("hidden");
+    }
+  }
+}
+
+async function refreshSshHosts() {
+  if (!els.sshHostSelect) return;
+  const seq = ++appState.sshHostSeq;
+  try {
+    const res = await apiGet("/api/ssh/hosts");
+    if (seq !== appState.sshHostSeq || !res.ok) return;
+    // Capture current user selection AFTER async response arrives so in-flight user changes are preserved!
+    const currentSelect = els.sshHostSelect.value || appState.sshActiveHost;
+    appState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
+    els.sshHostSelect.innerHTML = "";
+    if (appState.sshHosts.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "未在 ~/.ssh/config 检测到主机";
+      els.sshHostSelect.appendChild(opt);
+      const changed = appState.sshActiveHost !== "";
+      appState.sshActiveHost = "";
+      if (changed) resetSshDrawerResults();
+      return;
+    }
+    for (const h of appState.sshHosts) {
+      const opt = document.createElement("option");
+      opt.value = h.alias;
+      opt.textContent = h.hostName ? `${h.alias} (${h.hostName})` : h.alias;
+      els.sshHostSelect.appendChild(opt);
+    }
+    if (currentSelect && appState.sshHosts.some((h) => h.alias === currentSelect)) {
+      els.sshHostSelect.value = currentSelect;
+    } else {
+      els.sshHostSelect.value = appState.sshHosts[0].alias;
+    }
+    const nextHost = els.sshHostSelect.value;
+    const hostChanged = appState.sshActiveHost && appState.sshActiveHost !== nextHost;
+    appState.sshActiveHost = nextHost;
+    if (hostChanged) {
+      resetSshDrawerResults();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function resolveSshDrawerTarget() {
+  const host = (els.sshHostSelect?.value || "").trim();
+  const rawPath = (els.sshPathInput?.value || "~").trim() || "~";
+  return { host, rawPath, isFullRemote: isRemotePathString(rawPath) };
+}
+
+function openSshFileDirect() {
+  if (!els.sshStatusText) return;
+  const { host, rawPath, isFullRemote } = resolveSshDrawerTarget();
+  if (!host && !isFullRemote) {
+    els.sshStatusText.textContent = "请先在 ~/.ssh/config 配置主机别名后点击「刷新主机」。";
+    els.sshStatusText.classList.remove("hidden");
+    return;
+  }
+  const targetUri = isFullRemote ? rawPath : `${host}:${rawPath}`;
+  openFile(targetUri, { mode: "auto" });
+  if (window.innerWidth <= 760) setDrawerOpen(false);
+}
+
+async function browseSshRemote() {
+  if (!els.sshStatusText || !els.sshPathInput) return;
+  const { host, rawPath, isFullRemote } = resolveSshDrawerTarget();
+  if (!host && !isFullRemote) {
+    els.sshStatusText.textContent = "请先在 ~/.ssh/config 配置主机别名后点击「刷新主机」。";
+    els.sshStatusText.classList.remove("hidden");
+    return;
+  }
+
+  const seq = ++appState.sshListSeq;
+  const reqTargetKey = `${host}|${rawPath}`;
+  const isCurrentTarget = () => {
+    if (seq !== appState.sshListSeq) return false;
+    const cur = resolveSshDrawerTarget();
+    return `${cur.host}|${cur.rawPath}` === reqTargetKey;
+  };
+  els.btnSshBrowse.disabled = true;
+  els.sshStatusText.textContent = `正在连接 ${host || "远端服务器"} 扫描目录...`;
+  els.sshStatusText.classList.remove("hidden");
+  try {
+    const res = await apiPost("/api/ssh/list", {
+      ...(isFullRemote ? { path: rawPath } : { host, path: rawPath }),
+      includeAll: appState.showAllFiles,
+    });
+    if (!isCurrentTarget()) return;
+    if (!res.ok) {
+      appState.sshFiles = [];
+      renderSshFileList();
+      els.sshStatusText.textContent = res.error || "连接远端失败";
+      return;
+    }
+    appState.sshActiveHost = res.host || host;
+    appState.sshResolvedRoot = res.resolvedRoot || rawPath;
+    appState.sshFiles = Array.isArray(res.files) ? res.files : [];
+    renderSshFileList();
+    els.sshStatusText.textContent =
+      appState.sshFiles.length > 0
+        ? `${appState.sshActiveHost}:${appState.sshResolvedRoot}（找到 ${appState.sshFiles.length} 个文件${res.truncated ? "，已截断" : ""}）`
+        : `${appState.sshActiveHost}:${appState.sshResolvedRoot}（暂无可预览文件，可点击上方「全部文件」）`;
+  } catch (err) {
+    if (!isCurrentTarget()) return;
+    appState.sshFiles = [];
+    renderSshFileList();
+    els.sshStatusText.textContent = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (seq === appState.sshListSeq) els.btnSshBrowse.disabled = false;
   }
 }
 
@@ -989,14 +1289,20 @@ async function ensurePdfJs() {
 // Main Multi-Tab File Opener & Dispatcher
 // =========================================================================
 
+function remoteHtmlDocKey(pathStr, canonicalKey = "") {
+  const c = String(canonicalKey || "").trim();
+  const p = String(pathStr || "").trim();
+  return c ? `canon:${c}` : p ? `path:${p}` : "";
+}
+
 async function openFile(filePath, opts = {}) {
   const target = (filePath || "").trim();
   if (!target) return false;
-
-  const existing = appState.tabs.find((t) => t.path.toLowerCase() === target.toLowerCase());
+  const isTargetRemote = isRemotePathString(target);
+  const existing = appState.tabs.find((t) => tabMatchesTarget(t, target, isTargetRemote, opts.canonicalKey || ""));
   if (existing) {
     activateTab(existing.id);
-    if (opts.forceReload || (opts.mode && opts.mode !== existing.mode)) {
+    if (opts.forceReload || opts.forceRefresh || (opts.mode && opts.mode !== existing.mode)) {
       return loadTabContent(existing, opts);
     }
     if (existing.lastLoadPromise) {
@@ -1020,7 +1326,11 @@ async function openFile(filePath, opts = {}) {
 
 async function loadTabContent(tab, opts = {}) {
   const myGen = ++tab.loadGen;
+  const reqSeq = ++appState.nextLoadSeq;
+  tab.lastReqSeq = reqSeq;
   tab.lastLoadOk = false;
+  let targetTab = tab;
+  let renderGen = myGen;
   const run = (async () => {
     const mode = opts.mode || tab.mode || "auto";
     const isRefresh = Boolean(tab.data);
@@ -1032,7 +1342,13 @@ async function loadTabContent(tab, opts = {}) {
       setPaneLoading(
         tab,
         true,
-        isHeavyOffice ? "正在渲染 Office 文档（首次转换会自动缓存）..." : "正在加载预览..."
+        tab.isRemote
+          ? opts.forceRefresh
+            ? "正在通过 SSH 从远端重新拉取最新文件..."
+            : "正在通过 SSH 拉取远端文件并本地渲染..."
+          : isHeavyOffice
+          ? "正在渲染 Office 文档（首次转换会自动缓存）..."
+          : "正在加载预览..."
       );
     }
 
@@ -1040,6 +1356,7 @@ async function loadTabContent(tab, opts = {}) {
       const res = await apiPost("/api/preview", {
         path: tab.path,
         mode,
+        forceRefresh: Boolean(opts.forceRefresh),
         sheet: opts.sheet ?? tab.state.excelSheet ?? undefined,
         page: opts.page ?? tab.state.excelPage ?? 0,
         pageSize: opts.pageSize ?? tab.state.excelPageSize ?? 50,
@@ -1048,12 +1365,18 @@ async function loadTabContent(tab, opts = {}) {
         sortCol: opts.sortCol ?? tab.state.excelSortCol,
         sortDir: opts.sortDir ?? tab.state.excelSortDir,
         delimiter: opts.delimiter ?? tab.state.excelDelimiter,
-        inlineScripts: tab.state.htmlAllowScripts,
+        inlineScripts: tab.isRemote
+          ? Boolean(
+              tab.state.htmlAllowScripts &&
+                remoteHtmlDocKey(tab.path, tab.canonicalKey) &&
+                tab.state.remoteJsOptInKey === remoteHtmlDocKey(tab.path, tab.canonicalKey)
+            )
+          : Boolean(tab.state.htmlAllowScripts),
         explicitUserPath: Boolean(opts.explicitUserPath),
         recordRecent: opts.silent ? false : true,
       });
 
-      if (myGen !== tab.loadGen) return false;
+      if (myGen !== tab.loadGen || !appState.tabs.includes(tab)) return false;
 
       if (!res.ok) {
         setPaneLoading(tab, false);
@@ -1061,35 +1384,93 @@ async function loadTabContent(tab, opts = {}) {
         return false;
       }
 
-      tab.path = res.meta.path;
-      tab.name = res.meta.name;
-      tab.ext = res.meta.ext;
-      tab.mode = mode;
-      tab.mtimeMs = res.meta.mtimeMs;
-      tab.meta = res.meta;
-      tab.data = res.data;
+      const resolvedIsRemote = Boolean(res.meta.isRemote || isRemotePathString(res.meta.path));
+      const resolvedCanonKey = res.meta.remote?.canonicalKey || "";
+      const canonKey = tabMatchKey(res.meta.path, resolvedIsRemote, resolvedCanonKey);
+
+      // Deterministic canonical deduplication with cross-tab latest-request arbitration:
+      const owner = appState.tabs.find(
+        (t) => t.id !== tab.id && tabMatchKey(t.path, t.isRemote, t.canonicalKey) === canonKey
+      );
+      if (owner) {
+        const aliasWasActive = appState.activeTabId === tab.id;
+        const aliasIdx = appState.tabs.indexOf(tab);
+        if (aliasIdx >= 0) appState.tabs.splice(aliasIdx, 1);
+        if (tab.pinned) owner.pinned = true;
+        destroyTab(tab);
+        if (aliasWasActive) appState.activeTabId = owner.id;
+        enforceTabQuota(owner.id);
+        updateStageVisibility();
+        // If the stable owner already has a NEWER request committed or in flight, never overwrite it!
+        if (owner.lastCommittedReqSeq > reqSeq || owner.lastReqSeq > reqSeq) {
+          renderTabBar();
+          if (appState.activeTabId === owner.id) updateHeaderForTab(owner);
+          if (owner.lastLoadPromise && owner.lastLoadPromise !== run) {
+            return await owner.lastLoadPromise;
+          }
+          return Boolean(owner.lastLoadOk);
+        }
+        targetTab = owner;
+        renderGen = ++owner.loadGen;
+        owner.lastReqSeq = reqSeq;
+        owner.lastLoadOk = false;
+        owner.lastLoadPromise = run;
+      }
+
+      if (targetTab.lastCommittedReqSeq > reqSeq) {
+        return false;
+      }
+      targetTab.lastCommittedReqSeq = reqSeq;
+      const prevRemoteDocKey = remoteHtmlDocKey(targetTab.path, targetTab.canonicalKey);
+      const nextRemoteDocKey = remoteHtmlDocKey(res.meta.path, resolvedCanonKey);
+      targetTab.path = res.meta.path;
+      targetTab.canonicalKey = resolvedCanonKey;
+      targetTab.name = res.meta.name;
+      targetTab.ext = res.meta.ext;
+      if (
+        (!targetTab.isRemote && resolvedIsRemote) ||
+        (resolvedIsRemote && prevRemoteDocKey && nextRemoteDocKey && prevRemoteDocKey !== nextRemoteDocKey)
+      ) {
+        // Newly resolved or switched remote HTML never inherits local or prior-document script opt-in
+        targetTab.state.htmlAllowScripts = false;
+        targetTab.state.remoteJsOptInKey = null;
+      }
+      targetTab.isRemote = resolvedIsRemote;
+      targetTab.mode = mode;
+      targetTab.mtimeMs = res.meta.mtimeMs;
+      targetTab.meta = res.meta;
+      targetTab.data = res.data;
 
       if (res.meta.capabilities) {
         appState.capabilities = res.meta.capabilities;
         renderEngineFooter(res.meta.capabilities);
       }
 
-      renderPaneHeader(tab);
+      renderPaneHeader(targetTab);
       renderTabBar();
-      if (appState.activeTabId === tab.id) updateHeaderForTab(tab);
-      setPaneNotice(tab, res.data.fallbackNotice || "");
+      if (appState.activeTabId === targetTab.id) updateHeaderForTab(targetTab);
+      const remoteJsActive = Boolean(
+        targetTab.state.htmlAllowScripts &&
+          nextRemoteDocKey &&
+          targetTab.state.remoteJsOptInKey === nextRemoteDocKey
+      );
+      const remoteStaticHint =
+        resolvedIsRemote && res.data.kind === "html" && !remoteJsActive
+          ? "远程 SSH HTML 默认处于零脚本安全沙箱（禁用脚本、外链与外部子资源）；若页面可信并需交互，点击右上角「JS: 关」可在异源隔离沙箱中启用脚本（禁止同源/表单/弹窗/子资源请求，但脚本仍可能触发框架内跳转，请仅对可信页面启用）。"
+          : "";
+      setPaneNotice(targetTab, res.data.fallbackNotice || remoteStaticHint);
 
-      const rendered = await renderTabContent(tab, isRefresh, myGen);
-      if (myGen !== tab.loadGen) return false;
-      setPaneLoading(tab, false);
+      const rendered = await renderTabContent(targetTab, isRefresh && targetTab === tab, renderGen);
+      if (renderGen !== targetTab.loadGen || !appState.tabs.includes(targetTab)) return false;
+      setPaneLoading(targetTab, false);
       if (rendered === false) return false;
-      tab.lastLoadOk = true;
+      targetTab.lastLoadOk = true;
       if (!opts.silent) refreshFileLists();
       return true;
     } catch (err) {
-      if (myGen !== tab.loadGen) return false;
-      setPaneLoading(tab, false);
-      showPaneError(tab, err instanceof Error ? err.message : String(err));
+      if (renderGen !== targetTab.loadGen || !appState.tabs.includes(targetTab)) return false;
+      setPaneLoading(targetTab, false);
+      showPaneError(targetTab, err instanceof Error ? err.message : String(err));
       return false;
     }
   })();
@@ -1097,6 +1478,7 @@ async function loadTabContent(tab, opts = {}) {
   tab.lastLoadPromise = run;
   return run.finally(() => {
     if (tab.lastLoadPromise === run) tab.lastLoadPromise = null;
+    if (targetTab && targetTab.lastLoadPromise === run) targetTab.lastLoadPromise = null;
   });
 }
 
@@ -1139,9 +1521,97 @@ async function renderTabContent(tab, isRefresh = false, myGen = tab.loadGen) {
 // 1. HTML Viewer (Opaque-Origin Sandbox per Pane)
 // =========================================================================
 
+// Real browser HTML5 DOMParser + DOMPurify + inert <template> sanitizer for default scriptless remote SSH HTML:
+// Zero reliance on regex/comment scanning — removes all scripts/meta/base/forms/frames and neutralizes all external href & xlink:href!
+function sanitizeRemoteStaticCss(cssText) {
+  if (!cssText) return "";
+  return String(cssText)
+    .replace(/<\/style/gi, "<\\/style")
+    .replace(/@import\b[^;]+;?/gi, "")
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/behavior\s*:[^;]+;?/gi, "")
+    .replace(/-moz-binding\s*:[^;]+;?/gi, "")
+    .replace(/url\s*\(\s*['"]?\s*(?:https?:|\/\/|javascript:)[^)]*\)/gi, "none");
+}
+
+function buildSafeRemoteStaticHtmlDoc(rawHtml) {
+  // Single-pass inert sanitization via DOMPurify (WHOLE_DOCUMENT + RETURN_DOM, ZERO raw pre-sanitization DOMParser!)
+  const cleanRoot = window.DOMPurify.sanitize(String(rawHtml || ""), {
+    WHOLE_DOCUMENT: true,
+    RETURN_DOM: true,
+    ADD_TAGS: ["style"],
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
+    FORBID_ATTR: [
+      "onerror",
+      "onload",
+      "onclick",
+      "onmouseover",
+      "onmouseenter",
+      "onfocus",
+      "onblur",
+      "onchange",
+      "onsubmit",
+      "formaction",
+      "srcdoc",
+    ],
+    ALLOWED_URI_REGEXP: /^(?:#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+  });
+  let combinedCss = "";
+  cleanRoot.querySelectorAll("style").forEach((st) => {
+    combinedCss += `\n${sanitizeRemoteStaticCss(st.textContent || "")}\n`;
+    st.remove();
+  });
+  const bodyEl = cleanRoot.querySelector("body") || cleanRoot;
+  const XLINK_NS = "http://www.w3.org/1999/xlink";
+  bodyEl.querySelectorAll("a, area").forEach((a) => {
+    const href = (a.getAttribute("href") || a.getAttributeNS(XLINK_NS, "href") || a.getAttribute("xlink:href") || "").trim();
+    if (!href) return;
+    if (href.startsWith("#")) {
+      a.removeAttribute("target");
+    } else {
+      a.removeAttribute("href");
+      a.removeAttribute("xlink:href");
+      a.removeAttributeNS(XLINK_NS, "href");
+      a.removeAttribute("target");
+      a.setAttribute("data-blocked-url", href);
+      a.setAttribute("title", "远程安全静态模式已禁用外链跳转");
+    }
+  });
+  const safeStyle = combinedCss.replace(/<\/style/gi, "<\\/style");
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <base href="about:srcdoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri about:; form-action 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';" />
+  <style>
+    html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
+    img, svg, video { max-width: 100%; }
+    ${safeStyle}
+  </style>
+</head>
+<body>${bodyEl.innerHTML}</body>
+</html>`;
+}
+
 function renderHtmlViewer(tab, data, meta, isRefresh) {
   clearPaneViewer(tab);
   const st = tab.state;
+
+  // Bind strictly to authoritative backend classification (`data.isRemote`):
+  // - Missing or conflicting classification fails closed to scriptless static sanitization AND disables JS toggle!
+  // - Explicit remote HTML requires per-document user opt-in (`st.remoteJsOptInKey === docOptInKey`), never inherited!
+  const backendIsRemote = typeof data.isRemote === "boolean" ? data.isRemote : null;
+  const metaIsRemote = Boolean(tab.isRemote || meta.isRemote);
+  const hasClassificationConflict = backendIsRemote === null || backendIsRemote !== metaIsRemote;
+  const isRemoteHtml = hasClassificationConflict || backendIsRemote === true;
+  const docOptInKey = remoteHtmlDocKey(meta.path || tab.path, meta.remote?.canonicalKey || tab.canonicalKey);
+  const effectiveAllowScripts = hasClassificationConflict
+    ? false
+    : isRemoteHtml
+    ? Boolean(st.htmlAllowScripts && docOptInKey && st.remoteJsOptInKey === docOptInKey)
+    : Boolean(st.htmlAllowScripts);
 
   if (!isRefresh) {
     const stageW = tab.mountEl.clientWidth || els.stage.clientWidth || 500;
@@ -1151,6 +1621,9 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   const updateToolbar = () => {
     const m = st.htmlViewMode;
     tab.toolbarEl.classList.remove("hidden");
+    const jsToggleHtml = hasClassificationConflict
+      ? `<span class="tb-label" title="来源分类不一致，已锁定零脚本安全沙箱">JS: 锁定关</span>`
+      : `<button class="tb-btn ${effectiveAllowScripts ? "active" : ""}" data-role="js-toggle" title="切换隔离沙箱内是否允许执行页面脚本">JS: ${effectiveAllowScripts ? "开" : "关"}</button>`;
     tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
         <button class="tb-btn ${m === "fill" ? "active" : ""}" data-hm="fill">自适应</button>
@@ -1161,7 +1634,7 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
-        <button class="tb-btn ${st.htmlAllowScripts ? "active" : ""}" data-role="js-toggle" title="切换隔离沙箱内是否允许执行页面脚本">JS: ${st.htmlAllowScripts ? "开" : "关"}</button>
+        ${jsToggleHtml}
         <span class="tb-label">${
           data.inlinedAssets > 0 ? `内联 ${data.inlinedAssets} 资源` : formatBytes(meta.size)
         }</span>
@@ -1176,9 +1649,16 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
       });
     });
     tab.toolbarEl.querySelector("[data-role='js-toggle']")?.addEventListener("click", () => {
-      st.htmlAllowScripts = !st.htmlAllowScripts;
+      if (hasClassificationConflict) return;
+      const nextAllow = !effectiveAllowScripts;
+      st.htmlAllowScripts = nextAllow;
+      if (isRemoteHtml) {
+        st.remoteJsOptInKey = nextAllow && docOptInKey ? docOptInKey : null;
+      } else {
+        st.remoteJsOptInKey = null;
+      }
       // Immediately tear down any running interactive iframe BEFORE waiting for backend response!
-      if (!st.htmlAllowScripts) {
+      if (!nextAllow) {
         if (tab.data && tab.meta) {
           renderHtmlViewer(tab, tab.data, tab.meta, true);
         } else {
@@ -1211,13 +1691,38 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
 
   const iframe = document.createElement("iframe");
   iframe.className = "html-iframe";
-  // Security hardening: NEVER combine allow-scripts with allow-same-origin
+  // Security hardening: NEVER combine allow-scripts with allow-same-origin, allow-top-navigation, allow-forms, or allow-popups-to-escape-sandbox.
+  // Remote or classification-conflicted HTML defaults to sandbox="" + single-pass DOMPurify (neutralizing all external links & scripts);
+  // on explicit per-document JS opt-in it uses minimal sandbox="allow-scripts" (no forms/popups/modals/downloads).
   iframe.setAttribute(
     "sandbox",
-    st.htmlAllowScripts ? "allow-scripts allow-forms allow-downloads" : ""
+    !effectiveAllowScripts
+      ? ""
+      : isRemoteHtml
+      ? "allow-scripts"
+      : "allow-scripts allow-popups allow-modals allow-downloads"
   );
-  iframe.setAttribute("allowfullscreen", "true");
-  iframe.srcdoc = data.html;
+  if (!isRemoteHtml) {
+    iframe.setAttribute("allow", "fullscreen");
+    iframe.setAttribute("allowfullscreen", "true");
+    iframe.addEventListener("load", () => {
+      try {
+        iframe.focus();
+      } catch {
+        // ignore
+      }
+    });
+  }
+  iframe.setAttribute("referrerpolicy", "no-referrer");
+  if (isRemoteHtml && !effectiveAllowScripts) {
+    if (typeof window.DOMPurify?.sanitize !== "function") {
+      showPaneError(tab, "安全静态消毒引擎（DOMPurify）未就绪，已拒绝渲染远程 HTML。");
+      return;
+    }
+    iframe.srcdoc = buildSafeRemoteStaticHtmlDoc(data.html || "");
+  } else {
+    iframe.srcdoc = data.html;
+  }
 
   host.appendChild(iframe);
   wrap.appendChild(host);
@@ -1337,7 +1842,11 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
   async function fetchSlideImg(index) {
     const k = slideCacheKey(index);
     if (st.pptImageCache.has(k)) return st.pptImageCache.get(k);
-    const res = await apiPost("/api/ppt-slide", { path: meta.path, index });
+    const res = await apiPost("/api/ppt-slide", {
+      path: meta.path,
+      index,
+      ...(data.snapshotId ? { snapshotId: data.snapshotId } : {}),
+    });
     if (!res.ok) throw new Error(res.error || `加载第 ${index} 页失败`);
     putSlideCache(index, res.dataUri);
     return res.dataUri;
@@ -3022,6 +3531,7 @@ async function pollStateAndWatch() {
         ? [...appState.tabs]
         : [getActiveTab()].filter(Boolean);
     for (const tab of toWatch) {
+      if (tab.isRemote) continue;
       const watchId = tab.id;
       const watchPath = tab.path;
       const watchGen = tab.loadGen;
@@ -3097,7 +3607,7 @@ els.btnAutoReload.addEventListener("click", () => {
 els.btnRefresh.addEventListener("click", () => {
   const active = getActiveTab();
   if (active) {
-    loadTabContent(active, { mode: active.mode });
+    loadTabContent(active, { mode: active.mode, forceRefresh: Boolean(active.isRemote) });
   } else {
     refreshFileLists();
   }
@@ -3107,7 +3617,7 @@ els.btnCopyActivePath.addEventListener("click", async () => {
   const active = getActiveTab();
   if (!active) return;
   const ok = await copyTextSafe(active.path);
-  showToast(ok ? `已复制绝对路径：${active.path}` : "复制失败");
+  showToast(ok ? `已复制${active.isRemote ? "远程" : "绝对"}路径：${active.path}` : "复制失败");
 });
 
 els.btnOpenExternal.addEventListener("click", () => {
@@ -3214,6 +3724,24 @@ els.addRootForm.addEventListener("submit", async (e) => {
   await refreshFileLists([root]);
 });
 
+els.btnRefreshSshHosts?.addEventListener("click", () => {
+  void refreshSshHosts();
+});
+els.sshHostSelect?.addEventListener("change", () => {
+  appState.sshActiveHost = els.sshHostSelect.value || "";
+  resetSshDrawerResults();
+});
+els.sshPathInput?.addEventListener("input", () => {
+  resetSshDrawerResults();
+});
+els.sshBrowseForm?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void browseSshRemote();
+});
+els.btnSshOpenFile?.addEventListener("click", () => {
+  openSshFileDirect();
+});
+
 window.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
     e.preventDefault();
@@ -3289,7 +3817,7 @@ async function boot() {
   } catch {
     // ignore
   }
-  await Promise.all([refreshFileLists(), pollStateAndWatch(), refreshUpdateStatus()]);
+  await Promise.all([refreshFileLists(), refreshSshHosts(), pollStateAndWatch(), refreshUpdateStatus()]);
   scheduleNextPoll();
 }
 
