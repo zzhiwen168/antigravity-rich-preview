@@ -11,7 +11,7 @@ import * as pdfjsWorker from "../../sidecars/file_preview/node_modules/pdfjs-dis
 globalThis.pdfjsWorker = pdfjsWorker;
 
 const app = new App(
-  { name: "Rich File Preview", version: "1.2.1" },
+  { name: "Rich File Preview", version: "1.2.2" },
   {},
   { autoResize: false }
 );
@@ -332,20 +332,39 @@ function measureHorizontalOverflowWidth() {
     neededW = Math.max(neededW, docScrollW);
   }
 
-  // Also detect internal horizontal clipping inside overflow:hidden containers (e.g. wide PPT slide cards)
-  const candidates = document.body.querySelectorAll(
-    "section, main, article, [class*='slide'], [class*='deck'], [class*='stage'], [class*='card'], [class*='canvas'], [class*='wrap']"
-  );
+  // Detect horizontal clipping inside any visible block/slide/stage container
+  // (catches id-based containers like #deck-stage shrunk by flex-shrink:1!)
+  const candidates = document.body.querySelectorAll("div, section, main, article");
   for (const el of candidates) {
     if (el.id === "__rp_html_hud__") continue;
+    const cw = el.clientWidth || 0;
+    const ch = el.clientHeight || 0;
+    const sw = el.scrollWidth || 0;
+    if (cw < 240 || ch < 80 || sw <= cw + 18 || sw > 2600) continue;
+
     const cs = window.getComputedStyle(el);
     if (cs.display === "none" || cs.visibility === "hidden") continue;
-    const cw = el.clientWidth || 0;
-    const sw = el.scrollWidth || 0;
-    if (cw >= 320 && sw > cw + 18 && sw <= 2600) {
-      const ratio = sw / cw;
-      const estW = Math.ceil(baseW * ratio) + 32;
-      if (estW > neededW && estW <= 2400) neededW = estW;
+    if (cs.whiteSpace === "nowrap") continue;
+    // Skip intentionally scrollable containers (tables, carousels, code blocks)
+    if (cs.overflowX === "auto" || cs.overflowX === "scroll") continue;
+
+    const estW = Math.max(sw, Math.ceil(baseW * (sw / cw)));
+    if (estW > neededW && estW <= 2600) {
+      neededW = estW;
+    }
+
+    // If a self-scaling stage (has CSS transform, e.g. #deck-stage) is clipped only because
+    // its flex parent shrank it (missing flex-shrink: 0), lock flex-shrink: 0 so opening
+    // speaker notes or switching viewports never crushes it back into a square.
+    const parentCs = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
+    if (
+      parentCs &&
+      (parentCs.display === "flex" || parentCs.display === "inline-flex") &&
+      cs.transform &&
+      cs.transform !== "none" &&
+      cs.flexShrink !== "0"
+    ) {
+      el.style.flexShrink = "0";
     }
   }
 
@@ -584,7 +603,7 @@ function updateHtmlHud() {
 
   if (state.htmlHudCollapsed) {
     wrap.className = "hud-wrap collapsed";
-    const tag = virtualViewport ? `${Math.round(virtualViewport.scale * 100)}%` : "预览";
+    const tag = virtualViewport ? `${virtualViewport.width} (${Math.round(virtualViewport.scale * 100)}%)` : "预览";
     wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开预览视口与源码控制条">${tag} ▾</button>`;
     state.htmlHudShadow.getElementById("hudExpand")?.addEventListener("click", () => {
       state.htmlHudCollapsed = false;
@@ -673,7 +692,8 @@ function recomputeAutoFit() {
       const snapped =
         overflowW <= 1280 ? 1280 :
         overflowW <= 1440 ? 1440 :
-        overflowW <= 1600 ? 1600 : 1920;
+        overflowW <= 1600 ? 1600 :
+        overflowW <= 1920 ? 1920 : Math.min(2400, overflowW);
       state.htmlAutoTargetW = snapped;
       applyHtmlViewportMode();
       // Second pass in case snapping revealed a still-wider inner card
@@ -681,7 +701,9 @@ function recomputeAutoFit() {
         if (state.htmlMode !== "auto") return;
         const stillW = measureHorizontalOverflowWidth();
         if (stillW > snapped + 18) {
-          state.htmlAutoTargetW = stillW <= 1600 ? 1600 : 1920;
+          state.htmlAutoTargetW =
+            stillW <= 1600 ? 1600 :
+            stillW <= 1920 ? 1920 : Math.min(2400, stillW);
           applyHtmlViewportMode();
         }
         updateHtmlHud();
@@ -782,8 +804,35 @@ function applyHtmlViewportMode() {
   window.dispatchEvent(new Event("resize"));
 }
 
+function ensureSafeStorage() {
+  // Opaque MCP App iframes may throw SecurityError on localStorage/sessionStorage access.
+  for (const key of ["localStorage", "sessionStorage"]) {
+    try {
+      void window[key];
+    } catch {
+      const mem = new Map();
+      const polyfill = {
+        getItem: (k) => (mem.has(String(k)) ? mem.get(String(k)) : null),
+        setItem: (k, v) => mem.set(String(k), String(v)),
+        removeItem: (k) => mem.delete(String(k)),
+        clear: () => mem.clear(),
+        key: (i) => Array.from(mem.keys())[i] ?? null,
+        get length() {
+          return mem.size;
+        },
+      };
+      try {
+        Object.defineProperty(window, key, { configurable: true, get: () => polyfill });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 async function mountNativeHtmlDocument(isReload = false) {
   state.htmlMounted = true;
+  ensureSafeStorage();
   installViewportVirtualizer();
   installReadyEventShim();
 
