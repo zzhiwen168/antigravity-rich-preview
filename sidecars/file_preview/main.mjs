@@ -18,6 +18,7 @@ import {
 } from "./lib/shared-state.mjs";
 import {
   assertReadablePreviewFile,
+  assertRevealableFile,
   isBlockedExecutable,
   isSensitivePath,
 } from "./lib/path-auth.mjs";
@@ -599,8 +600,9 @@ async function handleFiles(body = {}) {
   const files = scanWorkspaces(roots, {
     query: body.query || "",
     includeCode: Boolean(body.includeCode),
+    includeAll: Boolean(body.includeAll),
     maxDepth: 5,
-    maxFiles: 400,
+    maxFiles: body.includeAll ? 600 : 400,
   });
 
   const existingRecent = state.recentFiles.filter((r) => {
@@ -669,7 +671,12 @@ function handleOpenExternal(body = {}) {
   // Security hardening: NEVER directly execute arbitrary files; only reveal/select in OS file manager!
   let realPath;
   try {
-    const checked = authorizeFile(body.path, { allowOutsideRoots: false });
+    const absPath = normalizeFilePath(body.path || "");
+    const state = readState();
+    const checked = assertRevealableFile(absPath, {
+      allowedRoots: getAllowedRoots(state),
+      allowOutsideRoots: false,
+    });
     realPath = checked.realPath;
   } catch (err) {
     return {

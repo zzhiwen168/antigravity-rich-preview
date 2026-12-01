@@ -364,6 +364,9 @@ try {
     assert.ok(noComments.includes("allow-scripts allow-forms allow-downloads"), "Isolated sandbox token missing");
     assert.ok(noComments.includes("DOMPurify.sanitize"), "Markdown rendering must sanitize via DOMPurify");
     assert.ok(noComments.includes("excel-grid-canvas"), "Compact scrollable spreadsheet canvas missing");
+    assert.ok(noComments.includes("复制绝对路径"), "Right-click Copy Path menu missing");
+    assert.ok(noComments.includes("复制相对路径"), "Right-click Copy Relative Path menu missing");
+    assert.ok(noComments.includes("在资源管理器中显示"), "Right-click Show in Explorer menu missing");
   });
 
   await test("MCP App bundle defaults HTML to interactive mode with 1-click safe-static toggle & fast CSV UI", () => {
@@ -670,6 +673,30 @@ try {
         body: { maxOpenTabs: 3, layoutMode: "tabs" },
       });
       assert.equal(reset.json.settings.maxOpenTabs, 3);
+    });
+
+    await test("Sidecar /api/files includeAll lists code files while still hiding sensitive .env", async () => {
+      const pyFile = path.join(wsDir, "helper.py");
+      fs.writeFileSync(pyFile, "print('hello')\n");
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Rich-Preview-Token": sidecar.token,
+      };
+      const allRes = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/files",
+        headers,
+        body: { roots: [wsDir], includeAll: true },
+      });
+      assert.equal(allRes.status, 200);
+      assert.ok(
+        allRes.json.files.some((f) => f.name === "helper.py"),
+        "includeAll should list workspace code files"
+      );
+      assert.ok(
+        !allRes.json.files.some((f) => f.name === ".env"),
+        "includeAll must still exclude sensitive .env files"
+      );
     });
   } finally {
     sidecar.close();

@@ -143,3 +143,31 @@ export function assertReadablePreviewFile(filePath, options = {}) {
 
   return { realPath, stat: st };
 }
+
+export function assertRevealableFile(filePath, options = {}) {
+  const { allowedRoots = [], allowOutsideRoots = false } = options;
+  if (!filePath || typeof filePath !== "string") {
+    throw Object.assign(new Error("请提供有效的文件路径。"), { statusCode: 400 });
+  }
+  if (!fs.existsSync(filePath)) {
+    throw Object.assign(new Error(`文件不存在：${filePath}`), { statusCode: 404 });
+  }
+  const st = fs.statSync(filePath);
+  if (!st.isFile() && !st.isDirectory()) {
+    throw Object.assign(new Error(`无效目标：${filePath}`), { statusCode: 400 });
+  }
+  const realPath = safeRealpath(filePath);
+  if (isSensitivePath(realPath)) {
+    throw Object.assign(new Error("安全策略拒绝定位敏感凭证或密钥文件。"), { statusCode: 403 });
+  }
+  if (!allowOutsideRoots && Array.isArray(allowedRoots) && allowedRoots.length > 0) {
+    const inside = allowedRoots.some((root) => isPathInsideDir(realPath, root));
+    if (!inside) {
+      throw Object.assign(
+        new Error("该路径不在已授权的工作区或导入目录范围内。"),
+        { statusCode: 403 }
+      );
+    }
+  }
+  return { realPath, stat: st };
+}

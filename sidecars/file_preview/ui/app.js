@@ -8,6 +8,7 @@ const els = {
   filePicker: document.getElementById("filePicker"),
   btnAutoReload: document.getElementById("btnAutoReload"),
   btnRefresh: document.getElementById("btnRefresh"),
+  btnCopyActivePath: document.getElementById("btnCopyActivePath"),
   btnOpenExternal: document.getElementById("btnOpenExternal"),
   btnSettings: document.getElementById("btnSettings"),
   settingsPopover: document.getElementById("settingsPopover"),
@@ -32,6 +33,7 @@ const els = {
   recentSection: document.getElementById("recentSection"),
   recentList: document.getElementById("recentList"),
   workspaceList: document.getElementById("workspaceList"),
+  btnToggleAllFiles: document.getElementById("btnToggleAllFiles"),
   btnRescan: document.getElementById("btnRescan"),
   addRootForm: document.getElementById("addRootForm"),
   addRootInput: document.getElementById("addRootInput"),
@@ -49,6 +51,8 @@ const els = {
   btnErrorRetry: document.getElementById("btnErrorRetry"),
   btnErrorExternal: document.getElementById("btnErrorExternal"),
   panesHost: document.getElementById("panesHost"),
+  fileContextMenu: document.getElementById("fileContextMenu"),
+  toast: document.getElementById("toast"),
   dropOverlay: document.getElementById("dropOverlay"),
 };
 
@@ -65,6 +69,7 @@ const appState = {
   drawerOpen: BOOT.viewMode === "sidebar",
   filterCat: "all",
   filterQuery: "",
+  showAllFiles: false,
   workspaceRoots: [],
   workspaceFiles: [],
   recentFiles: [],
@@ -73,6 +78,174 @@ const appState = {
 
 let pdfjsLibPromise = null;
 let globalNoticeTimer = null;
+let toastTimer = null;
+
+function showToast(msg, ms = 2200) {
+  clearTimeout(toastTimer);
+  if (!els.toast || !msg) return;
+  els.toast.textContent = msg;
+  els.toast.classList.remove("hidden");
+  toastTimer = setTimeout(() => {
+    els.toast?.classList.add("hidden");
+  }, ms);
+}
+
+async function copyTextSafe(text) {
+  const val = String(text || "");
+  if (!val) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(val);
+      return true;
+    }
+  } catch {
+    // fall back to execCommand below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.setAttribute("readonly", "true");
+    ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function computeRelativePath(absPath, relPathHint = "") {
+  if (relPathHint && relPathHint !== absPath) return relPathHint;
+  const norm = String(absPath || "");
+  const normLower = norm.toLowerCase();
+  for (const root of appState.workspaceRoots || []) {
+    if (!root) continue;
+    const r = root.replace(/[\\/]+$/, "");
+    const rLower = r.toLowerCase();
+    if (normLower.startsWith(rLower + "\\") || normLower.startsWith(rLower + "/")) {
+      return norm.slice(r.length + 1);
+    }
+  }
+  return norm.split(/[\\/]/).pop() || norm;
+}
+
+async function revealInExplorer(filePath) {
+  if (!filePath) return;
+  try {
+    const res = await apiPost("/api/open-external", { path: filePath });
+    if (res.ok) {
+      showToast("已在资源管理器中定位文件");
+    } else {
+      showGlobalNotice(res.error || "定位文件失败", 4000);
+    }
+  } catch (err) {
+    showGlobalNotice(err instanceof Error ? err.message : String(err), 4000);
+  }
+}
+
+function closeContextMenu() {
+  els.fileContextMenu?.classList.add("hidden");
+}
+
+function openFileContextMenu(event, target) {
+  if (!els.fileContextMenu || !target || !target.path) return;
+  event.preventDefault();
+  event.stopPropagation();
+
+  const filePath = target.path;
+  const fileName = target.name || filePath.split(/[\\/]/).pop() || filePath;
+  const relPath = computeRelativePath(filePath, target.relPath || "");
+  const existingTab =
+    (target.tabId && appState.tabs.find((t) => t.id === target.tabId)) ||
+    appState.tabs.find((t) => t.path.toLowerCase() === filePath.toLowerCase()) ||
+    null;
+
+  const menu = els.fileContextMenu;
+  menu.innerHTML = `
+    <div class="ctx-header" title="${escapeHtml(filePath)}">${escapeHtml(fileName)}</div>
+    <button class="ctx-item" data-act="open">
+      <span class="ctx-ico">👁</span>
+      <span class="ctx-lbl">${existingTab ? "切换到此窗口" : "预览文件"}</span>
+    </button>
+    <button class="ctx-item" data-act="split">
+      <span class="ctx-ico">◫</span>
+      <span class="ctx-lbl">并排分屏打开</span>
+    </button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-act="copy-path">
+      <span class="ctx-ico">📋</span>
+      <span class="ctx-lbl">复制绝对路径</span>
+      <span class="ctx-sub">Copy Path</span>
+    </button>
+    <button class="ctx-item" data-act="copy-rel">
+      <span class="ctx-ico">📄</span>
+      <span class="ctx-lbl">复制相对路径</span>
+      <span class="ctx-sub">Relative</span>
+    </button>
+    <button class="ctx-item" data-act="copy-name">
+      <span class="ctx-ico">🏷</span>
+      <span class="ctx-lbl">复制文件名</span>
+    </button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-act="explorer">
+      <span class="ctx-ico">📂</span>
+      <span class="ctx-lbl">在资源管理器中显示</span>
+      <span class="ctx-sub">Explorer</span>
+    </button>
+    ${
+      existingTab
+        ? `
+      <div class="ctx-sep"></div>
+      <button class="ctx-item" data-act="pin">
+        <span class="ctx-ico">📌</span>
+        <span class="ctx-lbl">${existingTab.pinned ? "取消固定窗口" : "固定此窗口"}</span>
+      </button>
+      <button class="ctx-item danger" data-act="close">
+        <span class="ctx-ico">✕</span>
+        <span class="ctx-lbl">关闭此预览窗口</span>
+      </button>
+    `
+        : ""
+    }
+  `;
+
+  menu.querySelectorAll("[data-act]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const act = btn.dataset.act;
+      closeContextMenu();
+      if (act === "open") {
+        openFile(filePath, { mode: "auto" });
+      } else if (act === "split") {
+        await applySettings({ layoutMode: "split" }, true);
+        await openFile(filePath, { mode: "auto" });
+      } else if (act === "copy-path") {
+        const ok = await copyTextSafe(filePath);
+        showToast(ok ? `已复制绝对路径：${filePath}` : "复制失败");
+      } else if (act === "copy-rel") {
+        const ok = await copyTextSafe(relPath);
+        showToast(ok ? `已复制相对路径：${relPath}` : "复制失败");
+      } else if (act === "copy-name") {
+        const ok = await copyTextSafe(fileName);
+        showToast(ok ? `已复制文件名：${fileName}` : "复制失败");
+      } else if (act === "explorer") {
+        await revealInExplorer(filePath);
+      } else if (act === "pin" && existingTab) {
+        togglePinTab(existingTab.id);
+      } else if (act === "close" && existingTab) {
+        closeTab(existingTab.id);
+      }
+    });
+  });
+
+  menu.classList.remove("hidden");
+  const rect = menu.getBoundingClientRect();
+  const x = Math.max(6, Math.min(event.clientX, window.innerWidth - rect.width - 8));
+  const y = Math.max(6, Math.min(event.clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+}
 
 async function rawFetch(url, options = {}) {
   const fn =
@@ -202,6 +375,7 @@ function updateHeaderForTab(tab) {
   if (!tab) {
     els.fileBadge.classList.add("hidden");
     els.pathInput.value = "";
+    els.btnCopyActivePath.disabled = true;
     els.btnOpenExternal.disabled = true;
     return;
   }
@@ -210,6 +384,7 @@ function updateHeaderForTab(tab) {
   els.fileBadge.textContent = labelForCategory(cat, tab.ext);
   els.fileBadge.dataset.cat = cat;
   els.fileBadge.classList.remove("hidden");
+  els.btnCopyActivePath.disabled = false;
   els.btnOpenExternal.disabled = false;
 }
 
@@ -397,6 +572,9 @@ function renderPaneHeader(tab) {
     e.stopPropagation();
     closeTab(tab.id);
   });
+  tab.headerEl.oncontextmenu = (e) => {
+    openFileContextMenu(e, { path: tab.path, name: tab.name, tabId: tab.id });
+  };
 }
 
 function clearPaneViewer(tab) {
@@ -596,6 +774,9 @@ function renderTabBar() {
       }
       activateTab(tab.id);
     });
+    item.addEventListener("contextmenu", (e) => {
+      openFileContextMenu(e, { path: tab.path, name: tab.name, tabId: tab.id });
+    });
     els.tabList.appendChild(item);
   }
   syncSettingsUi();
@@ -609,24 +790,54 @@ function buildFileItemButton(item, subtitle) {
   const cat = item.category || categoryFromExt(item.ext);
   const activeTab = getActiveTab();
   const isOpen = appState.tabs.some((t) => t.path.toLowerCase() === item.path.toLowerCase());
-  const btn = document.createElement("button");
-  btn.className = "file-item";
+  const row = document.createElement("div");
+  row.className = "file-item";
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
   if (activeTab && item.path.toLowerCase() === activeTab.path.toLowerCase()) {
-    btn.classList.add("active");
+    row.classList.add("active");
   }
-  btn.title = item.path;
-  btn.innerHTML = `
+  row.title = `${item.path}\n（右键：复制路径 / 在资源管理器中显示 / 分屏打开）`;
+  row.innerHTML = `
     <span class="file-badge" data-cat="${escapeHtml(cat)}">${escapeHtml(labelForCategory(cat, item.ext))}</span>
     <span class="file-item-meta">
       <span class="file-item-name">${isOpen ? "● " : ""}${escapeHtml(item.name)}</span>
       <span class="file-item-sub">${escapeHtml(subtitle || item.path)}</span>
     </span>
+    <span class="file-item-actions">
+      <button type="button" class="file-act-btn" data-act="copy" title="复制绝对路径">📋</button>
+      <button type="button" class="file-act-btn" data-act="explorer" title="在资源管理器中显示">📂</button>
+    </span>
   `;
-  btn.addEventListener("click", () => {
+  row.addEventListener("click", async (e) => {
+    const actBtn = e.target.closest("[data-act]");
+    if (actBtn) {
+      e.stopPropagation();
+      if (actBtn.dataset.act === "copy") {
+        const ok = await copyTextSafe(item.path);
+        showToast(ok ? `已复制绝对路径：${item.path}` : "复制失败");
+      } else if (actBtn.dataset.act === "explorer") {
+        await revealInExplorer(item.path);
+      }
+      return;
+    }
     openFile(item.path, { mode: "auto" });
     if (window.innerWidth <= 760) setDrawerOpen(false);
   });
-  return btn;
+  row.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openFile(item.path, { mode: "auto" });
+    }
+  });
+  row.addEventListener("contextmenu", (e) => {
+    openFileContextMenu(e, {
+      path: item.path,
+      name: item.name,
+      relPath: item.relPath || "",
+    });
+  });
+  return row;
 }
 
 function renderFileLists() {
@@ -710,7 +921,8 @@ async function refreshFileLists(extraRoots = []) {
     const combinedRoots = [...extraRoots, ...discovered, ...appState.workspaceRoots].filter(Boolean);
     const res = await apiPost("/api/files", {
       roots: combinedRoots.length > 0 ? combinedRoots : undefined,
-      includeCode: false,
+      includeCode: appState.showAllFiles,
+      includeAll: appState.showAllFiles,
     });
     if (res.ok) {
       appState.workspaceRoots = res.workspaceRoots || [];
@@ -2318,9 +2530,34 @@ els.btnRefresh.addEventListener("click", () => {
   }
 });
 
+els.btnCopyActivePath.addEventListener("click", async () => {
+  const active = getActiveTab();
+  if (!active) return;
+  const ok = await copyTextSafe(active.path);
+  showToast(ok ? `已复制绝对路径：${active.path}` : "复制失败");
+});
+
 els.btnOpenExternal.addEventListener("click", () => {
   const active = getActiveTab();
-  if (active) apiPost("/api/open-external", { path: active.path });
+  if (active) revealInExplorer(active.path);
+});
+
+els.btnToggleAllFiles?.addEventListener("click", () => {
+  appState.showAllFiles = !appState.showAllFiles;
+  els.btnToggleAllFiles.classList.toggle("active", appState.showAllFiles);
+  els.btnToggleAllFiles.textContent = appState.showAllFiles ? "全部文件 ✓" : "全部文件";
+  refreshFileLists();
+});
+
+// Close context menu on outside click / Escape / blur / scroll
+document.addEventListener("click", (e) => {
+  if (els.fileContextMenu && !els.fileContextMenu.classList.contains("hidden") && !els.fileContextMenu.contains(e.target)) {
+    closeContextMenu();
+  }
+});
+window.addEventListener("blur", closeContextMenu);
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeContextMenu();
 });
 
 // Settings Popover Controls

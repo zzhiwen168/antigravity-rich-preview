@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { normalizeFilePath } from "./shared-state.mjs";
+import { isSensitivePath } from "./path-auth.mjs";
 
 export const CATEGORY_BY_EXT = {
   ".html": "html",
@@ -70,6 +71,7 @@ export function scanWorkspaces(roots = [], options = {}) {
   const maxDepth = options.maxDepth ?? 5;
   const maxFiles = options.maxFiles ?? 400;
   const includeCode = Boolean(options.includeCode);
+  const includeAll = Boolean(options.includeAll);
   const query = (options.query || "").trim().toLowerCase();
 
   const results = [];
@@ -111,9 +113,13 @@ export function scanWorkspaces(roots = [], options = {}) {
         if (!entry.isFile()) continue;
 
         const ext = path.extname(name).toLowerCase();
-        const category = CATEGORY_BY_EXT[ext];
-        if (!category) continue;
-        if (category === "code" && !includeCode) continue;
+        let category = CATEGORY_BY_EXT[ext];
+        if (!category) {
+          if (!includeAll) continue;
+          category = "code";
+        }
+        if (category === "code" && !includeCode && !includeAll) continue;
+        if (isSensitivePath(full)) continue;
 
         const key = full.toLowerCase();
         if (seen.has(key)) continue;

@@ -48,7 +48,13 @@
             <path d="M16.5 10a6.5 6.5 0 1 1-1.7-4.4M16.5 3.5v3.2h-3.2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
-        <button id="btnOpenExternal" class="icon-btn" title="在文件管理器中定位" disabled>
+        <button id="btnCopyActivePath" class="icon-btn" title="复制当前文件绝对路径" disabled>
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="7" y="7" width="9" height="10" rx="1.8"/>
+            <path d="M13 7V5a1.8 1.8 0 0 0-1.8-1.8H5.8A1.8 1.8 0 0 0 4 5v8.2A1.8 1.8 0 0 0 5.8 15H7" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button id="btnOpenExternal" class="icon-btn" title="在资源管理器中显示 (Show in Explorer)" disabled>
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M11 4h5v5M16 4l-7 7M9 5H5.5A1.5 1.5 0 0 0 4 6.5v8A1.5 1.5 0 0 0 5.5 16h8a1.5 1.5 0 0 0 1.5-1.5V11" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
@@ -121,6 +127,7 @@
             <button class="pill" data-cat="pdf">PDF</button>
             <button class="pill" data-cat="markdown">MD</button>
             <button class="pill" data-cat="image">图片</button>
+            <button class="pill" data-cat="code">代码</button>
           </div>
         </div>
 
@@ -133,7 +140,10 @@
           <div class="drawer-section">
             <div class="section-title-row">
               <span class="section-title">工作区文件</span>
-              <button id="btnRescan" class="mini-link" title="重新扫描目录">刷新</button>
+              <div class="section-title-actions">
+                <button id="btnToggleAllFiles" class="mini-link" title="包含代码、配置等所有工作区文件（方便右键复制路径或在资源管理器中打开）">全部文件</button>
+                <button id="btnRescan" class="mini-link" title="重新扫描目录">刷新</button>
+              </div>
             </div>
             <div id="workspaceList" class="file-list"></div>
           </div>
@@ -199,6 +209,12 @@
         <div id="panesHost" class="panes-host hidden"></div>
       </main>
     </div>
+
+    <!-- Custom Right-Click Context Menu -->
+    <div id="fileContextMenu" class="ctx-menu hidden" role="menu"></div>
+
+    <!-- Lightweight Feedback Toast -->
+    <div id="toast" class="rp-toast hidden" role="status" aria-live="polite"></div>
 
     <!-- Drag & Drop Overlay -->
     <div id="dropOverlay" class="drop-overlay hidden">
