@@ -31,6 +31,11 @@ import {
 } from "../sidecars/file_preview/lib/office-com.mjs";
 import { renderPptxOoxml } from "../sidecars/file_preview/lib/pptx-ooxml.mjs";
 import { renderSpreadsheet } from "../sidecars/file_preview/lib/excel-renderer.mjs";
+import {
+  checkForUpdates,
+  performPluginUpdate,
+  resolvePluginRoot,
+} from "../sidecars/file_preview/lib/plugin-updater.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -163,7 +168,7 @@ const TOOLS = [
     name: "configure_preview",
     title: "Configure Preview Settings",
     description:
-      "Get or update Rich File Preview settings such as maximum simultaneous preview tabs/panes (maxOpenTabs, 1-8, default 3) and layout mode ('tabs' or 'split').",
+      "Get or update Rich File Preview settings such as maximum simultaneous preview tabs/panes (maxOpenTabs, 1-8, default 3), layout mode ('tabs' or 'split'), and autoUpdate (true/false).",
     inputSchema: {
       type: "object",
       properties: {
@@ -175,6 +180,26 @@ const TOOLS = [
           type: "string",
           enum: ["tabs", "split"],
           description: "Default multi-file display mode: 'tabs' (tabbed switching) or 'split' (side-by-side panes).",
+        },
+        autoUpdate: {
+          type: "boolean",
+          description: "Whether to automatically check and install newer plugin releases on startup (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "update_plugin",
+    title: "Check or Update Rich File Preview Plugin",
+    description:
+      "Check GitHub for newer releases of Rich File Preview or perform a safe, verified one-click upgrade of the installed plugin.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["check", "update"],
+          description: "'check' to check latest version, or 'update' to download and install the latest release.",
         },
       },
     },
@@ -544,12 +569,13 @@ async function handleToolCall(name, args = {}) {
       {
         ...(args.maxOpenTabs !== undefined ? { maxOpenTabs: args.maxOpenTabs } : {}),
         ...(args.layoutMode !== undefined ? { layoutMode: args.layoutMode } : {}),
+        ...(args.autoUpdate !== undefined ? { autoUpdate: Boolean(args.autoUpdate) } : {}),
       },
       { throwOnError: true }
     );
     const evicted = trimSessionTabs(st.settings.maxOpenTabs);
     return okStructured(
-      `Rich File Preview settings updated: maxOpenTabs=${st.settings.maxOpenTabs}, layoutMode=${st.settings.layoutMode}.`,
+      `Rich File Preview settings updated: maxOpenTabs=${st.settings.maxOpenTabs}, layoutMode=${st.settings.layoutMode}, autoUpdate=${st.settings.autoUpdate}.`,
       {
         ok: true,
         settings: st.settings,
@@ -557,6 +583,20 @@ async function handleToolCall(name, args = {}) {
         evicted,
       }
     );
+  }
+
+  if (name === "update_plugin") {
+    const action = args.action === "update" ? "update" : "check";
+    const pluginRoot = resolvePluginRoot(__dirname);
+    if (action === "check") {
+      const st = await checkForUpdates({ force: true, pluginRoot });
+      const msg = st.updateAvailable
+        ? `发现新版本 v${st.latestVersion}（当前 v${st.currentVersion}）：${st.releaseUrl}`
+        : `当前已是最新版本 v${st.currentVersion}。`;
+      return okStructured(msg, st);
+    }
+    const res = await performPluginUpdate({ isAuto: false, pluginRoot });
+    return okStructured(res.message || "Update completed.", res);
   }
 
   if (name === "preview_file") {

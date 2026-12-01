@@ -19,6 +19,11 @@ import {
   parseDelimitedFast,
   queryDelimitedPage,
 } from "../sidecars/file_preview/lib/csv-fast.mjs";
+import {
+  checkForUpdates,
+  compareSemver,
+  performPluginUpdate,
+} from "../sidecars/file_preview/lib/plugin-updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -335,12 +340,11 @@ try {
     assert.equal(fs.existsSync(path.join(REPO_ROOT, "sidecars", "file_preview", "node_modules")), false);
   });
 
-  await test("all 6 sidecar vendor bundles and prebuilt dist files exist", () => {
+  await test("all 5 sidecar classic vendor bundles and prebuilt dist files exist (no type=module in index.html)", () => {
     const vendors = [
       "jszip.min.js",
       "docx-preview.min.js",
-      "pdf.min.mjs",
-      "pdf.worker.min.mjs",
+      "pdf-bundle.js",
       "marked.min.js",
       "purify.min.js",
     ];
@@ -350,6 +354,12 @@ try {
         `Missing vendor: ${v}`
       );
     }
+    const indexHtml = fs.readFileSync(
+      path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "index.html"),
+      "utf8"
+    );
+    assert.ok(!indexHtml.includes('type="module"'), "Sidecar index.html must use classic scripts, never type=module");
+    assert.ok(indexHtml.includes('for="filePicker"'), "Empty state pick button must bind directly to #filePicker");
     const viewerPath = path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html");
     assert.ok(fs.existsSync(viewerPath), "Missing mcp/dist/file-viewer.html");
     assert.ok(fs.statSync(viewerPath).size < 10 * 1024 * 1024, "Viewer bundle exceeds 10 MiB limit");
@@ -631,10 +641,174 @@ try {
       assert.equal(sorted.json.data.rows[0].cells[3].w, "119000");
     });
 
-    await test("Sidecar serves /vendor/purify.min.js cleanly", async () => {
+    await test("Sidecar serves /boot-aux.js, /vendor/purify.min.js, and /vendor/pdf-bundle.js cleanly (zero inline script)", async () => {
+      const idx = await httpRequest(sidecar.port, { reqPath: "/" });
+      assert.equal(idx.status, 200);
+      assert.ok(!idx.text.includes("<script>window.__RICH_PREVIEW_BOOT__"), "Must not use inline boot script");
+      assert.ok(idx.text.includes("/boot-aux.js"), "Must load classic /boot-aux.js");
+      assert.ok(!idx.text.includes('type="module"'), "Must not use type=module in Sidecar HTML");
+
+      const bootJs = await httpRequest(sidecar.port, { reqPath: "/boot-aux.js" });
+      assert.equal(bootJs.status, 200);
+      assert.ok(bootJs.text.includes("__RICH_PREVIEW_BOOT__"));
+
       const res = await httpRequest(sidecar.port, { reqPath: "/vendor/purify.min.js" });
       assert.equal(res.status, 200);
       assert.ok(res.text.includes("DOMPurify") || res.text.length > 5000);
+
+      const pdfJs = await httpRequest(sidecar.port, { reqPath: "/vendor/pdf-bundle.js" });
+      assert.equal(pdfJs.status, 200);
+      assert.ok(pdfJs.text.length > 100000 && pdfJs.text.includes("pdfjsLib"));
+    });
+
+    await test("Sidecar renders all 7 claimed formats (HTML, PPTX, DOCX, XLSX/CSV, PDF, Markdown, SVG/PNG) + chunked upload", async () => {
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Rich-Preview-Token": sidecar.token,
+      };
+      // Minimal valid 1-page PDF 1.4
+      const minPdf = Buffer.from(
+        "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000105 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n170\n%%EOF\n",
+        "utf8"
+      );
+      const minDocx = makeStoredZip([
+        { name: "[Content_Types].xml", data: '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>' },
+        { name: "word/document.xml", data: '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello Word</w:t></w:r></w:p></w:body></w:document>' },
+      ]);
+      const minPptx = buildSyntheticPptxWithBgImage();
+      const png1x1 = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+        "base64"
+      );
+
+      // 1. Chunked upload test for PDF (simulates large file picker upload)
+      const upId = "test_pdf_chunk";
+      const half = Math.floor(minPdf.length / 2);
+      const ch0 = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 0, totalChunks: 2, base64: minPdf.subarray(0, half).toString("base64") },
+      });
+      assert.equal(ch0.status, 200);
+      assert.equal(ch0.json.complete, false);
+      const ch1 = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 1, totalChunks: 2, base64: minPdf.subarray(half).toString("base64") },
+      });
+      assert.equal(ch1.status, 200);
+      assert.equal(ch1.json.complete, true);
+
+      const pdfPrev = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: ch1.json.path },
+      });
+      assert.equal(pdfPrev.status, 200);
+      assert.equal(pdfPrev.json.data.kind, "pdf");
+      assert.equal(Buffer.from(pdfPrev.json.data.base64, "base64").toString("utf8").startsWith("%PDF-1.4"), true);
+
+      // 2. Upload & preview HTML, PPTX (fast), DOCX, MD, SVG, PNG
+      const fixtures = [
+        { name: "deck.html", buf: Buffer.from("<h1>Web PPT</h1><script>1+1</script>"), expectKind: "html" },
+        { name: "slides.pptx", buf: minPptx, mode: "fast", expectKind: "ppt-ooxml" },
+        { name: "doc.docx", buf: minDocx, expectKind: "docx" },
+        { name: "readme.md", buf: Buffer.from("# Title\n\n- item 1\n"), expectKind: "markdown" },
+        { name: "icon.svg", buf: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>'), expectKind: "svg" },
+        { name: "pixel.png", buf: png1x1, expectKind: "image" },
+      ];
+      for (const fx of fixtures) {
+        const up = await httpRequest(sidecar.port, {
+          method: "POST",
+          reqPath: "/api/upload",
+          headers,
+          body: { filename: fx.name, base64: fx.buf.toString("base64") },
+        });
+        assert.equal(up.status, 200, `Upload failed for ${fx.name}`);
+        const prev = await httpRequest(sidecar.port, {
+          method: "POST",
+          reqPath: "/api/preview",
+          headers,
+          body: { path: up.json.path, mode: fx.mode || "auto" },
+        });
+        assert.equal(prev.status, 200, `Preview failed for ${fx.name}: ${prev.text}`);
+        assert.equal(prev.json.data.kind, fx.expectKind, `Wrong kind for ${fx.name}`);
+      }
+    });
+
+    await test("Auto-updater enforces SemVer, dev-repo isolation, anti-downgrade, and ZIP safe upgrade", async () => {
+      assert.equal(compareSemver("1.5.0", "1.4.2"), 1);
+      assert.equal(compareSemver("1.5.0", "1.5.0"), 0);
+      assert.equal(compareSemver("1.4.9", "1.5.0"), -1);
+
+      // Dev-repo auto-update must be skipped outside .gemini/config/plugins/
+      const devFakeRoot = path.join(tmpBase, "dev-repo");
+      fs.mkdirSync(devFakeRoot, { recursive: true });
+      fs.writeFileSync(path.join(devFakeRoot, "plugin.json"), JSON.stringify({ name: "rich-preview", version: "1.4.0" }));
+      const devRes = await performPluginUpdate({ isAuto: true, pluginRoot: devFakeRoot });
+      assert.equal(devRes.skipped, true);
+      assert.equal(devRes.reason, "dev_repo_auto_disabled");
+
+      // Installed-like directory ZIP upgrade using mocked GitHub API + valid archive ZIP
+      const fakeInstalled = path.join(tmpBase, ".gemini", "config", "plugins", "rich-preview");
+      fs.mkdirSync(path.join(fakeInstalled, "mcp", "dist"), { recursive: true });
+      fs.mkdirSync(path.join(fakeInstalled, "sidecars", "file_preview", "dist"), { recursive: true });
+      fs.mkdirSync(path.join(fakeInstalled, "sidecars", "file_preview", "ui"), { recursive: true });
+      fs.writeFileSync(path.join(fakeInstalled, "plugin.json"), JSON.stringify({ name: "rich-preview", version: "1.4.0" }));
+      fs.writeFileSync(path.join(fakeInstalled, "mcp", "dist", "server.mjs"), "console.log('old');\n");
+
+      const pad = " ".repeat(4200);
+      const fakeZip = makeStoredZip([
+        { name: "antigravity-rich-preview-1.9.0/plugin.json", data: JSON.stringify({ name: "rich-preview", version: "1.9.0" }) },
+        { name: "antigravity-rich-preview-1.9.0/mcp/dist/server.mjs", data: `// ${pad}\nconsole.log('new-1.9.0');\n` },
+        { name: "antigravity-rich-preview-1.9.0/mcp/dist/file-viewer.html", data: "<!doctype html><html></html>" },
+        { name: "antigravity-rich-preview-1.9.0/sidecars/file_preview/dist/main.mjs", data: "console.log('sidecar-1.9.0');\n" },
+        { name: "antigravity-rich-preview-1.9.0/sidecars/file_preview/ui/index.html", data: "<!doctype html><html></html>" },
+        { name: "antigravity-rich-preview-1.9.0/sidecars/file_preview/ui/app.js", data: "(function(){})();\n" },
+      ]);
+
+      const mockFetch = async (url) => {
+        if (String(url).includes("api.github.com")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              tag_name: "v1.9.0",
+              html_url: "https://github.com/zzhiwen168/antigravity-rich-preview/releases/tag/v1.9.0",
+              body: "Release 1.9.0",
+            }),
+          };
+        }
+        return { ok: true, status: 200, arrayBuffer: async () => fakeZip };
+      };
+
+      const chk = await checkForUpdates({ force: true, pluginRoot: fakeInstalled, fetchImpl: mockFetch });
+      assert.equal(chk.updateAvailable, true);
+      assert.equal(chk.latestVersion, "1.9.0");
+
+      let restarted = false;
+      const upg = await performPluginUpdate({
+        isAuto: true,
+        pluginRoot: fakeInstalled,
+        fetchImpl: mockFetch,
+        scheduleRestart: () => {
+          restarted = true;
+        },
+      });
+      assert.equal(upg.ok, true, `ZIP upgrade failed: ${upg.message}`);
+      assert.equal(upg.currentVersion, "1.9.0");
+      assert.equal(restarted, true);
+      assert.ok(fs.readFileSync(path.join(fakeInstalled, "mcp", "dist", "server.mjs"), "utf8").includes("new-1.9.0"));
+
+      // Sidecar /api/update-status endpoint check
+      const headers = { "X-Rich-Preview-Token": sidecar.token };
+      const stRes = await httpRequest(sidecar.port, { reqPath: "/api/update-status", headers });
+      assert.equal(stRes.status, 200);
+      assert.equal(stRes.json.ok, true);
+      assert.equal(typeof stRes.json.autoUpdate, "boolean");
     });
 
     await test("Sidecar /api/settings defaults maxOpenTabs=3, clamps 1..8, and persists in /api/state", async () => {
@@ -721,13 +895,14 @@ try {
       assert.ok(dt < 200, `open_rich_file_viewer should not block on PowerShell COM probe (took ${dt.toFixed(1)}ms)`);
     });
 
-    await test("MCP tools/list claims accurate extensions (no unsupported .xls) and resources/read works", async () => {
+    await test("MCP tools/list claims accurate extensions (no unsupported .xls), exposes update_plugin, and resources/read works", async () => {
       const tl = await mcp.rpc("tools/list");
       const viewerTool = tl.result.tools.find((t) => t.name === "open_rich_file_viewer");
       const exts = viewerTool._meta["com.google.antigravity/ui"].entrypoints[0].extensions;
       assert.ok(exts.includes(".html"));
       assert.ok(exts.includes(".xlsx"));
       assert.ok(!exts.includes(".xls"), ".xls must not be claimed when ExcelJS does not parse BIFF8");
+      assert.ok(tl.result.tools.some((t) => t.name === "update_plugin"), "update_plugin MCP tool must be registered");
 
       const rr = await mcp.rpc("resources/read", { uri: "ui://rich-preview/file-viewer.html" });
       assert.equal(rr.result.contents[0].mimeType, "text/html;profile=mcp-app");

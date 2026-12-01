@@ -72,6 +72,18 @@ for (const item of COPY_ITEMS) {
   }
 }
 
+// Clean obsolete ESM-only pdfjs vendor copies superseded by classic pdf-bundle.js
+for (const oldVendor of ["pdf.min.mjs", "pdf.worker.min.mjs"]) {
+  const obsoletePath = path.join(TARGET_DIR, "sidecars", "file_preview", "ui", "vendor", oldVendor);
+  if (fs.existsSync(obsoletePath)) {
+    try {
+      fs.unlinkSync(obsoletePath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 console.log("\nRich File Preview installed successfully (zero npm install required)!");
 console.log("Next steps in Antigravity Desktop:");
 console.log("  1. Open Customizations -> Installed -> Rich File Preview.");

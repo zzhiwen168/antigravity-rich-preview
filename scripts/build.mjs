@@ -172,14 +172,53 @@ async function buildSidecarServer() {
   console.log(`[3/4] Built sidecars/file_preview/dist/main.mjs (${kb} KB)`);
 }
 
+async function buildSidecarPdfBundle() {
+  const vendorDir = path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "vendor");
+  fs.mkdirSync(vendorDir, { recursive: true });
+  const outPath = path.join(vendorDir, "pdf-bundle.js");
+  const pdfMain = path.join(SIDECAR_NM, "pdfjs-dist", "build", "pdf.min.mjs");
+  const pdfWorker = path.join(SIDECAR_NM, "pdfjs-dist", "build", "pdf.worker.min.mjs");
+  await build({
+    stdin: {
+      contents: `
+        import * as pdfjsLib from ${JSON.stringify(pdfMain)};
+        import * as pdfjsWorker from ${JSON.stringify(pdfWorker)};
+        globalThis.pdfjsWorker = pdfjsWorker;
+        globalThis.pdfjsLib = pdfjsLib;
+        if (typeof window !== "undefined") window.pdfjsLib = pdfjsLib;
+      `,
+      resolveDir: REPO_ROOT,
+      loader: "js",
+    },
+    outfile: outPath,
+    bundle: true,
+    minify: true,
+    format: "iife",
+    platform: "browser",
+    target: ["es2022"],
+    charset: "utf8",
+  });
+  const kb = (fs.statSync(outPath).size / 1024).toFixed(1);
+  console.log(`[4/5] Built sidecars/file_preview/ui/vendor/pdf-bundle.js (${kb} KB)`);
+}
+
 function copySidecarVendors() {
   const vendorDir = path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "vendor");
   fs.mkdirSync(vendorDir, { recursive: true });
+  // Remove obsolete ESM-only pdfjs copies superseded by classic pdf-bundle.js
+  for (const oldName of ["pdf.min.mjs", "pdf.worker.min.mjs"]) {
+    const oldPath = path.join(vendorDir, oldName);
+    if (fs.existsSync(oldPath)) {
+      try {
+        fs.unlinkSync(oldPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
   const files = [
     ["jszip.min.js", ["jszip", "dist", "jszip.min.js"]],
     ["docx-preview.min.js", ["docx-preview", "dist", "docx-preview.min.js"]],
-    ["pdf.min.mjs", ["pdfjs-dist", "build", "pdf.min.mjs"]],
-    ["pdf.worker.min.mjs", ["pdfjs-dist", "build", "pdf.worker.min.mjs"]],
     ["marked.min.js", ["marked", "marked.min.js"]],
     ["purify.min.js", ["dompurify", "dist", "purify.min.js"]],
   ];
@@ -190,11 +229,12 @@ function copySidecarVendors() {
     fs.copyFileSync(src, dst);
     totalBytes += fs.statSync(dst).size;
   }
-  console.log(`[4/4] Copied ${files.length} sidecar vendor bundles (${(totalBytes / 1024).toFixed(1)} KB)`);
+  console.log(`[5/5] Copied ${files.length} sidecar vendor bundles (${(totalBytes / 1024).toFixed(1)} KB)`);
 }
 
 await buildMcpAppHtml();
 await buildMcpServer();
 await buildSidecarServer();
+await buildSidecarPdfBundle();
 copySidecarVendors();
 console.log("All zero-dependency plugin bundles built successfully!");

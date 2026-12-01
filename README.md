@@ -34,8 +34,9 @@
 - 自动扫描当前工作区可预览文件、支持拖拽/本地文件选择器、历史记录与路径直达，并支持保存时自动热刷新。
 - 附带 **PDF（懒加载）、Markdown、SVG 与图片** 离线预览。
 
-### 3. Agent MCP 联动（`preview_file` / `list_previewable_files` / `configure_preview`）
-内置 MCP 工具、Skill 与 Rule：当 Agent 生成或修改 HTML / PPT / Word / Excel 文件时，可自动推送到侧边栏预览面板，也可通过 `configure_preview` 随时调整最大同时预览窗口数（默认 3）与默认布局模式。
+### 3. Agent MCP 联动与自动更新（`preview_file` / `list_previewable_files` / `configure_preview` / `update_plugin`）
+- 内置 MCP 工具、Skill 与 Rule：当 Agent 生成或修改 HTML / PPT / Word / Excel 文件时，可自动推送到侧边栏预览面板，也可通过 `configure_preview` 随时调整最大同时预览窗口数（默认 3）、默认布局模式与自动更新开关。
+- **自动更新（Auto-Update）**：支持 Git Fast-Forward 与 GitHub Release ZIP 双通道安全自更新（默认每 6 小时后台静默检测安装目录，自动跳过开发仓库防误覆盖，内置 SemVer 防降级门禁、JS 语法预检、备份回滚与 MCP/Sidecar 自动热重载）；也可在侧边栏右上角 **`⚙️`** 设置面板点击「检查更新 / 立即更新」、在对话中调用 `update_plugin` 工具，或在终端执行 `npm run update`。
 
 ---
 
@@ -83,7 +84,8 @@ antigravity-rich-preview/
 ├── skills/rich-preview/SKILL.md       # Agent 技能说明
 ├── scripts/
 │   ├── build.mjs                      # 自包含零依赖打包脚本
-│   └── install.mjs                    # 跨平台一键安装脚本
+│   ├── install.mjs                    # 跨平台一键安装脚本
+│   └── update.mjs                     # 命令行检查与一键更新脚本
 ├── mcp/
 │   ├── dist/                          # 预打包零依赖 MCP 服务端 + 单文件 MCP App 查看器
 │   ├── server.mjs                     # MCP 服务端源码

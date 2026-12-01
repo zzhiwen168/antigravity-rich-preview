@@ -204,7 +204,8 @@ export function normalizeSettings(raw = {}) {
     ? Math.max(MIN_OPEN_TABS, Math.min(MAX_OPEN_TABS_LIMIT, Math.round(n)))
     : DEFAULT_MAX_OPEN_TABS;
   const layoutMode = raw?.layoutMode === "split" ? "split" : "tabs";
-  return { maxOpenTabs, layoutMode };
+  const autoUpdate = raw?.autoUpdate !== false;
+  return { maxOpenTabs, layoutMode, autoUpdate };
 }
 
 export function defaultState() {
@@ -215,6 +216,15 @@ export function defaultState() {
     workspaceRoots: [],
     recentFiles: [],
     sessionTabs: [],
+    updateInfo: {
+      checkedAt: null,
+      latestVersion: null,
+      releaseUrl: null,
+      releaseNotes: "",
+      downloadUrl: null,
+      lastUpdatedAt: null,
+      lastError: null,
+    },
     settings: normalizeSettings(),
     updatedAt: new Date().toISOString(),
   };
@@ -226,12 +236,17 @@ export function readState() {
   try {
     const raw = fs.readFileSync(stateFile, "utf8");
     const parsed = JSON.parse(raw);
+    const base = defaultState();
     return {
-      ...defaultState(),
+      ...base,
       ...parsed,
       workspaceRoots: Array.isArray(parsed.workspaceRoots) ? parsed.workspaceRoots : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles : [],
       sessionTabs: Array.isArray(parsed.sessionTabs) ? parsed.sessionTabs : [],
+      updateInfo: {
+        ...base.updateInfo,
+        ...(parsed.updateInfo && typeof parsed.updateInfo === "object" ? parsed.updateInfo : {}),
+      },
       settings: normalizeSettings(parsed.settings),
     };
   } catch (err) {
@@ -243,6 +258,20 @@ export function readState() {
     }
     return defaultState();
   }
+}
+
+export function saveUpdateInfo(partial = {}) {
+  return withSyncFileLock("state", () => {
+    const state = readState();
+    return writeState({
+      ...state,
+      updateInfo: {
+        ...state.updateInfo,
+        ...(partial || {}),
+      },
+      updatedAt: new Date().toISOString(),
+    });
+  });
 }
 
 export function saveSessionTabs(tabs = []) {

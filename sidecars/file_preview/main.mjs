@@ -33,6 +33,13 @@ import {
 } from "./lib/office-com.mjs";
 import { renderPptxOoxml } from "./lib/pptx-ooxml.mjs";
 import { renderSpreadsheet } from "./lib/excel-renderer.mjs";
+import {
+  checkForUpdates,
+  getUpdateStateSnapshot,
+  performPluginUpdate,
+  resolvePluginRoot,
+  startBackgroundAutoUpdateLoop,
+} from "./lib/plugin-updater.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,10 +76,12 @@ const STATIC_ROUTES = {
   "/styles.css": {
     file: path.join(UI_DIR, "styles.css"),
     contentType: "text/css; charset=utf-8",
+    noStore: true,
   },
   "/app.js": {
     file: path.join(UI_DIR, "app.js"),
     contentType: "application/javascript; charset=utf-8",
+    noStore: true,
   },
   "/vendor/jszip.min.js": {
     file: resolveVendor("jszip.min.js", ["jszip", "dist", "jszip.min.js"]),
@@ -82,12 +91,8 @@ const STATIC_ROUTES = {
     file: resolveVendor("docx-preview.min.js", ["docx-preview", "dist", "docx-preview.min.js"]),
     contentType: "application/javascript; charset=utf-8",
   },
-  "/vendor/pdf.min.mjs": {
-    file: resolveVendor("pdf.min.mjs", ["pdfjs-dist", "build", "pdf.min.mjs"]),
-    contentType: "application/javascript; charset=utf-8",
-  },
-  "/vendor/pdf.worker.min.mjs": {
-    file: resolveVendor("pdf.worker.min.mjs", ["pdfjs-dist", "build", "pdf.worker.min.mjs"]),
+  "/vendor/pdf-bundle.js": {
+    file: path.join(UI_DIR, "vendor", "pdf-bundle.js"),
     contentType: "application/javascript; charset=utf-8",
   },
   "/vendor/marked.min.js": {
@@ -101,6 +106,9 @@ const STATIC_ROUTES = {
 };
 
 const pptCacheByFile = new Map();
+const pendingChunkUploads = new Map(); // uploadId -> { filename, chunks, totalChunks, received, totalBytes, createdAt }
+const PLUGIN_ROOT = resolvePluginRoot(SIDECAR_ROOT);
+const NO_STORE_HEADERS = { "Cache-Control": "no-store, no-cache, must-revalidate" };
 
 function lruSet(map, key, value, maxEntries) {
   if (map.has(key)) map.delete(key);
@@ -161,17 +169,34 @@ async function readTextPrefixAsync(filePath, maxBytes) {
   }
 }
 
-function readIndexHtml(viewMode, isSidecarEnv, authToken = null) {
-  let html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+function getAssetVersionTag() {
+  try {
+    const appSt = fs.statSync(path.join(UI_DIR, "app.js"));
+    const cssSt = fs.statSync(path.join(UI_DIR, "styles.css"));
+    return `${VERSION}-${Math.floor(Math.max(appSt.mtimeMs, cssSt.mtimeMs))}`;
+  } catch {
+    return VERSION;
+  }
+}
+
+function buildBootScript(viewMode, isSidecarEnv, authToken = null) {
   const bootPayload = {
     viewMode,
     isSidecarEnv,
     version: VERSION,
     ...(authToken ? { authToken } : {}),
   };
-  const bootTag = `<script>window.__RICH_PREVIEW_BOOT__=${JSON.stringify(bootPayload)};</script>`;
-  const preloadTag = isSidecarEnv ? '<script src="/preload.js"></script>\n' : "";
+  return `window.__RICH_PREVIEW_BOOT__=${JSON.stringify(bootPayload)};\n`;
+}
+
+function readIndexHtml(viewMode, isSidecarEnv) {
+  let html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+  const verTag = encodeURIComponent(getAssetVersionTag());
+  const bootPath = viewMode === "sidebar" ? `/boot-sidebar.js?v=${verTag}` : `/boot-aux.js?v=${verTag}`;
+  const preloadTag = isSidecarEnv ? '<script src="/preload.js"></script>\n  ' : "";
+  const bootTag = `<script src="${bootPath}"></script>`;
   html = html.replace("<!--__BOOT_INJECT__-->", `${preloadTag}${bootTag}`);
+  html = html.replace(/__ASSET_VER__/g, verTag);
   return html;
 }
 
@@ -717,12 +742,88 @@ function handleSetActive(body = {}) {
   }
 }
 
+function handleUploadChunk(body = {}) {
+  const uploadId = String(body.uploadId || "").trim();
+  const filename = path.basename(String(body.filename || "file"));
+  const chunkIndex = Number(body.chunkIndex);
+  const totalChunks = Number(body.totalChunks);
+  const base64 = body.base64 || "";
+
+  if (!uploadId || uploadId.length > 80) {
+    return { status: 400, body: { ok: false, error: "无效的 uploadId。" } };
+  }
+  if (isBlockedExecutable(filename) || isSensitivePath(filename)) {
+    return { status: 403, body: { ok: false, error: "安全策略禁止导入可执行程序或敏感凭证文件。" } };
+  }
+  if (
+    !Number.isInteger(chunkIndex) ||
+    !Number.isInteger(totalChunks) ||
+    chunkIndex < 0 ||
+    totalChunks < 1 ||
+    totalChunks > 80 ||
+    chunkIndex >= totalChunks
+  ) {
+    return { status: 400, body: { ok: false, error: "无效的分块上传参数。" } };
+  }
+  if (!base64 || typeof base64 !== "string") {
+    return { status: 400, body: { ok: false, error: "分块数据为空。" } };
+  }
+  const chunkBuf = Buffer.from(base64, "base64");
+  if (chunkBuf.length > 4 * 1024 * 1024) {
+    return { status: 413, body: { ok: false, error: "单个上传分块过大。" } };
+  }
+
+  // Prune stale unfinished uploads older than 10 minutes
+  const now = Date.now();
+  for (const [k, v] of pendingChunkUploads.entries()) {
+    if (now - v.createdAt > 10 * 60 * 1000) pendingChunkUploads.delete(k);
+  }
+
+  let entry = pendingChunkUploads.get(uploadId);
+  if (!entry || entry.totalChunks !== totalChunks || chunkIndex === 0) {
+    entry = {
+      filename,
+      chunks: new Array(totalChunks),
+      totalChunks,
+      received: 0,
+      totalBytes: 0,
+      createdAt: now,
+    };
+    pendingChunkUploads.set(uploadId, entry);
+  }
+
+  if (!entry.chunks[chunkIndex]) entry.received++;
+  entry.chunks[chunkIndex] = chunkBuf;
+  entry.totalBytes += chunkBuf.length;
+
+  if (entry.totalBytes > MAX_BINARY_BYTES) {
+    pendingChunkUploads.delete(uploadId);
+    return { status: 413, body: { ok: false, error: "上传文件超过 50MB 上限。" } };
+  }
+
+  if (entry.received === totalChunks) {
+    pendingChunkUploads.delete(uploadId);
+    const fullBuf = Buffer.concat(entry.chunks);
+    const savedPath = saveUploadedFile(entry.filename, fullBuf);
+    return {
+      status: 200,
+      body: { ok: true, complete: true, path: savedPath, name: entry.filename },
+    };
+  }
+
+  return {
+    status: 200,
+    body: { ok: true, complete: false, received: entry.received, totalChunks },
+  };
+}
+
 function handleSettings(body = {}) {
   try {
     const st = updateSettings(
       {
         ...(body.maxOpenTabs !== undefined ? { maxOpenTabs: body.maxOpenTabs } : {}),
         ...(body.layoutMode !== undefined ? { layoutMode: body.layoutMode } : {}),
+        ...(body.autoUpdate !== undefined ? { autoUpdate: Boolean(body.autoUpdate) } : {}),
       },
       { throwOnError: true }
     );
@@ -733,6 +834,27 @@ function handleSettings(body = {}) {
       body: { ok: false, error: err instanceof Error ? err.message : String(err) },
     };
   }
+}
+
+function handleUpdateStatus() {
+  return { status: 200, body: getUpdateStateSnapshot(PLUGIN_ROOT) };
+}
+
+async function handleCheckUpdate(body = {}) {
+  const res = await checkForUpdates({
+    force: body?.force !== false,
+    pluginRoot: PLUGIN_ROOT,
+  });
+  return { status: 200, body: res };
+}
+
+async function handleApplyUpdate(scheduleRestart = null) {
+  const res = await performPluginUpdate({
+    isAuto: false,
+    pluginRoot: PLUGIN_ROOT,
+    scheduleRestart,
+  });
+  return { status: 200, body: res };
 }
 
 async function handleState() {
@@ -764,7 +886,7 @@ async function startSidecarSdkMode() {
     return new Response(readIndexHtml("aux", true), {
       contentType: "text/html; charset=utf-8",
       status: 200,
-      headers: { "Cache-Control": "no-store" },
+      headers: NO_STORE_HEADERS,
     });
   });
 
@@ -772,7 +894,23 @@ async function startSidecarSdkMode() {
     return new Response(readIndexHtml("sidebar", true), {
       contentType: "text/html; charset=utf-8",
       status: 200,
-      headers: { "Cache-Control": "no-store" },
+      headers: NO_STORE_HEADERS,
+    });
+  });
+
+  app.page("/boot-aux.js", () => {
+    return new Response(buildBootScript("aux", true), {
+      contentType: "application/javascript; charset=utf-8",
+      status: 200,
+      headers: NO_STORE_HEADERS,
+    });
+  });
+
+  app.page("/boot-sidebar.js", () => {
+    return new Response(buildBootScript("sidebar", true), {
+      contentType: "application/javascript; charset=utf-8",
+      status: 200,
+      headers: NO_STORE_HEADERS,
     });
   });
 
@@ -781,29 +919,10 @@ async function startSidecarSdkMode() {
       return new Response(readStaticText(info.file), {
         contentType: info.contentType,
         status: 200,
-        headers: { "Cache-Control": "public, max-age=300" },
+        headers: info.noStore ? NO_STORE_HEADERS : { "Cache-Control": "public, max-age=3600" },
       });
     });
   }
-
-  app.api(
-    "/api/health",
-    async () =>
-      jsonResp({
-        status: 200,
-        body: { ok: true, version: VERSION, capabilities: await detectOfficeCapabilities() },
-      }),
-    "GET"
-  );
-  app.api("/api/state", async () => jsonResp(await handleState()), "GET");
-  app.api("/api/files", async (data) => jsonResp(await handleFiles(data || {})), "POST");
-  app.api("/api/preview", async (data) => jsonResp(await handlePreview(data || {})), "POST");
-  app.api("/api/ppt-slide", async (data) => jsonResp(await handlePptSlide(data || {})), "POST");
-  app.api("/api/watch", async (data) => jsonResp(handleWatch(data || {})), "POST");
-  app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
-  app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
-  app.api("/api/set-active", async (data) => jsonResp(handleSetActive(data || {})), "POST");
-  app.api("/api/settings", async (data) => jsonResp(handleSettings(data || {})), "POST");
 
   let closing = false;
   const shutdown = async () => {
@@ -816,10 +935,44 @@ async function startSidecarSdkMode() {
     }
     process.exit(0);
   };
+  const scheduleSidecarRestart = () => {
+    setTimeout(() => {
+      void shutdown();
+    }, 450);
+  };
+
+  app.api(
+    "/api/health",
+    async () =>
+      jsonResp({
+        status: 200,
+        body: { ok: true, version: VERSION, capabilities: await detectOfficeCapabilities() },
+      }),
+    "GET"
+  );
+  app.api("/api/state", async () => jsonResp(await handleState()), "GET");
+  app.api("/api/update-status", async () => jsonResp(handleUpdateStatus()), "GET");
+  app.api("/api/check-update", async (data) => jsonResp(await handleCheckUpdate(data || {})), "POST");
+  app.api(
+    "/api/apply-update",
+    async () => jsonResp(await handleApplyUpdate(scheduleSidecarRestart)),
+    "POST"
+  );
+  app.api("/api/files", async (data) => jsonResp(await handleFiles(data || {})), "POST");
+  app.api("/api/preview", async (data) => jsonResp(await handlePreview(data || {})), "POST");
+  app.api("/api/ppt-slide", async (data) => jsonResp(await handlePptSlide(data || {})), "POST");
+  app.api("/api/watch", async (data) => jsonResp(handleWatch(data || {})), "POST");
+  app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
+  app.api("/api/upload-chunk", async (data) => jsonResp(handleUploadChunk(data || {})), "POST");
+  app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
+  app.api("/api/set-active", async (data) => jsonResp(handleSetActive(data || {})), "POST");
+  app.api("/api/settings", async (data) => jsonResp(handleSettings(data || {})), "POST");
+
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 
   await app.run();
+  startBackgroundAutoUpdateLoop({ pluginRoot: PLUGIN_ROOT, scheduleRestart: scheduleSidecarRestart });
 }
 
 function readRequestJson(req) {
@@ -900,7 +1053,7 @@ async function startStandaloneMode(port) {
 
     try {
       if (req.method === "GET" && (pathname === "/" || pathname === "/full")) {
-        const html = readIndexHtml(pathname === "/full" ? "sidebar" : "aux", false, authToken);
+        const html = readIndexHtml(pathname === "/full" ? "sidebar" : "aux", false);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
@@ -909,10 +1062,21 @@ async function startStandaloneMode(port) {
         res.end(html);
         return;
       }
+      if (req.method === "GET" && (pathname === "/boot-aux.js" || pathname === "/boot-sidebar.js")) {
+        const mode = pathname === "/boot-sidebar.js" ? "sidebar" : "aux";
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(buildBootScript(mode, false, authToken));
+        return;
+      }
       if (req.method === "GET" && STATIC_ROUTES[pathname]) {
         const info = STATIC_ROUTES[pathname];
         res.writeHead(200, {
           "Content-Type": info.contentType,
+          "Cache-Control": info.noStore ? "no-store" : "public, max-age=3600",
           "X-Content-Type-Options": "nosniff",
         });
         res.end(readStaticText(info.file));
@@ -946,6 +1110,10 @@ async function startStandaloneMode(port) {
         sendJson(await handleState());
         return;
       }
+      if (req.method === "GET" && pathname === "/api/update-status") {
+        sendJson(handleUpdateStatus());
+        return;
+      }
       if (req.method === "POST") {
         const body = await readRequestJson(req);
         if (pathname === "/api/files") return sendJson(await handleFiles(body));
@@ -953,9 +1121,12 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/ppt-slide") return sendJson(await handlePptSlide(body));
         if (pathname === "/api/watch") return sendJson(handleWatch(body));
         if (pathname === "/api/upload") return sendJson(handleUpload(body));
+        if (pathname === "/api/upload-chunk") return sendJson(handleUploadChunk(body));
         if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
         if (pathname === "/api/set-active") return sendJson(handleSetActive(body));
         if (pathname === "/api/settings") return sendJson(handleSettings(body));
+        if (pathname === "/api/check-update") return sendJson(await handleCheckUpdate(body));
+        if (pathname === "/api/apply-update") return sendJson(await handleApplyUpdate(null));
       }
       res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: false, error: `Not found: ${pathname}` }));

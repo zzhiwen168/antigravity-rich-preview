@@ -1,4 +1,7 @@
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.4.0" };
+(function () {
+"use strict";
+
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.5.0" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -10,6 +13,7 @@ const els = {
   btnRefresh: document.getElementById("btnRefresh"),
   btnCopyActivePath: document.getElementById("btnCopyActivePath"),
   btnOpenExternal: document.getElementById("btnOpenExternal"),
+  btnUpdatePill: document.getElementById("btnUpdatePill"),
   btnSettings: document.getElementById("btnSettings"),
   settingsPopover: document.getElementById("settingsPopover"),
   settingsUsage: document.getElementById("settingsUsage"),
@@ -19,6 +23,11 @@ const els = {
   settingMaxTabsRange: document.getElementById("settingMaxTabsRange"),
   btnSetLayoutTabs: document.getElementById("btnSetLayoutTabs"),
   btnSetLayoutSplit: document.getElementById("btnSetLayoutSplit"),
+  updateCurrentVer: document.getElementById("updateCurrentVer"),
+  updateStatusText: document.getElementById("updateStatusText"),
+  chkAutoUpdate: document.getElementById("chkAutoUpdate"),
+  btnCheckUpdate: document.getElementById("btnCheckUpdate"),
+  btnApplyUpdate: document.getElementById("btnApplyUpdate"),
   btnCloseUnpinned: document.getElementById("btnCloseUnpinned"),
   btnCloseSettings: document.getElementById("btnCloseSettings"),
   tabBar: document.getElementById("tabBar"),
@@ -60,7 +69,9 @@ const appState = {
   settings: {
     maxOpenTabs: 3,
     layoutMode: "tabs", // "tabs" | "split"
+    autoUpdate: true,
   },
+  updateStatus: null,
   tabs: [], // TabSession[]
   activeTabId: null,
   nextTabSeq: 1,
@@ -418,6 +429,11 @@ function syncSettingsUi() {
   els.btnLayoutSplit.textContent = count > 1 ? `分屏 (${count})` : "分屏";
   els.btnSetLayoutTabs.classList.toggle("active", layout === "tabs");
   els.btnSetLayoutSplit.classList.toggle("active", layout === "split");
+  if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
+  if (els.updateCurrentVer) {
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.5.0";
+    els.updateCurrentVer.textContent = `v${ver}`;
+  }
 
   els.panesHost.classList.toggle("split-mode", layout === "split" && count > 1);
 }
@@ -431,6 +447,9 @@ async function applySettings(partial, persist = true) {
   }
   if (partial.layoutMode === "tabs" || partial.layoutMode === "split") {
     appState.settings.layoutMode = partial.layoutMode;
+  }
+  if (partial.autoUpdate !== undefined) {
+    appState.settings.autoUpdate = Boolean(partial.autoUpdate);
   }
 
   // Immediately enforce lowered tab cap to free memory
@@ -450,6 +469,7 @@ async function applySettings(partial, persist = true) {
       await apiPost("/api/settings", {
         maxOpenTabs: appState.settings.maxOpenTabs,
         layoutMode: appState.settings.layoutMode,
+        autoUpdate: appState.settings.autoUpdate,
       });
     } catch {
       // ignore offline persist failure
@@ -900,7 +920,11 @@ async function discoverWorkspaces() {
   const roots = [];
   try {
     if (window.sidecar && typeof window.sidecar.getWorkspaceUris === "function") {
-      const uris = await window.sidecar.getWorkspaceUris();
+      // Never hang forever if Antigravity host has not pushed initial workspace-change yet
+      const uris = await Promise.race([
+        window.sidecar.getWorkspaceUris(),
+        new Promise((resolve) => setTimeout(() => resolve([]), 400)),
+      ]);
       if (Array.isArray(uris)) {
         for (const u of uris) {
           if (typeof u === "string") roots.push(u);
@@ -936,21 +960,27 @@ async function refreshFileLists(extraRoots = []) {
 }
 
 async function ensurePdfJs() {
+  if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
+    return window.pdfjsLib;
+  }
   if (pdfjsLibPromise) return pdfjsLibPromise;
-  pdfjsLibPromise = (async () => {
-    const pdfjs = await import("/vendor/pdf.min.mjs");
-    try {
-      const workerRes = await rawFetch("/vendor/pdf.worker.min.mjs");
-      const workerCode = await workerRes.text();
-      const blobUrl = URL.createObjectURL(
-        new Blob([workerCode], { type: "application/javascript" })
-      );
-      pdfjs.GlobalWorkerOptions.workerSrc = blobUrl;
-    } catch {
-      pdfjs.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.mjs";
-    }
-    return pdfjs;
-  })();
+  pdfjsLibPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.5.0")}`;
+    script.onload = () => {
+      if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
+        resolve(window.pdfjsLib);
+      } else {
+        pdfjsLibPromise = null;
+        reject(new Error("PDF.js 离线引擎未能正确初始化。"));
+      }
+    };
+    script.onerror = () => {
+      pdfjsLibPromise = null;
+      reject(new Error("无法加载离线 PDF.js 渲染包（/vendor/pdf-bundle.js）。"));
+    };
+    document.head.appendChild(script);
+  });
   return pdfjsLibPromise;
 }
 
@@ -1581,12 +1611,8 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
   if (myGen !== tab.loadGen) return;
   const bytes = base64ToUint8Array(data.base64);
 
-  let pdfDoc;
-  try {
-    pdfDoc = await pdfjs.getDocument({ data: bytes }).promise;
-  } catch {
-    pdfDoc = await pdfjs.getDocument({ data: bytes, disableWorker: true }).promise;
-  }
+  // Always run in bundled worker-free mode to avoid Sidecar CSP worker/blob restrictions
+  const pdfDoc = await pdfjs.getDocument({ data: bytes, disableWorker: true }).promise;
   if (myGen !== tab.loadGen) {
     pdfDoc.destroy?.();
     return;
@@ -2418,24 +2444,207 @@ function renderTextViewer(tab, data, meta) {
 // Local File Upload & Drag-Drop (Supports Dropping Multiple Files at Once!)
 // =========================================================================
 
+function bytesToBase64(bytes) {
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+function setGlobalLoading(show, msg = "正在加载文件...") {
+  if (!els.loadingOverlay) return;
+  if (els.loadingText) els.loadingText.textContent = msg;
+  els.loadingOverlay.classList.toggle("hidden", !show);
+}
+
+async function uploadSingleLocalFile(file) {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const SINGLE_LIMIT = 1500 * 1024; // <= 1.5 MB single POST
+  const CHUNK_BYTES = 1200 * 1024; // ~1.6 MB base64 per chunk -> safe under any Sidecar proxy limit
+
+  if (bytes.length <= SINGLE_LIMIT) {
+    const up = await apiPost("/api/upload", {
+      filename: file.name,
+      base64: bytesToBase64(bytes),
+    });
+    if (!up.ok) throw new Error(up.error || "导入失败");
+    return up;
+  }
+
+  const uploadId = `u_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const totalChunks = Math.ceil(bytes.length / CHUNK_BYTES);
+  let lastRes = null;
+  for (let i = 0; i < totalChunks; i++) {
+    const pct = Math.round(((i + 1) / totalChunks) * 100);
+    setGlobalLoading(true, `正在导入 ${file.name} (${pct}%)...`);
+    const slice = bytes.subarray(i * CHUNK_BYTES, Math.min(bytes.length, (i + 1) * CHUNK_BYTES));
+    const res = await apiPost("/api/upload-chunk", {
+      uploadId,
+      filename: file.name,
+      chunkIndex: i,
+      totalChunks,
+      base64: bytesToBase64(slice),
+    });
+    if (!res.ok) throw new Error(res.error || "分块上传失败");
+    lastRes = res;
+  }
+  if (!lastRes || !lastRes.path) throw new Error("文件上传未完成。");
+  return lastRes;
+}
+
 async function handleLocalBrowserFiles(fileList) {
   const files = Array.from(fileList || []).slice(0, appState.settings.maxOpenTabs);
+  if (files.length === 0) return;
   for (const file of files) {
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = "";
-      const chunk = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-      }
-      const base64 = btoa(binary);
-      const up = await apiPost("/api/upload", { filename: file.name, base64 });
-      if (!up.ok) throw new Error(up.error || "导入失败");
-      await openFile(up.path, { mode: "auto" });
+      setGlobalLoading(true, `正在导入 ${file.name}...`);
+      const up = await uploadSingleLocalFile(file);
+      setGlobalLoading(false);
+      await openFile(up.path, { mode: "auto", forceReload: true });
+      showToast(`已载入预览：${file.name}`);
     } catch (err) {
-      showGlobalNotice(`导入 ${file.name} 失败：${err instanceof Error ? err.message : err}`, 5000);
+      setGlobalLoading(false);
+      showGlobalNotice(`导入 ${file.name} 失败：${err instanceof Error ? err.message : err}`, 6000);
     }
+  }
+}
+
+// =========================================================================
+// Auto-Update UI & Post-Upgrade Live Reload
+// =========================================================================
+
+function renderUpdateUi(status) {
+  if (!status) return;
+  appState.updateStatus = status;
+  if (els.updateCurrentVer) {
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.5.0"}`;
+  }
+  if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
+    els.chkAutoUpdate.checked = status.autoUpdate;
+  }
+  const hasUpdate = Boolean(status.updateAvailable);
+  els.btnSettings?.classList.toggle("has-update", hasUpdate);
+  if (els.btnUpdatePill) {
+    els.btnUpdatePill.classList.toggle("hidden", !hasUpdate);
+    if (hasUpdate) {
+      els.btnUpdatePill.textContent = `⬆ v${status.latestVersion}`;
+      els.btnUpdatePill.title = `发现新版本 v${status.latestVersion}（当前 v${status.currentVersion}），点击打开更新面板`;
+    }
+  }
+  if (els.btnApplyUpdate) {
+    els.btnApplyUpdate.classList.toggle("hidden", !hasUpdate);
+    els.btnApplyUpdate.disabled = Boolean(status.isUpdating);
+    els.btnApplyUpdate.textContent = status.isUpdating
+      ? "正在更新..."
+      : hasUpdate
+      ? `立即更新至 v${status.latestVersion}`
+      : "立即更新";
+  }
+  if (els.btnCheckUpdate) {
+    els.btnCheckUpdate.disabled = Boolean(status.isChecking || status.isUpdating);
+    els.btnCheckUpdate.textContent = status.isChecking ? "检查中..." : "检查更新";
+  }
+  if (els.updateStatusText) {
+    if (status.isUpdating) {
+      els.updateStatusText.textContent = "正在下载并校验更新包，请稍候...";
+    } else if (status.isChecking) {
+      els.updateStatusText.textContent = "正在连接 GitHub 检查最新版本...";
+    } else if (hasUpdate) {
+      els.updateStatusText.textContent = `发现新版本 v${status.latestVersion}（当前 v${status.currentVersion}），支持一键无感更新。`;
+    } else if (status.lastError) {
+      els.updateStatusText.textContent = `上次检查提示：${status.lastError}`;
+    } else if (status.checkedAt) {
+      const t = new Date(status.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      els.updateStatusText.textContent = `已是最新版本（上次检查 ${t}）`;
+    } else {
+      els.updateStatusText.textContent = `当前版本 v${status.currentVersion || BOOT.version}，支持自动检查 GitHub 发布。`;
+    }
+  }
+}
+
+async function refreshUpdateStatus() {
+  try {
+    const res = await apiGet("/api/update-status");
+    if (res && res.currentVersion) renderUpdateUi(res);
+  } catch {
+    // ignore
+  }
+}
+
+async function checkUpdateNow() {
+  if (els.btnCheckUpdate) {
+    els.btnCheckUpdate.disabled = true;
+    els.btnCheckUpdate.textContent = "检查中...";
+  }
+  if (els.updateStatusText) els.updateStatusText.textContent = "正在连接 GitHub 检查最新版本...";
+  try {
+    const res = await apiPost("/api/check-update", { force: true });
+    renderUpdateUi(res);
+    if (res.updateAvailable) {
+      showToast(`发现新版本 v${res.latestVersion}！`);
+    } else if (res.ok) {
+      showToast(`已是最新版本 v${res.currentVersion}`);
+    } else if (res.error) {
+      showToast(`检查更新失败：${res.error}`);
+    }
+  } catch (err) {
+    if (els.updateStatusText) {
+      els.updateStatusText.textContent = `检查更新失败：${err instanceof Error ? err.message : err}`;
+    }
+  } finally {
+    if (els.btnCheckUpdate) {
+      els.btnCheckUpdate.disabled = false;
+      els.btnCheckUpdate.textContent = "检查更新";
+    }
+  }
+}
+
+function waitForRestartAndReload(targetVersion) {
+  let attempts = 0;
+  const poll = async () => {
+    attempts++;
+    try {
+      const h = await apiGet("/api/health");
+      if (h && h.ok && (!targetVersion || h.version === targetVersion || attempts >= 6)) {
+        window.location.reload();
+        return;
+      }
+    } catch {
+      // sidecar restarting
+    }
+    if (attempts < 25) {
+      setTimeout(poll, 700);
+    } else {
+      window.location.reload();
+    }
+  };
+  setTimeout(poll, 900);
+}
+
+async function applyUpdateNow() {
+  if (els.btnApplyUpdate) {
+    els.btnApplyUpdate.disabled = true;
+    els.btnApplyUpdate.textContent = "正在更新...";
+  }
+  if (els.updateStatusText) els.updateStatusText.textContent = "正在下载更新包并执行安全校验...";
+  try {
+    const res = await apiPost("/api/apply-update", {});
+    if (res.ok) {
+      showToast(res.message || `已升级至 v${res.currentVersion}`);
+      if (els.updateStatusText) {
+        els.updateStatusText.textContent = res.message || `已升级至 v${res.currentVersion}，正在重载...`;
+      }
+      waitForRestartAndReload(res.currentVersion);
+      return;
+    }
+    showGlobalNotice(res.message || "更新未执行", 5000);
+    await refreshUpdateStatus();
+  } catch (err) {
+    showGlobalNotice(`更新失败：${err instanceof Error ? err.message : err}`, 5000);
+    await refreshUpdateStatus();
   }
 }
 
@@ -2454,7 +2663,8 @@ async function pollStateAndWatch() {
       if (st.settings) {
         const changed =
           st.settings.maxOpenTabs !== appState.settings.maxOpenTabs ||
-          st.settings.layoutMode !== appState.settings.layoutMode;
+          st.settings.layoutMode !== appState.settings.layoutMode ||
+          Boolean(st.settings.autoUpdate !== false) !== Boolean(appState.settings.autoUpdate !== false);
         if (changed) {
           applySettings(st.settings, false);
         }
@@ -2494,23 +2704,45 @@ async function pollStateAndWatch() {
 // Event Wiring & Bootstrap
 // =========================================================================
 
-els.btnToggleDrawer.addEventListener("click", () => setDrawerOpen(!appState.drawerOpen));
-els.btnEmptyDrawer.addEventListener("click", () => setDrawerOpen(true));
-els.btnEmptyPick.addEventListener("click", () => els.filePicker.click());
+els.btnToggleDrawer?.addEventListener("click", () => setDrawerOpen(!appState.drawerOpen));
+els.btnEmptyDrawer?.addEventListener("click", () => setDrawerOpen(true));
+els.btnEmptyPick?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    els.filePicker?.click();
+  }
+});
 
-els.pathForm.addEventListener("submit", (e) => {
+els.pathForm?.addEventListener("submit", (e) => {
   e.preventDefault();
-  const val = els.pathInput.value.trim();
+  const val = els.pathInput?.value.trim() || "";
   if (val) openFile(val, { mode: "auto", explicitUserPath: true });
 });
 
-els.filePicker.setAttribute("multiple", "true");
-els.filePicker.addEventListener("change", (e) => {
-  const files = e.target.files;
-  if (files && files.length > 0) {
+els.filePicker?.setAttribute("multiple", "true");
+els.filePicker?.addEventListener("change", (e) => {
+  const files = e.target.files ? Array.from(e.target.files) : [];
+  e.target.value = "";
+  if (files.length > 0) {
     handleLocalBrowserFiles(files);
   }
-  e.target.value = "";
+});
+
+els.btnUpdatePill?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleSettingsPopover(true);
+});
+
+els.chkAutoUpdate?.addEventListener("change", (e) => {
+  applySettings({ autoUpdate: Boolean(e.target.checked) }, true);
+});
+
+els.btnCheckUpdate?.addEventListener("click", () => {
+  void checkUpdateNow();
+});
+
+els.btnApplyUpdate?.addEventListener("click", () => {
+  void applyUpdateNow();
 });
 
 els.btnAutoReload.addEventListener("click", () => {
@@ -2580,10 +2812,12 @@ els.btnTabQuota.addEventListener("click", (e) => {
 els.btnCloseSettings.addEventListener("click", () => toggleSettingsPopover(false));
 document.addEventListener("click", (e) => {
   if (
+    els.settingsPopover &&
     !els.settingsPopover.classList.contains("hidden") &&
     !els.settingsPopover.contains(e.target) &&
-    !els.btnSettings.contains(e.target) &&
-    !els.btnTabQuota.contains(e.target)
+    !els.btnSettings?.contains(e.target) &&
+    !els.btnTabQuota?.contains(e.target) &&
+    !els.btnUpdatePill?.contains(e.target)
   ) {
     toggleSettingsPopover(false);
   }
@@ -2700,8 +2934,24 @@ document.addEventListener("visibilitychange", () => {
 async function boot() {
   setDrawerOpen(appState.drawerOpen);
   syncSettingsUi();
-  await Promise.all([refreshFileLists(), pollStateAndWatch()]);
+  try {
+    if (window.sidecar && typeof window.sidecar.onWorkspaceChange === "function") {
+      window.sidecar.onWorkspaceChange((uris) => {
+        if (Array.isArray(uris) && uris.length > 0) {
+          void refreshFileLists(uris);
+        }
+      });
+    }
+  } catch {
+    // ignore
+  }
+  await Promise.all([refreshFileLists(), pollStateAndWatch(), refreshUpdateStatus()]);
   scheduleNextPoll();
 }
 
+window.addEventListener("error", (ev) => {
+  if (ev?.message) showGlobalNotice(`界面异常：${ev.message}`, 6000);
+});
+
 boot();
+})();
