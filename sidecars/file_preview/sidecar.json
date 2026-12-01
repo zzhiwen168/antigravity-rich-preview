@@ -1,6 +1,6 @@
 {
   "command": "node",
-  "args": ["main.mjs"],
+  "args": ["dist/main.mjs"],
   "restart_policy": "always",
   "display_name": "Rich File Preview",
   "description": "High-fidelity side-pane previewer for HTML (including web PPT decks), PowerPoint (.pptx/.ppt), Word (.docx/.doc), Excel (.xlsx/.csv), PDF, Markdown, and images.",

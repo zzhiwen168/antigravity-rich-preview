@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+function parseArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && process.argv[idx + 1] ? path.resolve(process.argv[idx + 1]) : null;
+}
+
+const DEPS_ROOT = parseArg("--deps-root") || REPO_ROOT;
+const MCP_NM = path.join(DEPS_ROOT, "mcp", "node_modules");
+const SIDECAR_NM = path.join(DEPS_ROOT, "sidecars", "file_preview", "node_modules");
+
+if (!fs.existsSync(path.join(MCP_NM, "esbuild"))) {
+  console.error(`Missing esbuild in ${MCP_NM}. Run "npm run setup" first.`);
+  process.exit(1);
+}
+
+const mcpRequire = createRequire(path.join(DEPS_ROOT, "mcp", "package.json"));
+const { build } = mcpRequire("esbuild");
+
+const NODE_PATHS = [MCP_NM, SIDECAR_NM];
+const ESM_CJS_BANNER =
+  'import { createRequire as __rpCreateRequire } from "node:module"; const require = __rpCreateRequire(import.meta.url);';
+
+async function buildMcpAppHtml() {
+  const appEntry = path.join(REPO_ROOT, "mcp", "app", "viewer.mjs");
+  const cssPath = path.join(REPO_ROOT, "mcp", "app", "viewer.css");
+  const outPath = path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html");
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  // Resolve pdfjs-dist imports from SIDECAR_NM even when DEPS_ROOT !== REPO_ROOT
+  const pdfAliasPlugin = {
+    name: "resolve-deps-root",
+    setup(b) {
+      b.onResolve({ filter: /pdfjs-dist\/build\/(pdf(?:\.worker)?\.min\.mjs)$/ }, (args) => {
+        const m = args.path.match(/(pdf(?:\.worker)?\.min\.mjs)$/);
+        return { path: path.join(SIDECAR_NM, "pdfjs-dist", "build", m[1]) };
+      });
+    },
+  };
+
+  const res = await build({
+    entryPoints: [appEntry],
+    bundle: true,
+    minify: true,
+    format: "iife",
+    platform: "browser",
+    target: ["es2022"],
+    nodePaths: NODE_PATHS,
+    plugins: [pdfAliasPlugin],
+    write: false,
+    define: { "process.env.NODE_ENV": '"production"' },
+  });
+
+  const bundledJs = res.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+  const css = fs.readFileSync(cssPath, "utf8");
+  const jszipJs = fs
+    .readFileSync(path.join(SIDECAR_NM, "jszip", "dist", "jszip.min.js"), "utf8")
+    .replace(/<\/script/gi, "<\\/script");
+  const docxPreviewJs = fs
+    .readFileSync(path.join(SIDECAR_NM, "docx-preview", "dist", "docx-preview.min.js"), "utf8")
+    .replace(/<\/script/gi, "<\\/script");
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rich File Preview</title>
+  <style id="rp-viewer-style">${css}</style>
+</head>
+<body>
+  <div id="rp-root">
+    <header id="rp-topbar">
+      <div class="rp-file-meta">
+        <span id="rp-badge" class="rp-badge">FILE</span>
+        <span id="rp-filename" class="rp-filename">加载中...</span>
+      </div>
+      <div id="rp-controls" class="rp-controls"></div>
+    </header>
+    <div id="rp-notice" class="rp-hidden"></div>
+    <main id="rp-stage">
+      <div id="rp-loading">
+        <div class="rp-spinner"></div>
+        <div id="rp-loading-text" class="rp-loading-text">正在连接 Antigravity 视图...</div>
+      </div>
+      <div id="rp-mount"></div>
+    </main>
+  </div>
+  <script>${jszipJs}</script>
+  <script>${docxPreviewJs}</script>
+  <script>${bundledJs}</script>
+</body>
+</html>
+`;
+
+  fs.writeFileSync(outPath, html, "utf8");
+  console.log(`[1/4] Built mcp/dist/file-viewer.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KB)`);
+}
+
+async function buildMcpServer() {
+  const outPath = path.join(REPO_ROOT, "mcp", "dist", "server.mjs");
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  await build({
+    entryPoints: [path.join(REPO_ROOT, "mcp", "server.mjs")],
+    outfile: outPath,
+    bundle: true,
+    minify: true,
+    platform: "node",
+    format: "esm",
+    target: ["node20"],
+    nodePaths: NODE_PATHS,
+    banner: { js: ESM_CJS_BANNER },
+  });
+  const kb = (fs.statSync(outPath).size / 1024).toFixed(1);
+  console.log(`[2/4] Built mcp/dist/server.mjs (${kb} KB)`);
+}
+
+async function buildSidecarServer() {
+  const outPath = path.join(REPO_ROOT, "sidecars", "file_preview", "dist", "main.mjs");
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  await build({
+    entryPoints: [path.join(REPO_ROOT, "sidecars", "file_preview", "main.mjs")],
+    outfile: outPath,
+    bundle: true,
+    minify: true,
+    platform: "node",
+    format: "esm",
+    target: ["node20"],
+    external: ["sidecar_sdk"],
+    nodePaths: NODE_PATHS,
+    banner: { js: ESM_CJS_BANNER },
+  });
+  const kb = (fs.statSync(outPath).size / 1024).toFixed(1);
+  console.log(`[3/4] Built sidecars/file_preview/dist/main.mjs (${kb} KB)`);
+}
+
+function copySidecarVendors() {
+  const vendorDir = path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "vendor");
+  fs.mkdirSync(vendorDir, { recursive: true });
+  const files = [
+    ["jszip.min.js", ["jszip", "dist", "jszip.min.js"]],
+    ["docx-preview.min.js", ["docx-preview", "dist", "docx-preview.min.js"]],
+    ["pdf.min.mjs", ["pdfjs-dist", "build", "pdf.min.mjs"]],
+    ["pdf.worker.min.mjs", ["pdfjs-dist", "build", "pdf.worker.min.mjs"]],
+    ["marked.min.js", ["marked", "marked.min.js"]],
+  ];
+  let totalBytes = 0;
+  for (const [name, relParts] of files) {
+    const src = path.join(SIDECAR_NM, ...relParts);
+    const dst = path.join(vendorDir, name);
+    fs.copyFileSync(src, dst);
+    totalBytes += fs.statSync(dst).size;
+  }
+  console.log(`[4/4] Copied 5 sidecar vendor bundles (${(totalBytes / 1024).toFixed(1)} KB)`);
+}
+
+await buildMcpAppHtml();
+await buildMcpServer();
+await buildSidecarServer();
+copySidecarVendors();
+console.log("All zero-dependency plugin bundles built successfully!");

@@ -23,7 +23,9 @@ import { renderSpreadsheet } from "../sidecars/file_preview/lib/excel-renderer.m
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const VIEWER_HTML_PATH = path.join(__dirname, "dist", "file-viewer.html");
+const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
+  ? path.join(__dirname, "file-viewer.html")
+  : path.join(__dirname, "dist", "file-viewer.html");
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";

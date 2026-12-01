@@ -8,18 +8,23 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const TARGET_DIR = path.join(os.homedir(), ".gemini", "config", "plugins", "rich-preview");
+const REBUILD = process.argv.includes("--rebuild");
 
 const COPY_ITEMS = [
   "plugin.json",
+  "README.md",
   "mcp_config.json",
   "assets",
   "rules",
   "skills",
-  "mcp",
-  "sidecars",
+  "mcp/dist",
+  "sidecars/file_preview/sidecar.json",
+  "sidecars/file_preview/dist",
+  "sidecars/file_preview/lib/scripts",
+  "sidecars/file_preview/ui",
 ];
 
-const SKIP_NAMES = new Set(["node_modules", "dist", ".git", ".DS_Store", "Thumbs.db"]);
+const SKIP_NAMES = new Set(["node_modules", ".git", ".DS_Store", "Thumbs.db"]);
 
 function copyFiltered(src, dest) {
   const st = fs.statSync(src);
@@ -42,12 +47,21 @@ function run(cmd, args, cwd) {
     stdio: "inherit",
     shell: process.platform === "win32",
   });
-  if (res.status !== 0) {
-    process.exit(res.status || 1);
-  }
+  if (res.status !== 0) process.exit(res.status || 1);
 }
 
-console.log(`Installing Rich File Preview into: ${TARGET_DIR}`);
+const prebuiltMissing =
+  !fs.existsSync(path.join(REPO_ROOT, "mcp", "dist", "server.mjs")) ||
+  !fs.existsSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html")) ||
+  !fs.existsSync(path.join(REPO_ROOT, "sidecars", "file_preview", "dist", "main.mjs"));
+
+if (REBUILD || prebuiltMissing) {
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  run(npmCmd, ["run", "setup"], REPO_ROOT);
+  run(process.execPath, [path.join(REPO_ROOT, "scripts", "build.mjs")], REPO_ROOT);
+}
+
+console.log(`Installing self-contained Rich File Preview into: ${TARGET_DIR}`);
 fs.mkdirSync(TARGET_DIR, { recursive: true });
 
 for (const item of COPY_ITEMS) {
@@ -58,12 +72,7 @@ for (const item of COPY_ITEMS) {
   }
 }
 
-const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-run(npmCmd, ["--prefix", path.join(TARGET_DIR, "sidecars", "file_preview"), "install", "--no-audit", "--no-fund"], TARGET_DIR);
-run(npmCmd, ["--prefix", path.join(TARGET_DIR, "mcp"), "install", "--no-audit", "--no-fund"], TARGET_DIR);
-run(process.execPath, [path.join(TARGET_DIR, "mcp", "build-app.mjs")], TARGET_DIR);
-
-console.log("\nRich File Preview installed successfully!");
+console.log("\nRich File Preview installed successfully (zero npm install required)!");
 console.log("Next steps in Antigravity Desktop:");
 console.log("  1. Open Customizations -> Installed -> Rich File Preview.");
 console.log("  2. Ensure the plugin and its Rich File Preview sidecar are enabled (restart MCP if upgrading).");

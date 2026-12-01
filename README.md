@@ -1,8 +1,8 @@
-# Antigravity Rich File Preview
+# Rich File Preview (Antigravity Plugin)
 
-> 高保真 **Google Antigravity 桌面版** 侧边栏富文件渲染插件 —— 点击文件即自动渲染 **HTML / 网页 PPT、PowerPoint、Word、Excel / CSV**，并附带独立 Sidecar 文件预览面板与 Agent MCP 联动能力。
+> 高保真 **Google Antigravity 桌面版** 侧边栏富文件渲染插件（**零 `npm install` 开箱即用**）—— 点击文件即自动渲染 **HTML / 网页 PPT、PowerPoint、Word、Excel / CSV**，并附带独立 Sidecar 文件预览面板与 Agent MCP 联动能力。
 >
-> A rich file viewer plugin for **Google Antigravity Desktop** combining an **MCP App custom file viewer** (click-to-render right in file tabs) and a **Sidecar auxiliary pane** for HTML, web slide decks, PowerPoint, Word, Excel, PDF, Markdown, and images.
+> A **zero-install, self-contained** rich file viewer plugin for **Google Antigravity Desktop** combining an **MCP App custom file viewer** (click-to-render right in file tabs) and a **Sidecar auxiliary pane** for HTML, web slide decks, PowerPoint, Word, Excel, PDF, Markdown, and images.
 
 ---
 
@@ -40,25 +40,28 @@
 ## 环境要求 / Requirements
 
 - **Google Antigravity Desktop**（支持 MCP Apps `v2.34.0+` 与 Sidecar UI）
-- **Node.js 20+**
+- **零运行时依赖**：所有 MCP / Sidecar 运行时与离线渲染库已预打包内置，无需执行 `npm install`（Antigravity 内置 Node.js 运行时即可直接运行）。
 - **可选（用于 `.pptx`/`.ppt`/`.doc` 高保真 Office 渲染）**：
   - Windows：已安装 Microsoft Office（PowerPoint / Word）或 LibreOffice
   - macOS / Linux：已安装 LibreOffice（未安装时 `.pptx` / `.docx` / `.xlsx` / `.html` 仍可直接通过内置纯 JS 引擎渲染）
 
 ---
 
-## 一键安装 / Quick Install
+## 安装方式 / Install
+
+### 方式一：通过 Antigravity CLI 一键安装（推荐）
+
+```bash
+agy plugin install zzhiwen168/antigravity-rich-preview
+```
+
+### 方式二：克隆后秒装（零 `npm install`）
 
 ```bash
 git clone https://github.com/zzhiwen168/antigravity-rich-preview.git
 cd antigravity-rich-preview
 node scripts/install.mjs
 ```
-
-安装脚本会自动完成：
-1. 将插件文件部署到 `~/.gemini/config/plugins/rich-preview/`
-2. 安装 `sidecars/file_preview` 与 `mcp` 依赖
-3. 打包离线单文件 MCP App 查看器 `mcp/dist/file-viewer.html`
 
 安装完成后，在 **Antigravity Desktop** 中：
 1. 打开 **Customizations → Installed → Rich File Preview**。
@@ -71,38 +74,39 @@ node scripts/install.mjs
 
 ```text
 antigravity-rich-preview/
-├── plugin.json                        # Antigravity 插件清单
-├── mcp_config.json                    # MCP 服务配置
-├── assets/logo.svg                    # 插件图标
+├── plugin.json                        # Antigravity 插件清单（符合官方 v1 Schema）
+├── mcp_config.json                    # MCP 服务配置（指向预打包 mcp/dist/server.mjs）
+├── assets/logo.svg                    # 1:1 矢量图标
 ├── rules/AGENTS.md                    # Agent 自动联动规则
 ├── skills/rich-preview/SKILL.md       # Agent 技能说明
-├── scripts/install.mjs                # 跨平台一键安装与构建脚本
+├── scripts/
+│   ├── build.mjs                      # 自包含零依赖打包脚本
+│   └── install.mjs                    # 跨平台一键安装脚本
 ├── mcp/
-│   ├── server.mjs                     # MCP 服务端（type: "file" 入口 + app-only 渲染工具）
-│   ├── build-app.mjs                  # esbuild 单文件打包脚本
-│   └── app/
-│       ├── viewer.mjs                 # 自定义文件查看器前端（HTML / PPT / Word / Excel）
-│       └── viewer.css                 # 非 HTML 文件查看器样式
+│   ├── dist/                          # 预打包零依赖 MCP 服务端 + 单文件 MCP App 查看器
+│   ├── server.mjs                     # MCP 服务端源码
+│   └── app/                           # MCP App 查看器源码（HTML / PPT / Word / Excel）
 └── sidecars/file_preview/
     ├── sidecar.json                   # Sidecar AUX_PANE / SIDEBAR 配置
-    ├── main.mjs                       # Sidecar 服务（支持 --standalone-port 本地调试）
+    ├── dist/                          # 预打包零依赖 Sidecar 服务端
+    ├── main.mjs                       # Sidecar 服务端源码
     ├── lib/                           # HTML / Office COM / OOXML / Excel / 扫描与状态模块
-    └── ui/                            # 独立侧边栏面板前端
+    └── ui/                            # 独立侧边栏面板前端与离线 vendor 依赖
 ```
 
 ---
 
-## 本地开发与调试 / Development
+## 本地开发与重新打包 / Development
 
 ```bash
-# 安装依赖
+# 安装构建依赖（仅修改源码时需要）
 npm run setup
 
-# 重新打包 MCP App 自定义文件查看器
+# 重新打包所有零依赖运行时与前端产物
 npm run build
 
 # 独立启动 Sidecar 面板用于浏览器调试
-node sidecars/file_preview/main.mjs --standalone-port=0
+node sidecars/file_preview/dist/main.mjs --standalone-port=0
 ```
 
 ---

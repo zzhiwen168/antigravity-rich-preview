@@ -25,10 +25,19 @@ import { renderSpreadsheet } from "./lib/excel-renderer.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const UI_DIR = path.join(__dirname, "ui");
-const NODE_MODULES_DIR = path.join(__dirname, "node_modules");
+const SIDECAR_ROOT = fs.existsSync(path.join(__dirname, "ui"))
+  ? __dirname
+  : path.resolve(__dirname, "..");
+const UI_DIR = path.join(SIDECAR_ROOT, "ui");
+const NODE_MODULES_DIR = path.join(SIDECAR_ROOT, "node_modules");
 
-const VERSION = "1.0.0";
+function resolveVendor(vendorFile, nmParts) {
+  const bundled = path.join(UI_DIR, "vendor", vendorFile);
+  if (fs.existsSync(bundled)) return bundled;
+  return path.join(NODE_MODULES_DIR, ...nmParts);
+}
+
+const VERSION = "1.2.0";
 const MAX_BINARY_BYTES = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 
@@ -53,23 +62,23 @@ const STATIC_ROUTES = {
     contentType: "application/javascript; charset=utf-8",
   },
   "/vendor/jszip.min.js": {
-    file: path.join(NODE_MODULES_DIR, "jszip", "dist", "jszip.min.js"),
+    file: resolveVendor("jszip.min.js", ["jszip", "dist", "jszip.min.js"]),
     contentType: "application/javascript; charset=utf-8",
   },
   "/vendor/docx-preview.min.js": {
-    file: path.join(NODE_MODULES_DIR, "docx-preview", "dist", "docx-preview.min.js"),
+    file: resolveVendor("docx-preview.min.js", ["docx-preview", "dist", "docx-preview.min.js"]),
     contentType: "application/javascript; charset=utf-8",
   },
   "/vendor/pdf.min.mjs": {
-    file: path.join(NODE_MODULES_DIR, "pdfjs-dist", "build", "pdf.min.mjs"),
+    file: resolveVendor("pdf.min.mjs", ["pdfjs-dist", "build", "pdf.min.mjs"]),
     contentType: "application/javascript; charset=utf-8",
   },
   "/vendor/pdf.worker.min.mjs": {
-    file: path.join(NODE_MODULES_DIR, "pdfjs-dist", "build", "pdf.worker.min.mjs"),
+    file: resolveVendor("pdf.worker.min.mjs", ["pdfjs-dist", "build", "pdf.worker.min.mjs"]),
     contentType: "application/javascript; charset=utf-8",
   },
   "/vendor/marked.min.js": {
-    file: path.join(NODE_MODULES_DIR, "marked", "marked.min.js"),
+    file: resolveVendor("marked.min.js", ["marked", "marked.min.js"]),
     contentType: "application/javascript; charset=utf-8",
   },
 };

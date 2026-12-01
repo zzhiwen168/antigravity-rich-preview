@@ -2,7 +2,7 @@
   "mcpServers": {
     "rich_preview": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/mcp/server.mjs"]
+      "args": ["${PLUGIN_ROOT}/mcp/dist/server.mjs"]
     }
   }
 }

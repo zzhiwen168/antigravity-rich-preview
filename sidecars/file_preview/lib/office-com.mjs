@@ -6,9 +6,21 @@ import { fileURLToPath } from "node:url";
 import { getDataPaths, pruneCache } from "./shared-state.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPTS_DIR = path.join(__dirname, "scripts");
-const PPT_SCRIPT = path.join(SCRIPTS_DIR, "export-ppt.ps1");
-const WORD_SCRIPT = path.join(SCRIPTS_DIR, "export-word-pdf.ps1");
+
+function resolveScriptPath(filename) {
+  const candidates = [
+    path.join(__dirname, "scripts", filename),
+    path.join(__dirname, "..", "lib", "scripts", filename),
+    path.join(__dirname, "..", "..", "sidecars", "file_preview", "lib", "scripts", filename),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+const PPT_SCRIPT = resolveScriptPath("export-ppt.ps1");
+const WORD_SCRIPT = resolveScriptPath("export-word-pdf.ps1");
 
 const inFlight = new Map();
 let cachedCapabilities = null;
