@@ -414,6 +414,8 @@ try {
       assert.ok(secIdx > 0 && openIdx > secIdx, `${label} must set AutomationSecurity = 3 BEFORE Open()`);
       assert.ok(src.includes("$prePids"), `${label} must snapshot pre-existing PIDs`);
     }
+    const wordCodeOnly = wordPs1.replace(/#.*$/gm, "");
+    assert.ok(!wordCodeOnly.includes("[Type]::Missing"), "export-word-pdf.ps1 must not pass [Type]::Missing to late-bound Word COM Open()");
   });
 
   // 2. Unit tests: path-auth, locks, html-renderer

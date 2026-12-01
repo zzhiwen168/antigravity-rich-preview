@@ -479,7 +479,8 @@ async function applySettings(partial, persist = true) {
 
 function createTabSession(filePath, mode = "auto") {
   const id = `tab_${appState.nextTabSeq++}`;
-  const cleanName = filePath.split(/[\\/]/).pop() || filePath;
+  const rawName = filePath.split(/[\\/]/).pop() || filePath;
+  const cleanName = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
   const dotIdx = cleanName.lastIndexOf(".");
   const ext = dotIdx >= 0 ? cleanName.slice(dotIdx).toLowerCase() : "";
   const isDelimited = ext === ".csv" || ext === ".tsv";

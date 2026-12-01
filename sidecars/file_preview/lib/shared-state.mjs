@@ -337,7 +337,8 @@ export function setActiveFile(filePath, options = {}) {
     const state = readState();
     const mode = options.mode || "auto";
     const ext = path.extname(normalized).toLowerCase();
-    const name = path.basename(normalized);
+    const rawName = path.basename(normalized);
+    const name = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
     const now = new Date().toISOString();
 
     const recent = [
@@ -376,7 +377,8 @@ export function recordRecentFile(filePath) {
   return withSyncFileLock("state", () => {
     const state = readState();
     const ext = path.extname(normalized).toLowerCase();
-    const name = path.basename(normalized);
+    const rawName = path.basename(normalized);
+    const name = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
     const now = new Date().toISOString();
     const recent = [
       { path: normalized, name, ext, openedAt: now },

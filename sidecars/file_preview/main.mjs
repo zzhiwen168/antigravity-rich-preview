@@ -221,7 +221,8 @@ async function handlePreview(body = {}) {
   }
 
   const ext = path.extname(realPath).toLowerCase();
-  const name = path.basename(realPath);
+  const rawName = path.basename(realPath);
+  const name = rawName.replace(/^\d{12,15}_[0-9a-f]{6,10}_/i, "") || rawName;
   const category = classifyFile(realPath);
   const mode = body.mode || "auto";
   // Only block on Office COM detection when actually opening PPT/Word; fast formats return immediately!
