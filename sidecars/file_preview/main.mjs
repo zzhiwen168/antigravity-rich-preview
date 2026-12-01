@@ -26,6 +26,8 @@ import {
   convertOfficeToPdf,
   convertPptWithOfficeCom,
   detectOfficeCapabilities,
+  getCachedOfficeCapabilities,
+  warmOfficeCapabilities,
 } from "./lib/office-com.mjs";
 import { renderPptxOoxml } from "./lib/pptx-ooxml.mjs";
 import { renderSpreadsheet } from "./lib/excel-renderer.mjs";
@@ -195,7 +197,11 @@ async function handlePreview(body = {}) {
   const name = path.basename(realPath);
   const category = classifyFile(realPath);
   const mode = body.mode || "auto";
-  const caps = await detectOfficeCapabilities();
+  // Only block on Office COM detection when actually opening PPT/Word; fast formats return immediately!
+  const caps =
+    category === "ppt" || category === "word"
+      ? await detectOfficeCapabilities()
+      : getCachedOfficeCapabilities();
 
   if (body.recordRecent !== false) {
     try {
@@ -418,6 +424,11 @@ async function handlePreview(body = {}) {
         sheet: body.sheet,
         page: body.page,
         pageSize: body.pageSize,
+        hasHeader: body.hasHeader,
+        search: body.search,
+        sortCol: body.sortCol,
+        sortDir: body.sortDir,
+        delimiter: body.delimiter,
       });
       return { status: 200, body: { ok: true, meta, data } };
     }
@@ -700,7 +711,7 @@ function handleSetActive(body = {}) {
 
 async function handleState() {
   const state = readState();
-  const capabilities = await detectOfficeCapabilities();
+  const capabilities = getCachedOfficeCapabilities();
   return {
     status: 200,
     body: {
@@ -955,6 +966,8 @@ function parseStandalonePort(argv) {
 }
 
 const standalonePort = parseStandalonePort(process.argv.slice(2));
+// Warm Office COM capabilities in the background without blocking startup or fast formats
+warmOfficeCapabilities();
 if (standalonePort !== null && Number.isInteger(standalonePort) && standalonePort >= 0) {
   startStandaloneMode(standalonePort).catch((err) => {
     console.error(`[rich-preview] standalone startup error: ${err?.message || err}`);

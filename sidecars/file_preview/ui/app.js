@@ -71,7 +71,12 @@ const appState = {
   excelPage: 0,
   excelPageSize: 50,
   excelWrapCells: false,
+  excelHasHeader: true,
+  excelSortCol: -1,
+  excelSortDir: "none",
+  excelDelimiter: "auto",
   excelSearch: "",
+  excelCustomWidths: new Map(),
   activeCleanup: null,
 };
 
@@ -384,11 +389,17 @@ async function openFile(filePath, opts = {}) {
   const mode = opts.mode || (isSameFile ? appState.currentMode : "auto");
 
   if (!isSameFile) {
+    const lowerExt = target.slice(target.lastIndexOf(".")).toLowerCase();
     appState.pptSlideIdx = 0;
     appState.pptImageCache.clear();
     appState.excelSheet = null;
     appState.excelPage = 0;
     appState.excelSearch = "";
+    appState.excelHasHeader = lowerExt === ".csv" || lowerExt === ".tsv";
+    appState.excelSortCol = -1;
+    appState.excelSortDir = "none";
+    appState.excelDelimiter = "auto";
+    appState.excelCustomWidths.clear();
     appState.mdShowSource = false;
     appState.svgShowSource = false;
   }
@@ -406,6 +417,11 @@ async function openFile(filePath, opts = {}) {
       sheet: opts.sheet ?? appState.excelSheet ?? undefined,
       page: opts.page ?? appState.excelPage ?? 0,
       pageSize: opts.pageSize ?? appState.excelPageSize ?? 50,
+      hasHeader: opts.hasHeader ?? appState.excelHasHeader,
+      search: opts.search ?? (appState.excelSearch || undefined),
+      sortCol: opts.sortCol ?? appState.excelSortCol,
+      sortDir: opts.sortDir ?? appState.excelSortDir,
+      delimiter: opts.delimiter ?? appState.excelDelimiter,
       inlineScripts: appState.htmlAllowScripts,
       explicitUserPath: Boolean(opts.explicitUserPath),
       recordRecent: true,
@@ -469,7 +485,7 @@ async function renderCurrentContent(isRefresh = false, myGen = appState.loadGen)
       await renderPdfViewer(data, meta, myGen);
       break;
     case "excel":
-      renderExcelViewer(data, meta);
+      renderExcelViewer(data, meta, myGen);
       break;
     case "markdown":
       renderMarkdownViewer(data, meta);
@@ -1225,24 +1241,46 @@ async function renderPdfViewer(data, meta, myGen = appState.loadGen) {
 // 5. Excel / CSV Viewer
 // =========================================================================
 
-function renderExcelViewer(data, meta) {
-  appState.excelSheet = data.activeSheet;
-  appState.excelPage = data.page || 0;
-  const pageSize = data.pageSize || appState.excelPageSize || 50;
-  const rowCount = (data.rows || []).length;
-  const startRow = rowCount > 0 ? data.rows[0].rowNumber : 0;
-  const endRow = rowCount > 0 ? data.rows[rowCount - 1].rowNumber : 0;
+function delimiterLabel(d) {
+  if (d === "\t") return "Tab";
+  if (d === ";") return ";";
+  if (d === "|") return "|";
+  return ",";
+}
+
+function renderExcelViewer(initialData, meta, myGen = appState.loadGen) {
+  appState.excelSheet = initialData.activeSheet;
+  appState.excelPage = initialData.page || 0;
+  const isCsv = Boolean(initialData.isDelimited);
+
+  let currentData = initialData;
+  let selectedText = "";
+  let selectedTd = null;
+  let searchTimer = null;
+  let isComposing = false;
 
   els.subToolbar.classList.remove("hidden");
   els.subToolbar.innerHTML = `
     <div class="subtoolbar-group">
-      <input id="excelSearchInput" class="tb-input" style="width:140px;" placeholder="筛选本页单元格..." value="${escapeHtml(appState.excelSearch)}" />
+      <input id="excelSearchInput" class="tb-input" style="width:146px;" placeholder="全局搜索全部行..." value="${escapeHtml(appState.excelSearch)}" />
+      <button class="tb-btn ${appState.excelHasHeader ? "active" : ""}" id="xlHeaderToggle" title="将首行固定为冻结列标题（翻页与滚动时始终可见）">首行表头</button>
       <button class="tb-btn ${appState.excelWrapCells ? "active" : ""}" id="xlWrapToggle" title="切换单行省略（推荐，排版整齐）或受限换行显示">${appState.excelWrapCells ? "已换行" : "单行紧凑"}</button>
+      ${
+        isCsv
+          ? `<select id="xlDelim" class="tb-input" title="CSV/TSV 分隔符" style="width:86px;padding:0 4px;">
+              <option value="auto" ${appState.excelDelimiter === "auto" ? "selected" : ""}>自动(${delimiterLabel(initialData.delimiter)})</option>
+              <option value="," ${appState.excelDelimiter === "," ? "selected" : ""}>逗号 ,</option>
+              <option value="\t" ${appState.excelDelimiter === "\t" ? "selected" : ""}>制表 Tab</option>
+              <option value=";" ${appState.excelDelimiter === ";" ? "selected" : ""}>分号 ;</option>
+              <option value="|" ${appState.excelDelimiter === "|" ? "selected" : ""}>竖线 |</option>
+            </select>`
+          : ""
+      }
     </div>
     <div class="subtoolbar-group">
-      <button class="tb-btn" id="xlPrevPage" ${data.page <= 0 ? "disabled" : ""}>◀ 上页</button>
-      <span class="tb-label">第 ${(data.page || 0) + 1} / ${data.totalPages || 1} 页</span>
-      <button class="tb-btn" id="xlNextPage" ${data.page + 1 >= data.totalPages ? "disabled" : ""}>下页 ▶</button>
+      <button class="tb-btn" id="xlPrevPage">◀ 上页</button>
+      <span class="tb-label" id="xlPageLabel">第 1 / 1 页</span>
+      <button class="tb-btn" id="xlNextPage">下页 ▶</button>
       <select id="xlPageSize" class="tb-input" title="每页显示行数" style="width:74px;padding:0 4px;">
         <option value="50" ${appState.excelPageSize === 50 ? "selected" : ""}>50行/页</option>
         <option value="100" ${appState.excelPageSize === 100 ? "selected" : ""}>100行/页</option>
@@ -1250,7 +1288,7 @@ function renderExcelViewer(data, meta) {
       </select>
     </div>
     <div class="subtoolbar-spacer"></div>
-    <span class="tb-label">${rowCount > 0 ? `第 ${startRow}–${endRow} 行 · ` : ""}共 ${data.totalRows} 行 × ${data.totalCols} 列</span>
+    <span class="tb-label" id="xlStatsLabel"></span>
   `;
 
   const layout = document.createElement("div");
@@ -1260,7 +1298,7 @@ function renderExcelViewer(data, meta) {
   formulaBar.className = "excel-formula-bar";
   formulaBar.innerHTML = `
     <span id="xlCellRef" class="excel-cell-ref">A1</span>
-    <div id="xlFormulaText" class="excel-formula-text">点击任意单元格在此查看完整内容或公式（左右/上下滑动浏览全表）</div>
+    <div id="xlFormulaText" class="excel-formula-text">点击任意单元格查看完整内容 · 点击列标题排序 · 拖动列边界调宽</div>
     <button id="xlCopyCell" class="tb-btn">复制</button>
   `;
 
@@ -1268,157 +1306,375 @@ function renderExcelViewer(data, meta) {
   gridScroll.className = "excel-grid-scroll";
   const gridCanvas = document.createElement("div");
   gridCanvas.className = "excel-grid-canvas";
-
-  // Build merge lookup
-  const mergeStart = new Map();
-  const mergeShadow = new Set();
-  for (const m of data.merges || []) {
-    mergeStart.set(`${m.s.r},${m.s.c}`, {
-      rowspan: m.e.r - m.s.r + 1,
-      colspan: m.e.c - m.s.c + 1,
-    });
-    for (let r = m.s.r; r <= m.e.r; r++) {
-      for (let c = m.s.c; c <= m.e.c; c++) {
-        if (r === m.s.r && c === m.s.c) continue;
-        mergeShadow.add(`${r},${c}`);
-      }
-    }
-  }
-
-  const table = document.createElement("table");
-  table.className = "excel-table" + (appState.excelWrapCells ? " wrap-cells" : "");
-
-  const rowHdrWidth = 50;
-  let totalWidth = rowHdrWidth;
-  const colgroup = document.createElement("colgroup");
-  const hdrCol = document.createElement("col");
-  hdrCol.style.width = `${rowHdrWidth}px`;
-  colgroup.appendChild(hdrCol);
-  for (const w of data.colWidths || []) {
-    const col = document.createElement("col");
-    col.style.width = `${w}px`;
-    totalWidth += w;
-    colgroup.appendChild(col);
-  }
-  table.style.width = `${totalWidth}px`;
-  table.appendChild(colgroup);
-
-  const thead = document.createElement("thead");
-  const headTr = document.createElement("tr");
-  const corner = document.createElement("th");
-  corner.className = "corner-hdr";
-  corner.textContent = "#";
-  headTr.appendChild(corner);
-  for (const letter of data.colLetters || []) {
-    const th = document.createElement("th");
-    th.textContent = letter;
-    headTr.appendChild(th);
-  }
-  thead.appendChild(headTr);
-  table.appendChild(thead);
-
-  const tbody = document.createElement("tbody");
-  const searchLower = appState.excelSearch.trim().toLowerCase();
-  let selectedText = "";
-  let selectedTd = null;
-
-  (data.rows || []).forEach((row, rIdx) => {
-    const tr = document.createElement("tr");
-    const rowHdr = document.createElement("td");
-    rowHdr.className = "row-hdr";
-    rowHdr.textContent = String(row.rowNumber);
-    tr.appendChild(rowHdr);
-
-    (row.cells || []).forEach((cell, cIdx) => {
-      const key = `${rIdx},${cIdx}`;
-      if (mergeShadow.has(key)) return;
-      const td = document.createElement("td");
-      const m = mergeStart.get(key);
-      if (m) {
-        if (m.rowspan > 1) td.rowSpan = m.rowspan;
-        if (m.colspan > 1) td.colSpan = m.colspan;
-      }
-      const txt = cell ? cell.w : "";
-      const inner = document.createElement("div");
-      inner.className = "excel-cell-inner";
-      inner.textContent = txt;
-      td.appendChild(inner);
-      if (txt) td.title = txt.length > 400 ? `${txt.slice(0, 400)}...` : txt;
-      if (cell && cell.t === "n") td.classList.add("num-cell");
-      if (searchLower && txt.toLowerCase().includes(searchLower)) {
-        td.classList.add("search-hit");
-      }
-      td.addEventListener("click", () => {
-        if (selectedTd) selectedTd.classList.remove("selected");
-        selectedTd = td;
-        td.classList.add("selected");
-        const ref = `${data.colLetters[cIdx] || ""}${row.rowNumber}`;
-        selectedText = cell?.f ? `${cell.f}\n=> ${txt}` : txt;
-        document.getElementById("xlCellRef").textContent = ref;
-        document.getElementById("xlFormulaText").textContent = selectedText || "(空)";
-      });
-      tr.appendChild(td);
-    });
-    tbody.appendChild(tr);
-  });
-
-  table.appendChild(tbody);
-  gridCanvas.appendChild(table);
   gridScroll.appendChild(gridCanvas);
 
-  // Sheet Tabs Bar
   const sheetBar = document.createElement("div");
   sheetBar.className = "excel-sheet-bar";
-  for (const name of data.sheetNames || []) {
-    const tab = document.createElement("button");
-    tab.className = "sheet-tab" + (name === data.activeSheet ? " active" : "");
-    tab.textContent = name;
-    tab.addEventListener("click", () => {
-      appState.excelSheet = name;
-      appState.excelPage = 0;
-      openFile(meta.path, { sheet: name, page: 0, pageSize: appState.excelPageSize });
-    });
-    sheetBar.appendChild(tab);
-  }
 
   layout.appendChild(formulaBar);
   layout.appendChild(gridScroll);
   layout.appendChild(sheetBar);
   els.viewerMount.appendChild(layout);
 
+  async function queryGridOnly() {
+    try {
+      const res = await apiPost("/api/preview", {
+        path: meta.path,
+        mode: appState.currentMode,
+        sheet: appState.excelSheet ?? undefined,
+        page: appState.excelPage,
+        pageSize: appState.excelPageSize,
+        hasHeader: appState.excelHasHeader,
+        search: appState.excelSearch || undefined,
+        sortCol: appState.excelSortCol,
+        sortDir: appState.excelSortDir,
+        delimiter: appState.excelDelimiter,
+        recordRecent: false,
+      });
+      if (myGen !== appState.loadGen) return;
+      if (!res.ok) {
+        showNotice(res.error || "表格刷新失败");
+        return;
+      }
+      appState.currentData = res.data;
+      appState.excelSheet = res.data.activeSheet;
+      appState.excelPage = res.data.page || 0;
+      paintTable(res.data);
+    } catch (err) {
+      if (myGen !== appState.loadGen) return;
+      showNotice(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function renderSheetsBar(data) {
+    sheetBar.innerHTML = "";
+    const names = data.sheetNames || [];
+    if (names.length <= 1 && isCsv) {
+      const info = document.createElement("span");
+      info.className = "tb-label";
+      info.textContent = `${data.activeSheet} · 分隔符: ${delimiterLabel(data.delimiter)} · 极速切片解析`;
+      sheetBar.appendChild(info);
+      return;
+    }
+    for (const name of names) {
+      const tab = document.createElement("button");
+      tab.className = "sheet-tab" + (name === data.activeSheet ? " active" : "");
+      tab.textContent = name;
+      tab.addEventListener("click", () => {
+        appState.excelSheet = name;
+        appState.excelPage = 0;
+        appState.excelSortCol = -1;
+        appState.excelSortDir = "none";
+        appState.excelCustomWidths.clear();
+        queryGridOnly();
+      });
+      sheetBar.appendChild(tab);
+    }
+  }
+
+  function paintTable(data) {
+    currentData = data;
+    selectedTd = null;
+
+    const prevBtn = document.getElementById("xlPrevPage");
+    const nextBtn = document.getElementById("xlNextPage");
+    const pageLbl = document.getElementById("xlPageLabel");
+    const statsLbl = document.getElementById("xlStatsLabel");
+
+    if (prevBtn) prevBtn.disabled = data.page <= 0;
+    if (nextBtn) nextBtn.disabled = data.page + 1 >= data.totalPages;
+    if (pageLbl) pageLbl.textContent = `第 ${(data.page || 0) + 1} / ${data.totalPages || 1} 页`;
+
+    const rows = data.rows || [];
+    const matched = data.matchedRows ?? data.totalRows;
+    if (statsLbl) {
+      const matchPrefix = appState.excelSearch.trim() ? `命中 ${matched} / ` : "";
+      const rangeStr =
+        rows.length > 0
+          ? `第 ${data.page * data.pageSize + 1}–${data.page * data.pageSize + rows.length} 行 · `
+          : "";
+      statsLbl.textContent = `${rangeStr}${matchPrefix}共 ${data.totalRows} 行 × ${data.totalCols} 列`;
+    }
+
+    renderSheetsBar(data);
+
+    if (data.totalCols === 0 || rows.length === 0) {
+      gridCanvas.innerHTML = `<div class="excel-empty-state">${
+        appState.excelSearch.trim() ? "没有匹配当前搜索条件的数据行。" : "当前表格暂无数据行。"
+      }</div>`;
+      return;
+    }
+
+    const mergeStart = new Map();
+    const mergeShadow = new Set();
+    for (const m of data.merges || []) {
+      mergeStart.set(`${m.s.r},${m.s.c}`, {
+        rowspan: m.e.r - m.s.r + 1,
+        colspan: m.e.c - m.s.c + 1,
+      });
+      for (let r = m.s.r; r <= m.e.r; r++) {
+        for (let c = m.s.c; c <= m.e.c; c++) {
+          if (r === m.s.r && c === m.s.c) continue;
+          mergeShadow.add(`${r},${c}`);
+        }
+      }
+    }
+
+    const table = document.createElement("table");
+    table.className = "excel-table" + (appState.excelWrapCells ? " wrap-cells" : "");
+
+    const rowHdrWidth = 50;
+    const widths = (data.colWidths || []).map((w, idx) => appState.excelCustomWidths.get(idx) ?? w);
+    let totalWidth = rowHdrWidth + widths.reduce((a, b) => a + b, 0);
+
+    const colgroup = document.createElement("colgroup");
+    const hdrCol = document.createElement("col");
+    hdrCol.style.width = `${rowHdrWidth}px`;
+    colgroup.appendChild(hdrCol);
+    const colEls = widths.map((w) => {
+      const col = document.createElement("col");
+      col.style.width = `${w}px`;
+      colgroup.appendChild(col);
+      return col;
+    });
+    table.style.width = `${totalWidth}px`;
+    table.appendChild(colgroup);
+
+    const thead = document.createElement("thead");
+    const headTr = document.createElement("tr");
+    const corner = document.createElement("th");
+    corner.className = "corner-hdr";
+    corner.textContent = "#";
+    headTr.appendChild(corner);
+
+    const letters = data.colLetters || [];
+    const headers = data.headers || [];
+    for (let cIdx = 0; cIdx < letters.length; cIdx++) {
+      const th = document.createElement("th");
+      const isSorted = data.sortCol === cIdx && data.sortDir !== "none";
+      th.className = "sortable" + (isSorted ? " sorted" : "");
+      th.dataset.col = String(cIdx);
+      const headerLabel = data.hasHeader && headers[cIdx] ? headers[cIdx] : "";
+      const sortGlyph = isSorted ? (data.sortDir === "asc" ? "▲" : "▼") : "";
+
+      const inner = document.createElement("div");
+      inner.className = "excel-th-inner";
+      inner.title = headerLabel
+        ? `${letters[cIdx]} · ${headerLabel}（点击排序）`
+        : `列 ${letters[cIdx]}（点击排序）`;
+      inner.innerHTML = headerLabel
+        ? `<span class="excel-th-col-tag">${escapeHtml(letters[cIdx])}</span><span class="excel-th-title">${escapeHtml(headerLabel)}</span>${
+            sortGlyph ? `<span class="excel-th-sort">${sortGlyph}</span>` : ""
+          }`
+        : `<span class="excel-th-title" style="text-align:center;">${escapeHtml(letters[cIdx])}</span>${
+            sortGlyph ? `<span class="excel-th-sort">${sortGlyph}</span>` : ""
+          }`;
+
+      const resizer = document.createElement("div");
+      resizer.className = "excel-col-resizer";
+      resizer.dataset.resizeCol = String(cIdx);
+
+      th.appendChild(inner);
+      th.appendChild(resizer);
+      headTr.appendChild(th);
+    }
+    thead.appendChild(headTr);
+    table.appendChild(thead);
+
+    thead.addEventListener("click", (e) => {
+      if (e.target.closest(".excel-col-resizer")) return;
+      const th = e.target.closest("th[data-col]");
+      if (!th) return;
+      const col = Number(th.dataset.col);
+      if (appState.excelSortCol === col) {
+        appState.excelSortDir =
+          appState.excelSortDir === "asc" ? "desc" : appState.excelSortDir === "desc" ? "none" : "asc";
+        if (appState.excelSortDir === "none") appState.excelSortCol = -1;
+      } else {
+        appState.excelSortCol = col;
+        appState.excelSortDir = "asc";
+      }
+      appState.excelPage = 0;
+      queryGridOnly();
+    });
+
+    thead.addEventListener("mousedown", (e) => {
+      const handle = e.target.closest(".excel-col-resizer");
+      if (!handle) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const cIdx = Number(handle.dataset.resizeCol);
+      const startX = e.clientX;
+      const startW = widths[cIdx] || 120;
+      handle.classList.add("dragging");
+
+      const onMove = (mv) => {
+        const nextW = Math.max(64, Math.min(560, startW + (mv.clientX - startX)));
+        const delta = nextW - widths[cIdx];
+        widths[cIdx] = nextW;
+        totalWidth += delta;
+        appState.excelCustomWidths.set(cIdx, nextW);
+        colEls[cIdx].style.width = `${nextW}px`;
+        table.style.width = `${totalWidth}px`;
+      };
+      const onUp = () => {
+        handle.classList.remove("dragging");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    const tbody = document.createElement("tbody");
+    const frag = document.createDocumentFragment();
+    const searchLower = appState.excelSearch.trim().toLowerCase();
+
+    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+      const row = rows[rIdx];
+      const tr = document.createElement("tr");
+      const rowHdr = document.createElement("td");
+      rowHdr.className = "row-hdr";
+      rowHdr.textContent = String(row.rowNumber);
+      tr.appendChild(rowHdr);
+
+      const cells = row.cells || [];
+      for (let cIdx = 0; cIdx < cells.length; cIdx++) {
+        const key = `${rIdx},${cIdx}`;
+        if (mergeShadow.has(key)) continue;
+        const cell = cells[cIdx];
+        const td = document.createElement("td");
+        td.dataset.r = String(rIdx);
+        td.dataset.c = String(cIdx);
+        const m = mergeStart.get(key);
+        if (m) {
+          if (m.rowspan > 1) td.rowSpan = m.rowspan;
+          if (m.colspan > 1) td.colSpan = m.colspan;
+        }
+        const txt = cell ? cell.w : "";
+        const inner = document.createElement("div");
+        inner.className = "excel-cell-inner";
+        if (cell && cell.t === "b") {
+          const pill = document.createElement("span");
+          pill.className = "excel-bool-pill " + (txt === "TRUE" ? "is-true" : "is-false");
+          pill.textContent = txt;
+          inner.appendChild(pill);
+        } else {
+          inner.textContent = txt;
+        }
+        td.appendChild(inner);
+        if (txt && txt.length > 18) td.title = txt.length > 400 ? `${txt.slice(0, 400)}...` : txt;
+        if (cell && cell.t === "n") td.classList.add("num-cell");
+        if (searchLower && txt.toLowerCase().includes(searchLower)) {
+          td.classList.add("search-hit");
+        }
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+
+    tbody.appendChild(frag);
+    table.appendChild(tbody);
+
+    tbody.addEventListener("click", (e) => {
+      const td = e.target.closest("td[data-r]");
+      if (!td) return;
+      const rIdx = Number(td.dataset.r);
+      const cIdx = Number(td.dataset.c);
+      const row = currentData.rows?.[rIdx];
+      const cell = row?.cells?.[cIdx];
+      if (!row) return;
+      if (selectedTd) selectedTd.classList.remove("selected");
+      selectedTd = td;
+      td.classList.add("selected");
+      const ref = `${currentData.colLetters[cIdx] || ""}${row.rowNumber}`;
+      const txt = cell ? cell.w : "";
+      selectedText = cell?.f ? `${cell.f}\n=> ${txt}` : txt;
+      const refEl = document.getElementById("xlCellRef");
+      const fxEl = document.getElementById("xlFormulaText");
+      if (refEl) refEl.textContent = ref;
+      if (fxEl) fxEl.textContent = selectedText || "(空)";
+    });
+
+    gridCanvas.replaceChildren(table);
+    gridScroll.scrollTop = 0;
+  }
+
+  paintTable(initialData);
+
+  const searchInput = document.getElementById("excelSearchInput");
+  searchInput?.addEventListener("compositionstart", () => {
+    isComposing = true;
+  });
+  searchInput?.addEventListener("compositionend", (e) => {
+    isComposing = false;
+    appState.excelSearch = e.target.value;
+    appState.excelPage = 0;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => queryGridOnly(), 150);
+  });
+  searchInput?.addEventListener("input", (e) => {
+    if (isComposing) return;
+    appState.excelSearch = e.target.value;
+    appState.excelPage = 0;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => queryGridOnly(), 160);
+  });
+
+  document.getElementById("xlHeaderToggle")?.addEventListener("click", () => {
+    appState.excelHasHeader = !appState.excelHasHeader;
+    appState.excelPage = 0;
+    document.getElementById("xlHeaderToggle")?.classList.toggle("active", appState.excelHasHeader);
+    queryGridOnly();
+  });
+
   document.getElementById("xlWrapToggle")?.addEventListener("click", () => {
     appState.excelWrapCells = !appState.excelWrapCells;
-    table.classList.toggle("wrap-cells", appState.excelWrapCells);
+    const tbl = gridCanvas.querySelector(".excel-table");
+    tbl?.classList.toggle("wrap-cells", appState.excelWrapCells);
     const btn = document.getElementById("xlWrapToggle");
     if (btn) {
       btn.classList.toggle("active", appState.excelWrapCells);
       btn.textContent = appState.excelWrapCells ? "已换行" : "单行紧凑";
     }
   });
-  document.getElementById("xlPageSize")?.addEventListener("change", (e) => {
-    const nextSize = Number(e.target.value) || 50;
-    appState.excelPageSize = nextSize;
+
+  document.getElementById("xlDelim")?.addEventListener("change", (e) => {
+    appState.excelDelimiter = e.target.value;
     appState.excelPage = 0;
-    openFile(meta.path, { sheet: data.activeSheet, page: 0, pageSize: nextSize });
+    appState.excelSortCol = -1;
+    appState.excelSortDir = "none";
+    appState.excelCustomWidths.clear();
+    queryGridOnly();
   });
+
+  document.getElementById("xlPageSize")?.addEventListener("change", (e) => {
+    appState.excelPageSize = Number(e.target.value) || 50;
+    appState.excelPage = 0;
+    queryGridOnly();
+  });
+
   document.getElementById("xlCopyCell")?.addEventListener("click", () => {
     if (selectedText && navigator.clipboard) {
       navigator.clipboard.writeText(selectedText).catch(() => {});
     }
   });
+
   document.getElementById("xlPrevPage")?.addEventListener("click", () => {
-    openFile(meta.path, { sheet: data.activeSheet, page: Math.max(0, data.page - 1), pageSize });
+    if (appState.excelPage <= 0) return;
+    appState.excelPage = Math.max(0, appState.excelPage - 1);
+    queryGridOnly();
   });
+
   document.getElementById("xlNextPage")?.addEventListener("click", () => {
-    openFile(meta.path, { sheet: data.activeSheet, page: data.page + 1, pageSize });
+    if (appState.excelPage + 1 >= (currentData.totalPages || 1)) return;
+    appState.excelPage += 1;
+    queryGridOnly();
   });
-  document.getElementById("excelSearchInput")?.addEventListener("input", (e) => {
-    appState.excelSearch = e.target.value;
-    const kw = appState.excelSearch.trim().toLowerCase();
-    tbody.querySelectorAll("td:not(.row-hdr)").forEach((td) => {
-      td.classList.toggle("search-hit", Boolean(kw) && td.textContent.toLowerCase().includes(kw));
-    });
-  });
+
+  appState.activeCleanup = () => {
+    clearTimeout(searchTimer);
+  };
 }
 
 // =========================================================================

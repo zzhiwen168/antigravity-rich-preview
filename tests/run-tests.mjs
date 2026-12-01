@@ -14,6 +14,11 @@ import {
 } from "../sidecars/file_preview/lib/path-auth.mjs";
 import { renderHtmlFile } from "../sidecars/file_preview/lib/html-renderer.mjs";
 import { withSyncFileLock, withAsyncFileLock } from "../sidecars/file_preview/lib/shared-state.mjs";
+import {
+  detectDelimiter,
+  parseDelimitedFast,
+  queryDelimitedPage,
+} from "../sidecars/file_preview/lib/csv-fast.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -361,13 +366,16 @@ try {
     assert.ok(noComments.includes("excel-grid-canvas"), "Compact scrollable spreadsheet canvas missing");
   });
 
-  await test("MCP App bundle defaults HTML to DOMPurify safe static preview & compact spreadsheet grid", () => {
+  await test("MCP App bundle defaults HTML to DOMPurify safe static preview & fast CSV/spreadsheet UI", () => {
     const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
     assert.ok(bundle.includes("安全静态"), "Safe static HTML badge missing from MCP App bundle");
     assert.ok(bundle.includes("信任并启用交互"), "Explicit trust opt-in button missing");
     assert.ok(bundle.includes("隔离沙箱打开"), "Sidecar isolated sandbox handoff button missing");
     assert.ok(bundle.includes("rp-xl-canvas"), "Scrollable Excel canvas missing");
     assert.ok(bundle.includes("50行/页"), "50-row pagination option missing");
+    assert.ok(bundle.includes("首行表头"), "Sticky header toggle missing");
+    assert.ok(bundle.includes("本地零延迟引擎"), "Zero-round-trip local CSV engine missing");
+    assert.ok(bundle.includes("rp-col-resizer"), "Drag column resizer missing");
   });
 
   await test("Office COM PowerShell scripts enforce AutomationSecurity=3 and PID ownership", () => {
@@ -442,6 +450,37 @@ try {
     assert.equal(r1, 42);
     const r2 = await withAsyncFileLock("unit_async", async () => "ok");
     assert.equal(r2, "ok");
+  });
+
+  await test("csv-fast auto-detects delimiters, parses 20k rows rapidly, and supports global search + numeric sort", () => {
+    assert.equal(detectDelimiter("a;b;c\n1;2;3\n4;5;6", ".csv"), ";");
+    assert.equal(detectDelimiter("a\tb\tc\n1\t2\t3", ".csv"), "\t");
+    assert.equal(detectDelimiter("a|b|c\n1|2|3", ".csv"), "|");
+
+    const lines = ["ID,Name,Amount,Note"];
+    for (let i = 1; i <= 20000; i++) {
+      lines.push(`${i},"Item ""${i}""",${i * 10},"Note, with comma #${i}"`);
+    }
+    const t0 = performance.now();
+    const parsed = parseDelimitedFast(lines.join("\r\n"), ",");
+    const page0 = queryDelimitedPage(parsed, { page: 0, pageSize: 50, hasHeader: true });
+    const elapsed = performance.now() - t0;
+
+    assert.equal(parsed.totalRows, 20001);
+    assert.deepEqual(page0.headers, ["ID", "Name", "Amount", "Note"]);
+    assert.equal(page0.totalRows, 20000);
+    assert.equal(page0.rows.length, 50);
+    assert.equal(page0.rows[0].cells[1].w, 'Item "1"');
+    assert.ok(elapsed < 250, `Expected 20k-row CSV parse+page < 250ms, took ${elapsed.toFixed(1)}ms`);
+
+    // Global search across all 20,000 rows
+    const found = queryDelimitedPage(parsed, { search: "#19999", hasHeader: true });
+    assert.equal(found.matchedRows, 1);
+    assert.equal(found.rows[0].cells[0].w, "19999");
+
+    // Numeric descending sort (200000 > 90000, not lexicographical)
+    const sorted = queryDelimitedPage(parsed, { sortCol: 2, sortDir: "desc", hasHeader: true });
+    assert.equal(sorted.rows[0].cells[2].w, "200000");
   });
 
   // Prepare fixture files for bundled server E2E tests
@@ -522,7 +561,7 @@ try {
       assert.equal(exeUp.status, 403);
     });
 
-    await test("Sidecar Excel/CSV preview paginates cleanly at 50 rows/page with smart colWidths", async () => {
+    await test("Sidecar Excel/CSV preview supports frozen headers, 50-row paging, global search & numeric sort", async () => {
       const headers = {
         "Content-Type": "application/json",
         "X-Rich-Preview-Token": sidecar.token,
@@ -544,12 +583,14 @@ try {
       assert.equal(p0.status, 200);
       assert.equal(p0.json.ok, true);
       assert.equal(p0.json.data.kind, "excel");
-      assert.equal(p0.json.data.totalRows, 120);
+      assert.equal(p0.json.data.hasHeader, true);
+      assert.deepEqual(p0.json.data.headers, ["编号", "项目名称", "详细说明", "预算金额"]);
+      assert.equal(p0.json.data.totalRows, 119);
       assert.equal(p0.json.data.pageSize, 50);
       assert.equal(p0.json.data.totalPages, 3);
       assert.equal(p0.json.data.rows.length, 50);
       assert.equal(p0.json.data.colWidths.length, 4);
-      assert.ok(p0.json.data.colWidths.every((w) => w >= 92 && w <= 240));
+      assert.ok(p0.json.data.colWidths.every((w) => w >= 96 && w <= 250));
 
       const p1 = await httpRequest(sidecar.port, {
         method: "POST",
@@ -558,7 +599,28 @@ try {
         body: { path: bigCsvPath, page: 1, pageSize: 50 },
       });
       assert.equal(p1.status, 200);
-      assert.equal(p1.json.data.rows[0].rowNumber, 51);
+      assert.equal(p1.json.data.rows[0].rowNumber, 52);
+
+      // Global search hits row 119 even from page 0
+      const searched = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: bigCsvPath, search: "子项目 118" },
+      });
+      assert.equal(searched.status, 200);
+      assert.equal(searched.json.data.matchedRows, 1);
+      assert.equal(searched.json.data.rows[0].cells[0].w, "118");
+
+      // Numeric descending sort puts 119000 first
+      const sorted = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: bigCsvPath, sortCol: 3, sortDir: "desc" },
+      });
+      assert.equal(sorted.status, 200);
+      assert.equal(sorted.json.data.rows[0].cells[3].w, "119000");
     });
 
     await test("Sidecar serves /vendor/purify.min.js cleanly", async () => {
@@ -573,10 +635,19 @@ try {
   // 4. Bundled MCP Server E2E tests
   const mcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: dataDir });
   try {
-    await test("MCP initialize reports synced version and resources capability", async () => {
+    await test("MCP initialize & open_rich_file_viewer return immediately without blocking on PowerShell", async () => {
       const init = await mcp.rpc("initialize", { protocolVersion: "2024-11-05" });
       assert.equal(init.result.serverInfo.version, pluginJson.version);
       assert.ok(init.result.capabilities.resources);
+
+      const t0 = performance.now();
+      const opened = await mcp.rpc("tools/call", {
+        name: "open_rich_file_viewer",
+        arguments: { file: { name: "data.csv", resourceUri: "antigravity-file://1" } },
+      });
+      const dt = performance.now() - t0;
+      assert.equal(opened.result.structuredContent.ok, true);
+      assert.ok(dt < 200, `open_rich_file_viewer should not block on PowerShell COM probe (took ${dt.toFixed(1)}ms)`);
     });
 
     await test("MCP tools/list claims accurate extensions (no unsupported .xls) and resources/read works", async () => {

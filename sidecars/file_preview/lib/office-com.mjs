@@ -24,6 +24,7 @@ const WORD_SCRIPT = resolveScriptPath("export-word-pdf.ps1");
 
 const inFlight = new Map();
 let cachedCapabilities = null;
+let capabilitiesPromise = null;
 
 function execFileAsync(cmd, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -75,36 +76,60 @@ function findLibreOffice() {
   return null;
 }
 
+export function getCachedOfficeCapabilities() {
+  return (
+    cachedCapabilities || {
+      powerpointCom: false,
+      wordCom: false,
+      libreOfficePath: findLibreOffice(),
+      pending: true,
+    }
+  );
+}
+
+export function warmOfficeCapabilities() {
+  if (!cachedCapabilities && !capabilitiesPromise) {
+    detectOfficeCapabilities(false).catch(() => {});
+  }
+}
+
 export async function detectOfficeCapabilities(force = false) {
   if (cachedCapabilities && !force) return cachedCapabilities;
-  const caps = {
-    powerpointCom: false,
-    wordCom: false,
-    libreOfficePath: findLibreOffice(),
-  };
+  if (capabilitiesPromise && !force) return capabilitiesPromise;
 
-  if (process.platform === "win32") {
-    try {
-      const { stdout } = await execFileAsync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "@{p=[bool][Type]::GetTypeFromProgID('PowerPoint.Application');w=[bool][Type]::GetTypeFromProgID('Word.Application')}|ConvertTo-Json -Compress",
-        ],
-        { timeout: 8000 }
-      );
-      const parsed = JSON.parse(stdout.trim());
-      caps.powerpointCom = Boolean(parsed.p);
-      caps.wordCom = Boolean(parsed.w);
-    } catch {
-      // keep false
+  capabilitiesPromise = (async () => {
+    const caps = {
+      powerpointCom: false,
+      wordCom: false,
+      libreOfficePath: findLibreOffice(),
+    };
+
+    if (process.platform === "win32") {
+      try {
+        const { stdout } = await execFileAsync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "@{p=[bool][Type]::GetTypeFromProgID('PowerPoint.Application');w=[bool][Type]::GetTypeFromProgID('Word.Application')}|ConvertTo-Json -Compress",
+          ],
+          { timeout: 8000 }
+        );
+        const parsed = JSON.parse(stdout.trim());
+        caps.powerpointCom = Boolean(parsed.p);
+        caps.wordCom = Boolean(parsed.w);
+      } catch {
+        // keep false
+      }
     }
-  }
 
-  cachedCapabilities = caps;
-  return caps;
+    cachedCapabilities = caps;
+    capabilitiesPromise = null;
+    return caps;
+  })();
+
+  return capabilitiesPromise;
 }
 
 function buildCacheDir(filePath, tag) {

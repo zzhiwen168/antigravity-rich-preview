@@ -23,6 +23,8 @@ import {
   convertOfficeToPdf,
   convertPptWithOfficeCom,
   detectOfficeCapabilities,
+  getCachedOfficeCapabilities,
+  warmOfficeCapabilities,
 } from "../sidecars/file_preview/lib/office-com.mjs";
 import { renderPptxOoxml } from "../sidecars/file_preview/lib/pptx-ooxml.mjs";
 import { renderSpreadsheet } from "../sidecars/file_preview/lib/excel-renderer.mjs";
@@ -226,6 +228,11 @@ const TOOLS = [
         sheet: { type: "string" },
         page: { type: "number" },
         pageSize: { type: "number" },
+        hasHeader: { type: "boolean" },
+        search: { type: "string" },
+        sortCol: { type: "number" },
+        sortDir: { type: "string", enum: ["none", "asc", "desc"] },
+        delimiter: { type: "string" },
       },
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -343,7 +350,9 @@ function errResult(msg) {
 async function handleToolCall(name, args = {}) {
   if (name === "open_rich_file_viewer") {
     const file = args.file || null;
-    const caps = await detectOfficeCapabilities();
+    // Never block opening the viewer on PowerShell COM probe (~430ms saved on cold start!)
+    warmOfficeCapabilities();
+    const caps = getCachedOfficeCapabilities();
     return okStructured(
       file?.name ? `Opened ${file.name} in Rich File Preview.` : "Opened Rich File Preview.",
       { ok: true, file, capabilities: caps }
@@ -621,6 +630,11 @@ async function handleToolCall(name, args = {}) {
       sheet: args.sheet,
       page: args.page || 0,
       pageSize: args.pageSize || 50,
+      hasHeader: args.hasHeader,
+      search: args.search,
+      sortCol: args.sortCol,
+      sortDir: args.sortDir,
+      delimiter: args.delimiter,
     });
     return okStructured(`Parsed sheet ${data.activeSheet} (${data.totalRows}x${data.totalCols}).`, {
       ok: true,
@@ -730,6 +744,9 @@ async function handleRequest(req) {
     sendError(id, -32601, `Method not found: ${method}`);
   }
 }
+
+// Background warmup so PowerPoint/Word COM capabilities are ready before the first Office file
+warmOfficeCapabilities();
 
 const rl = readline.createInterface({
   input: process.stdin,
