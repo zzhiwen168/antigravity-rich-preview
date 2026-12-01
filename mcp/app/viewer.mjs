@@ -11,7 +11,7 @@ import * as pdfjsWorker from "../../sidecars/file_preview/node_modules/pdfjs-dis
 globalThis.pdfjsWorker = pdfjsWorker;
 
 const app = new App(
-  { name: "Rich File Preview", version: "1.1.1" },
+  { name: "Rich File Preview", version: "1.2.1" },
   {},
   { autoResize: false }
 );
@@ -39,8 +39,9 @@ const state = {
   cleanup: null,
   loadedUri: null,
   // HTML native mode state
-  htmlMode: "auto", // auto | native | w1280 | w1440 | w1600 | w1920 | mobile | source
-  htmlHudCollapsed: false,
+  htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
+  htmlAutoTargetW: null, // null = native 1:1, or numeric width when real overflow is detected
+  htmlHudCollapsed: true,
   htmlMounted: false,
   htmlStyleEls: [],
   htmlInlineStyledEls: [],
@@ -310,20 +311,45 @@ function applyTheme(ctx) {
 // 1. NATIVE FULL-DOCUMENT HTML VIEWER (Zero CSS pollution + exact vw/vh/@media virtualization)
 // =========================================================================
 
-function detectPresentationWidth(html) {
+function isFullViewportAppHtml(html) {
   const sample = html.slice(0, 120000);
-  const isPres =
-    /class\s*=\s*["'][^"']*\b(slide|slides|deck|reveal|presentation|swiper-slide|slide-stage|slide-container)\b/i.test(sample) ||
-    /guizang|reveal\.js|presentation-mode|speaker-notes|演讲备注|总览\s*\(ESC\)|上一页|下一页/i.test(sample) ||
-    /aspect-ratio\s*:\s*16\s*\/\s*9/i.test(sample);
-  if (!isPres) return null;
+  return (
+    /(?:html|body)[^{]*\{[^}]*(?:height\s*:\s*100(?:%|vh|dvh)|overflow\s*:\s*hidden)/i.test(sample) ||
+    /class\s*=\s*["'][^"']*\b(slide|slides|deck|reveal|presentation|swiper-slide|slide-stage|slide-container)\b/i.test(sample)
+  );
+}
 
-  // Detect explicit design width inside CSS (e.g. 1920px, 1600px, 1440px, 1280px)
-  if (/(?:width|max-width)\s*:\s*1920px/i.test(sample)) return 1920;
-  if (/(?:width|max-width)\s*:\s*1600px/i.test(sample)) return 1600;
-  if (/(?:width|max-width)\s*:\s*1440px/i.test(sample)) return 1440;
-  if (/(?:width|max-width)\s*:\s*1280px/i.test(sample)) return 1440;
-  return 1440;
+function measureHorizontalOverflowWidth() {
+  const realW = Math.max(240, getRealWindowWidth());
+  const baseW = virtualViewport ? virtualViewport.width : realW;
+  let neededW = 0;
+
+  const docScrollW = Math.max(
+    document.documentElement.scrollWidth || 0,
+    document.body.scrollWidth || 0
+  );
+  if (docScrollW > baseW + 20 && docScrollW <= 2600) {
+    neededW = Math.max(neededW, docScrollW);
+  }
+
+  // Also detect internal horizontal clipping inside overflow:hidden containers (e.g. wide PPT slide cards)
+  const candidates = document.body.querySelectorAll(
+    "section, main, article, [class*='slide'], [class*='deck'], [class*='stage'], [class*='card'], [class*='canvas'], [class*='wrap']"
+  );
+  for (const el of candidates) {
+    if (el.id === "__rp_html_hud__") continue;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden") continue;
+    const cw = el.clientWidth || 0;
+    const sw = el.scrollWidth || 0;
+    if (cw >= 320 && sw > cw + 18 && sw <= 2600) {
+      const ratio = sw / cw;
+      const estW = Math.ceil(baseW * ratio) + 32;
+      if (estW > neededW && estW <= 2400) neededW = estW;
+    }
+  }
+
+  return neededW > baseW + 18 ? neededW : 0;
 }
 
 function rewriteMediaQueryCondition(cond, vw, vh) {
@@ -558,7 +584,8 @@ function updateHtmlHud() {
 
   if (state.htmlHudCollapsed) {
     wrap.className = "hud-wrap collapsed";
-    wrap.innerHTML = `<button class="hud-btn active" id="hudExpand" title="展开预览控制条">HTML ▾</button>`;
+    const tag = virtualViewport ? `${Math.round(virtualViewport.scale * 100)}%` : "预览";
+    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开预览视口与源码控制条">${tag} ▾</button>`;
     state.htmlHudShadow.getElementById("hudExpand")?.addEventListener("click", () => {
       state.htmlHudCollapsed = false;
       updateHtmlHud();
@@ -572,8 +599,8 @@ function updateHtmlHud() {
 
   wrap.className = "hud-wrap";
   wrap.innerHTML = `
-    <button class="hud-btn ${m === "auto" ? "active" : ""}" data-m="auto" title="自动匹配最佳视口宽度并等比缩放">自动</button>
-    <button class="hud-btn ${m === "native" ? "active" : ""}" data-m="native" title="1:1 原生侧边栏尺寸（不做缩放）">原生</button>
+    <button class="hud-btn ${m === "auto" ? "active" : ""}" data-m="auto" title="默认原生自适应，仅在页面溢出时自动等比缩放">自动</button>
+    <button class="hud-btn ${m === "native" ? "active" : ""}" data-m="native" title="强制 1:1 原生侧边栏尺寸（永不缩放）">原生</button>
     <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口完整缩放">1440</button>
     <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口完整缩放">1600</button>
     <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口完整缩放">1920</button>
@@ -588,8 +615,12 @@ function updateHtmlHud() {
   wrap.querySelectorAll("[data-m]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.htmlMode = btn.dataset.m;
-      applyHtmlViewportMode();
-      updateHtmlHud();
+      if (state.htmlMode === "auto") {
+        recomputeAutoFit();
+      } else {
+        applyHtmlViewportMode();
+        updateHtmlHud();
+      }
     });
   });
 
@@ -618,7 +649,6 @@ function updateHtmlHud() {
 }
 
 function computeHtmlTargetWidth() {
-  const realW = Math.max(300, getRealWindowWidth());
   const mode = state.htmlMode;
   if (mode === "native") return null;
   if (mode === "w1280") return 1280;
@@ -626,20 +656,46 @@ function computeHtmlTargetWidth() {
   if (mode === "w1600") return 1600;
   if (mode === "w1920") return 1920;
   if (mode === "mobile") return 390;
+  // "auto": stays native (null) unless real horizontal overflow was measured!
+  return state.htmlAutoTargetW;
+}
 
-  // "auto": detect presentation deck design width (1440 / 1600 / 1920)
-  // If real viewport is narrower than design width, scale smoothly from virtual design width!
-  const presW = detectPresentationWidth(state.rawText);
-  if (presW && realW < presW) {
-    return presW;
-  }
-  return null;
+function recomputeAutoFit() {
+  // Always test at genuine native 1:1 first so responsive pages adapt directly to sidebar size!
+  state.htmlAutoTargetW = null;
+  applyHtmlViewportMode();
+  requestAnimationFrame(() => {
+    if (state.htmlMode !== "auto") return;
+    const realW = Math.max(240, getRealWindowWidth());
+    const overflowW = measureHorizontalOverflowWidth();
+    if (overflowW > realW + 18) {
+      // Snap cleanly to the smallest standard desktop width >= overflowW
+      const snapped =
+        overflowW <= 1280 ? 1280 :
+        overflowW <= 1440 ? 1440 :
+        overflowW <= 1600 ? 1600 : 1920;
+      state.htmlAutoTargetW = snapped;
+      applyHtmlViewportMode();
+      // Second pass in case snapping revealed a still-wider inner card
+      requestAnimationFrame(() => {
+        if (state.htmlMode !== "auto") return;
+        const stillW = measureHorizontalOverflowWidth();
+        if (stillW > snapped + 18) {
+          state.htmlAutoTargetW = stillW <= 1600 ? 1600 : 1920;
+          applyHtmlViewportMode();
+        }
+        updateHtmlHud();
+      });
+      return;
+    }
+    updateHtmlHud();
+  });
 }
 
 function applyHtmlViewportMode() {
   const realW = Math.max(240, getRealWindowWidth());
   const realH = Math.max(200, getRealWindowHeight());
-  const isPres = Boolean(detectPresentationWidth(state.rawText));
+  const isFullApp = isFullViewportAppHtml(state.rawText);
   const targetW = computeHtmlTargetWidth();
 
   let targetVp = null;
@@ -652,14 +708,10 @@ function applyHtmlViewportMode() {
         scale: s,
         mobile: true,
       };
-    } else if (realW < targetW || (isPres && realH < Math.round((targetW * 9) / 16))) {
-      const minH = isPres ? Math.round((targetW * 9) / 16) : 0;
-      const scale = minH > 0
-        ? Math.min(1, realW / targetW, realH / minH)
-        : Math.min(1, realW / targetW);
-      const vw = Math.max(targetW, Math.round(realW / scale));
-      const vh = Math.max(minH, Math.round(realH / scale));
-      targetVp = { width: vw, height: vh, scale, mobile: false };
+    } else if (realW < targetW) {
+      const scale = realW / targetW;
+      const vh = Math.max(300, Math.round(realH / scale));
+      targetVp = { width: targetW, height: vh, scale, mobile: false };
     } else {
       targetVp = null;
     }
@@ -682,44 +734,48 @@ function applyHtmlViewportMode() {
     );
   }
 
-  // Apply root & body transform cleanly
+  // Apply root & body transform cleanly WITHOUT letting html { display: flex/grid } shift body!
   const htmlEl = document.documentElement;
   const bodyEl = document.body;
 
   if (targetVp) {
-    htmlEl.style.width = `${realW}px`;
-    htmlEl.style.height = `${realH}px`;
-    htmlEl.style.overflowX = "hidden";
-    htmlEl.style.overflowY = isPres && !targetVp.mobile ? "hidden" : "auto";
-    htmlEl.style.margin = "0";
-    htmlEl.style.padding = "0";
+    htmlEl.style.setProperty("display", "block", "important");
+    htmlEl.style.setProperty("position", "relative", "important");
+    htmlEl.style.setProperty("width", `${realW}px`, "important");
+    htmlEl.style.setProperty("height", `${realH}px`, "important");
+    htmlEl.style.setProperty("margin", "0", "important");
+    htmlEl.style.setProperty("padding", "0", "important");
+    htmlEl.style.setProperty("overflow-x", "hidden", "important");
+    htmlEl.style.setProperty("overflow-y", isFullApp && !targetVp.mobile ? "hidden" : "auto", "important");
 
-    bodyEl.style.width = `${targetVp.width}px`;
-    bodyEl.style.minWidth = `${targetVp.width}px`;
-    if (isPres && !targetVp.mobile) {
-      bodyEl.style.height = `${targetVp.height}px`;
-      bodyEl.style.minHeight = `${targetVp.height}px`;
+    const leftOffset = targetVp.mobile
+      ? Math.max(0, Math.floor((realW - targetVp.width * targetVp.scale) / 2))
+      : 0;
+    bodyEl.style.setProperty("position", "absolute", "important");
+    bodyEl.style.setProperty("top", "0", "important");
+    bodyEl.style.setProperty("left", `${leftOffset}px`, "important");
+    bodyEl.style.setProperty("margin", "0", "important");
+    bodyEl.style.setProperty("width", `${targetVp.width}px`, "important");
+    bodyEl.style.setProperty("min-width", `${targetVp.width}px`, "important");
+    bodyEl.style.setProperty("max-width", `${targetVp.width}px`, "important");
+    if (isFullApp && !targetVp.mobile) {
+      bodyEl.style.setProperty("height", `${targetVp.height}px`, "important");
+      bodyEl.style.setProperty("min-height", `${targetVp.height}px`, "important");
     } else {
-      bodyEl.style.height = "";
-      bodyEl.style.minHeight = `${targetVp.height}px`;
+      bodyEl.style.removeProperty("height");
+      bodyEl.style.setProperty("min-height", `${targetVp.height}px`, "important");
     }
-    bodyEl.style.transformOrigin = "top left";
-    bodyEl.style.transform = `scale(${targetVp.scale})`;
-    bodyEl.style.margin = targetVp.mobile ? "0 auto" : "0";
+    bodyEl.style.setProperty("transform-origin", "top left", "important");
+    bodyEl.style.setProperty("transform", `scale(${targetVp.scale})`, "important");
   } else {
-    htmlEl.style.width = "";
-    htmlEl.style.height = "";
-    htmlEl.style.overflowX = "";
-    htmlEl.style.overflowY = "";
-    bodyEl.style.width = "";
-    bodyEl.style.height = "";
-    bodyEl.style.minWidth = "";
-    bodyEl.style.minHeight = "";
-    bodyEl.style.transformOrigin = "";
-    bodyEl.style.transform = "";
-    if (bodyEl.dataset.rpOrigBodyStyle) {
-      bodyEl.setAttribute("style", bodyEl.dataset.rpOrigBodyStyle);
-    }
+    // Restore pristine original inline styles on <html> and <body>
+    const origHtmlStyle = htmlEl.dataset.rpOrigHtmlStyle || "";
+    if (origHtmlStyle) htmlEl.setAttribute("style", origHtmlStyle);
+    else htmlEl.removeAttribute("style");
+
+    const origBodyStyle = bodyEl.dataset.rpOrigBodyStyle || "";
+    if (origBodyStyle) bodyEl.setAttribute("style", origBodyStyle);
+    else bodyEl.removeAttribute("style");
   }
 
   // Notify user scripts (e.g. slide scalers, WebGL/canvas resizers) to recalculate immediately
@@ -752,6 +808,7 @@ async function mountNativeHtmlDocument(isReload = false) {
   for (const attr of Array.from(parsed.documentElement.attributes)) {
     htmlEl.setAttribute(attr.name, attr.value);
   }
+  htmlEl.dataset.rpOrigHtmlStyle = parsed.documentElement.getAttribute("style") || "";
 
   // 2. Copy <title>, allowlisted <link>, and <style> elements into real <head>
   if (parsed.title) document.title = parsed.title;
@@ -851,38 +908,14 @@ async function mountNativeHtmlDocument(isReload = false) {
     }
   }
 
-  // 6. After scripts settle, check in "auto" mode whether content STILL overflows horizontally
-  //    (either on body or inside a clipped slide container) and auto-widen virtual viewport!
+  // 6. After scripts settle, evaluate auto-fit (stays native 1:1 if page fits; only scales on genuine overflow)
   setTimeout(() => {
     if (state.htmlMode === "auto") {
-      const vwNow = virtualViewport ? virtualViewport.width : getRealWindowWidth();
-      let neededW = Math.max(
-        document.documentElement.scrollWidth || 0,
-        document.body.scrollWidth || 0
-      );
-      // Detect internal clipping inside main slide/deck containers (overflow: hidden)
-      const candidates = document.body.querySelectorAll(
-        "section, main, article, [class*='slide'], [class*='deck'], [class*='stage'], [class*='card'], [class*='canvas']"
-      );
-      for (const el of candidates) {
-        const cw = el.clientWidth || 0;
-        const sw = el.scrollWidth || 0;
-        if (cw >= 360 && sw > cw + 20 && sw <= 2400) {
-          const ratio = sw / cw;
-          const estW = Math.ceil(vwNow * ratio) + 32;
-          if (estW > neededW && estW <= 2200) neededW = estW;
-        }
-      }
-      if (neededW > vwNow + 24 && neededW <= 2200) {
-        // Snap cleanly to standard wide presentation widths (1600 or 1920)
-        const snapped = neededW <= 1600 ? 1600 : 1920;
-        state.htmlMode = snapped === 1600 ? "w1600" : "w1920";
-        applyHtmlViewportMode();
-        updateHtmlHud();
-      }
+      recomputeAutoFit();
+    } else {
+      window.dispatchEvent(new Event("resize"));
     }
-    window.dispatchEvent(new Event("resize"));
-  }, 160);
+  }, 150);
 
   // Re-fit whenever Antigravity's side pane is resized by the user
   let resizeTimer = null;
@@ -891,8 +924,12 @@ async function mountNativeHtmlDocument(isReload = false) {
     if (e && e.isTrusted === false) return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      applyHtmlViewportMode();
-      updateHtmlHud();
+      if (state.htmlMode === "auto") {
+        recomputeAutoFit();
+      } else {
+        applyHtmlViewportMode();
+        updateHtmlHud();
+      }
     }, 60);
   });
 }
