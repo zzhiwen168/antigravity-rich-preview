@@ -35,6 +35,7 @@ import {
   checkForUpdates,
   performPluginUpdate,
   resolvePluginRoot,
+  triggerHostMcpRefresh,
 } from "../sidecars/file_preview/lib/plugin-updater.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -292,14 +293,16 @@ const TOOLS = [
   {
     name: "app_open_in_sidecar",
     title: "Open in Sidecar Panel",
-    description: "App-only: push the current file bytes to the Rich File Preview sidecar panel.",
+    description: "App-only: push the current file bytes (or exact content-addressed blobKey / cached session tab blob) to the Rich File Preview sidecar panel.",
     inputSchema: {
       type: "object",
       properties: {
         filename: { type: "string" },
         base64: { type: "string" },
+        blobKey: { type: "string" },
+        resourceUri: { type: "string" },
       },
-      required: ["filename", "base64"],
+      required: ["filename"],
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -318,6 +321,7 @@ const TOOLS = [
             "register",
             "attach_blob",
             "attach_chunk",
+            "invalidate_blob",
             "get",
             "close",
             "pin",
@@ -326,6 +330,7 @@ const TOOLS = [
           ],
         },
         resourceUri: { type: "string" },
+        uploadId: { type: "string" },
         name: { type: "string" },
         base64: { type: "string" },
         text: { type: "string" },
@@ -333,6 +338,7 @@ const TOOLS = [
         isText: { type: "boolean" },
         chunkIndex: { type: "number" },
         totalChunks: { type: "number" },
+        expectedContentGen: { type: "string" },
         pinned: { type: "boolean" },
         maxOpenTabs: { type: "number" },
         layoutMode: { type: "string", enum: ["tabs", "split"] },
@@ -348,14 +354,27 @@ const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, e
 const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, slides? }
 const pdfFilesByKey = new Map(); // cacheKey -> filePath (PDF or oversized PNG slide)
 // Bounded multi-file session tab registry persisted to state.json (metadata only in RAM; bytes in cache/mcp_blobs)
-const sessionTabs = readState().sessionTabs.slice(0, 8);
-const pendingTabUploads = new Map(); // resourceUri -> { chunks: Buffer[], totalChunks, name, isText }
+const SERVER_EPOCH = crypto.randomBytes(6).toString("hex");
+let globalFenceSeq = 1;
+function nextFenceToken() {
+  return `${SERVER_EPOCH}:${++globalFenceSeq}`;
+}
+const sessionTabs = readState().sessionTabs.slice(0, 8).map((t) => ({ ...t, fenceToken: nextFenceToken() }));
+const pendingTabUploads = new Map(); // uploadId -> { resourceUri, fenceToken, chunks: Buffer[], totalChunks, received, totalBytes, isText, createdAt }
+let tabRev = 1;
+
+function clearPendingUploadsForUri(resourceUri) {
+  for (const [k, v] of pendingTabUploads.entries()) {
+    if (v.resourceUri === resourceUri) pendingTabUploads.delete(k);
+  }
+}
 
 function getPreviewSettings() {
   return readState().settings;
 }
 
 function persistTabs() {
+  tabRev++;
   try {
     saveSessionTabs(sessionTabs);
   } catch {
@@ -386,7 +405,10 @@ function trimSessionTabs(maxTabs) {
     }
     if (victimIdx < 0) break;
     const [removed] = sessionTabs.splice(victimIdx, 1);
-    if (removed) evicted.push(removed.name);
+    if (removed) {
+      evicted.push(removed.name);
+      clearPendingUploadsForUri(removed.resourceUri);
+    }
   }
   persistTabs();
   return evicted;
@@ -403,7 +425,7 @@ function serializeSessionTabs() {
   }));
 }
 
-function upsertSessionTab({ resourceUri, name, blobPath = null, isText = false }) {
+function upsertSessionTab({ resourceUri, name }) {
   if (!resourceUri) return { evicted: [] };
   const settings = getPreviewSettings();
   const now = Date.now();
@@ -412,8 +434,6 @@ function upsertSessionTab({ resourceUri, name, blobPath = null, isText = false }
   if (existing) {
     if (name) existing.name = name;
     if (ext) existing.ext = ext;
-    if (blobPath) existing.blobPath = blobPath;
-    if (blobPath) existing.isText = Boolean(isText);
     existing.lastUsedAt = now;
     return { evicted: trimSessionTabs(settings.maxOpenTabs) };
   }
@@ -421,8 +441,9 @@ function upsertSessionTab({ resourceUri, name, blobPath = null, isText = false }
     resourceUri,
     name: name || "Untitled",
     ext,
-    blobPath,
-    isText: Boolean(isText),
+    blobPath: null,
+    isText: false,
+    fenceToken: nextFenceToken(),
     pinned: false,
     lastUsedAt: now,
   });
@@ -465,7 +486,31 @@ function decodeBoundedBase64(base64, maxBytes = MAX_MCP_INPUT_BYTES) {
   return buf;
 }
 
+function writeBufferToHashBlob(filename, buf) {
+  const rawExt = path.extname(String(filename || "")).toLowerCase();
+  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
+  const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 24);
+  const cacheKey = `${hash}:${ext}`;
+  const { cacheDir } = getDataPaths();
+  const blobsDir = path.join(cacheDir, "mcp_blobs");
+  fs.mkdirSync(blobsDir, { recursive: true });
+  const filePath = path.join(blobsDir, `${hash}${ext}`);
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, buf);
+    pruneMcpBlobs();
+  }
+  const entry = { filePath, filename: path.basename(filename || `file${ext}`), ext };
+  lruSet(blobFilesByKey, cacheKey, entry);
+  // Strictly content-addressed render cache only: NEVER mutates sessionTabs.blobPath or fenceToken!
+  return { cacheKey, ...entry };
+}
+
 function ensureHashFile(filename, base64, existingCacheKey, resourceUri = null) {
+  // Freshly supplied base64 ALWAYS takes precedence over existingCacheKey and URI cache
+  if (typeof base64 === "string" && base64.length > 0) {
+    const buf = decodeBoundedBase64(base64, MAX_MCP_INPUT_BYTES);
+    return writeBufferToHashBlob(filename, buf);
+  }
   if (existingCacheKey) {
     const found = lruGet(blobFilesByKey, existingCacheKey);
     if (found && fs.existsSync(found.filePath)) {
@@ -487,30 +532,7 @@ function ensureHashFile(filename, base64, existingCacheKey, resourceUri = null) 
       return { cacheKey, ...entry };
     }
   }
-  const buf = decodeBoundedBase64(base64, MAX_MCP_INPUT_BYTES);
-  const rawExt = path.extname(String(filename || "")).toLowerCase();
-  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
-  const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 24);
-  // Key by both content hash AND extension so identical bytes with different extensions never collide
-  const cacheKey = `${hash}:${ext}`;
-  const { cacheDir } = getDataPaths();
-  const blobsDir = path.join(cacheDir, "mcp_blobs");
-  fs.mkdirSync(blobsDir, { recursive: true });
-  const filePath = path.join(blobsDir, `${hash}${ext}`);
-  if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, buf);
-    pruneMcpBlobs();
-  }
-  const entry = { filePath, filename: path.basename(filename || `file${ext}`), ext };
-  lruSet(blobFilesByKey, cacheKey, entry);
-  if (resourceUri) {
-    const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
-    if (tab && !tab.blobPath) {
-      tab.blobPath = filePath;
-      persistTabs();
-    }
-  }
-  return { cacheKey, ...entry };
+  throw new Error("Missing file bytes.");
 }
 
 function sendMessage(msg) {
@@ -558,6 +580,8 @@ async function handleToolCall(name, args = {}) {
         file,
         capabilities: caps,
         settings,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         tabs: serializeSessionTabs(),
         evicted,
       }
@@ -579,6 +603,8 @@ async function handleToolCall(name, args = {}) {
       {
         ok: true,
         settings: st.settings,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         tabs: serializeSessionTabs(),
         evicted,
       }
@@ -595,7 +621,16 @@ async function handleToolCall(name, args = {}) {
         : `当前已是最新版本 v${st.currentVersion}。`;
       return okStructured(msg, st);
     }
-    const res = await performPluginUpdate({ isAuto: false, pluginRoot });
+    const scheduleMcpReload = () => {
+      setTimeout(() => {
+        void triggerHostMcpRefresh();
+      }, 450);
+    };
+    const res = await performPluginUpdate({
+      isAuto: false,
+      pluginRoot,
+      scheduleRestart: scheduleMcpReload,
+    });
     return okStructured(res.message || "Update completed.", res);
   }
 
@@ -903,7 +938,32 @@ async function handleToolCall(name, args = {}) {
     if (isBlockedExecutable(filename) || isSensitivePath(filename)) {
       return errResult("安全策略拒绝向侧边栏推送可执行程序或敏感凭证文件。");
     }
-    const buf = decodeBoundedBase64(args.base64, MAX_MCP_INPUT_BYTES);
+    let buf = null;
+    if (typeof args.base64 === "string" && args.base64.length > 0) {
+      buf = decodeBoundedBase64(args.base64, MAX_MCP_INPUT_BYTES);
+    } else if (typeof args.blobKey === "string" && args.blobKey) {
+      const found = lruGet(blobFilesByKey, args.blobKey);
+      if (!found || !fs.existsSync(found.filePath)) {
+        return errResult("指定的内容缓存已过期，请重新尝试打开侧边栏。");
+      }
+      const stBlob = fs.statSync(found.filePath);
+      if (stBlob.size > MAX_MCP_INPUT_BYTES) {
+        return errResult("文件体积超过限制，请直接在侧边栏中选择本地文件打开。");
+      }
+      buf = await fs.promises.readFile(found.filePath);
+    } else if (args.resourceUri) {
+      const tab = sessionTabs.find((t) => t.resourceUri === String(args.resourceUri));
+      if (tab?.blobPath && fs.existsSync(tab.blobPath)) {
+        const stBlob = fs.statSync(tab.blobPath);
+        if (stBlob.size > MAX_MCP_INPUT_BYTES) {
+          return errResult("文件体积超过限制，请直接在侧边栏中选择本地文件打开。");
+        }
+        buf = await fs.promises.readFile(tab.blobPath);
+      }
+    }
+    if (!buf) {
+      return errResult("缺少可推送到侧边栏的文件内容。");
+    }
     const saved = saveUploadedFile(filename, buf);
     const st = setActiveFile(saved, { mode: "auto", throwOnError: true });
     return okStructured(`Pushed to Sidecar panel (seq=${st.seq}).`, {
@@ -921,6 +981,8 @@ async function handleToolCall(name, args = {}) {
       trimSessionTabs(settings.maxOpenTabs);
       return okStructured(`Session tabs: ${sessionTabs.length}/${settings.maxOpenTabs}`, {
         ok: true,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         settings,
         tabs: serializeSessionTabs(),
       });
@@ -930,26 +992,14 @@ async function handleToolCall(name, args = {}) {
       const resourceUri = String(args.resourceUri || "");
       const tabName = path.basename(String(args.name || "Untitled"));
       if (!resourceUri) return errResult("Missing resourceUri.");
-      let blobPath = null;
-      let isText = Boolean(args.isText);
-      if (args.blobKey) {
-        const found = lruGet(blobFilesByKey, args.blobKey);
-        if (found && fs.existsSync(found.filePath)) {
-          blobPath = found.filePath;
-        }
-      } else if (typeof args.text === "string" && Buffer.byteLength(args.text, "utf8") <= MAX_MCP_INPUT_BYTES) {
-        const buf = Buffer.from(args.text, "utf8");
-        const entry = ensureHashFile(tabName, buf.toString("base64"));
-        blobPath = entry.filePath;
-        isText = true;
-      } else if (typeof args.base64 === "string" && args.base64.length > 0) {
-        const entry = ensureHashFile(tabName, args.base64);
-        blobPath = entry.filePath;
-        isText = false;
-      }
-      const { evicted } = upsertSessionTab({ resourceUri, name: tabName, blobPath, isText });
+      // Metadata-only registration: NEVER mutates existing blobPath or fenceToken; content commits go strictly via fenced attach_blob/attach_chunk!
+      const { evicted } = upsertSessionTab({ resourceUri, name: tabName });
+      const regTab = sessionTabs.find((t) => t.resourceUri === resourceUri);
       return okStructured(`Registered tab ${tabName}.`, {
         ok: true,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
+        contentGen: regTab?.fenceToken || null,
         settings,
         tabs: serializeSessionTabs(),
         evicted,
@@ -959,22 +1009,38 @@ async function handleToolCall(name, args = {}) {
     if (action === "attach_blob") {
       const resourceUri = String(args.resourceUri || "");
       const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
-      if (!tab) return okStructured("Tab already closed.", { ok: true, tabs: serializeSessionTabs() });
+      if (!tab) return okStructured("Tab already closed.", { ok: true, stale: true, serverEpoch: SERVER_EPOCH, tabRev, blobKey: null, tabs: serializeSessionTabs() });
+      // Mandatory unique fenceToken check: rejects missing, outdated, closed-reopened, or prior-server writes!
+      if (typeof args.expectedContentGen !== "string" || !args.expectedContentGen || args.expectedContentGen !== tab.fenceToken) {
+        return okStructured(`Ignored stale or unfenced attach_blob for ${tab.name}.`, {
+          ok: true,
+          stale: true,
+          contentGen: tab.fenceToken,
+          serverEpoch: SERVER_EPOCH,
+          tabRev,
+          blobKey: null,
+          settings,
+          tabs: serializeSessionTabs(),
+        });
+      }
       let blobKey = null;
       if (args.blobKey) {
         const found = lruGet(blobFilesByKey, args.blobKey);
         if (found && fs.existsSync(found.filePath)) {
           tab.blobPath = found.filePath;
           tab.isText = Boolean(args.isText);
+          tab.fenceToken = nextFenceToken();
           blobKey = args.blobKey;
           persistTabs();
         }
       } else if (typeof args.text === "string") {
         const buf = Buffer.from(args.text, "utf8");
         if (buf.length <= MAX_MCP_INPUT_BYTES) {
-          const entry = ensureHashFile(tab.name, buf.toString("base64"));
+          // Supports empty string ("") saves cleanly via 0-byte content-addressed blob!
+          const entry = writeBufferToHashBlob(tab.name, buf);
           tab.blobPath = entry.filePath;
           tab.isText = true;
+          tab.fenceToken = nextFenceToken();
           blobKey = entry.cacheKey;
           persistTabs();
         }
@@ -982,11 +1048,16 @@ async function handleToolCall(name, args = {}) {
         const entry = ensureHashFile(tab.name, args.base64);
         tab.blobPath = entry.filePath;
         tab.isText = Boolean(args.isText);
+        tab.fenceToken = nextFenceToken();
         blobKey = entry.cacheKey;
         persistTabs();
       }
       return okStructured(`Attached blob to ${tab.name}.`, {
         ok: true,
+        stale: false,
+        contentGen: tab.fenceToken,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         blobKey,
         settings,
         tabs: serializeSessionTabs(),
@@ -996,39 +1067,140 @@ async function handleToolCall(name, args = {}) {
     if (action === "attach_chunk") {
       const resourceUri = String(args.resourceUri || "");
       const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
-      if (!tab) return okStructured("Tab closed.", { ok: true, tabs: serializeSessionTabs() });
+      if (!tab) return okStructured("Tab closed.", { ok: true, stale: true, complete: false, serverEpoch: SERVER_EPOCH, tabRev, blobKey: null, tabs: serializeSessionTabs() });
       const idx = Number(args.chunkIndex);
       const total = Number(args.totalChunks);
       if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || total < 1 || total > 32 || idx >= total) {
         return errResult("无效的分块上传参数。");
       }
       const chunkBuf = decodeBoundedBase64(args.base64, 700 * 1024);
-      let up = pendingTabUploads.get(resourceUri);
-      if (!up || up.totalChunks !== total || idx === 0) {
-        up = { chunks: new Array(total), totalChunks: total, received: 0, totalBytes: 0, isText: Boolean(args.isText) };
-        pendingTabUploads.set(resourceUri, up);
+      const now = Date.now();
+      for (const [k, v] of pendingTabUploads.entries()) {
+        if (now - v.createdAt > 10 * 60 * 1000) pendingTabUploads.delete(k);
       }
-      if (!up.chunks[idx]) up.received++;
-      up.chunks[idx] = chunkBuf;
-      up.totalBytes += chunkBuf.length;
-      if (up.totalBytes > MAX_MCP_INPUT_BYTES) {
-        pendingTabUploads.delete(resourceUri);
+      const uploadId = String(args.uploadId || `legacy:${resourceUri}`).slice(0, 120);
+      let up = pendingTabUploads.get(uploadId);
+      if (!up) {
+        // ONLY chunkIndex === 0 carrying the exact active fenceToken may create a new upload session!
+        // Late continuation chunks (idx > 0) after invalidation/eviction are rejected WITHOUT mutating tab.fenceToken!
+        if (
+          idx !== 0 ||
+          typeof args.expectedContentGen !== "string" ||
+          !args.expectedContentGen ||
+          args.expectedContentGen !== tab.fenceToken
+        ) {
+          return okStructured(`Ignored stale or unfenced attach_chunk for ${tab.name}.`, {
+            ok: true,
+            stale: true,
+            complete: false,
+            contentGen: tab.fenceToken,
+            serverEpoch: SERVER_EPOCH,
+            tabRev,
+            blobKey: null,
+            tabs: serializeSessionTabs(),
+          });
+        }
+        if (pendingTabUploads.size >= 8) {
+          const oldestKey = pendingTabUploads.keys().next().value;
+          if (oldestKey) pendingTabUploads.delete(oldestKey);
+        }
+        // Advance globally unique fenceToken at chunk-0 acceptance so older streams are fenced out immediately
+        tab.fenceToken = nextFenceToken();
+        up = {
+          resourceUri,
+          fenceToken: tab.fenceToken,
+          chunks: new Array(total),
+          totalChunks: total,
+          received: 0,
+          totalBytes: 0,
+          isText: Boolean(args.isText),
+          createdAt: now,
+        };
+        pendingTabUploads.set(uploadId, up);
+      } else if (up.resourceUri !== resourceUri || up.totalChunks !== total || up.isText !== Boolean(args.isText)) {
+        return errResult("分块会话参数冲突。");
+      } else if (tab.fenceToken !== up.fenceToken) {
+        pendingTabUploads.delete(uploadId);
+        return okStructured(`Superseded attach_chunk for ${tab.name}.`, {
+          ok: true,
+          stale: true,
+          complete: false,
+          contentGen: tab.fenceToken,
+          serverEpoch: SERVER_EPOCH,
+          tabRev,
+          blobKey: null,
+          tabs: serializeSessionTabs(),
+        });
+      }
+
+      const prev = up.chunks[idx];
+      if (prev) {
+        if (Buffer.compare(prev, chunkBuf) !== 0) {
+          return errResult(`分块 #${idx} 内容与已接收数据冲突。`);
+        }
+        return okStructured(`Chunk ${idx + 1}/${total} (duplicate)`, {
+          ok: true,
+          stale: false,
+          contentGen: tab.fenceToken,
+          serverEpoch: SERVER_EPOCH,
+          tabRev,
+          complete: false,
+          blobKey: null,
+          tabs: serializeSessionTabs(),
+        });
+      }
+
+      if (up.totalBytes + chunkBuf.length > MAX_MCP_INPUT_BYTES) {
+        pendingTabUploads.delete(uploadId);
         return errResult("分块累计体积超过上限。");
       }
+      up.received++;
+      up.chunks[idx] = chunkBuf;
+      up.totalBytes += chunkBuf.length;
+
       let blobKey = null;
+      let stale = false;
       if (up.received === total) {
-        pendingTabUploads.delete(resourceUri);
-        const fullBuf = Buffer.concat(up.chunks);
-        const entry = ensureHashFile(tab.name, fullBuf.toString("base64"));
-        tab.blobPath = entry.filePath;
-        tab.isText = up.isText;
-        blobKey = entry.cacheKey;
-        persistTabs();
+        pendingTabUploads.delete(uploadId);
+        if (tab.fenceToken !== up.fenceToken) {
+          stale = true;
+        } else {
+          const fullBuf = Buffer.concat(up.chunks);
+          const entry = writeBufferToHashBlob(tab.name, fullBuf);
+          tab.blobPath = entry.filePath;
+          tab.isText = up.isText;
+          tab.fenceToken = nextFenceToken();
+          blobKey = entry.cacheKey;
+          persistTabs();
+        }
       }
       return okStructured(`Chunk ${idx + 1}/${total}`, {
         ok: true,
-        complete: up.received === total,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
+        contentGen: tab.fenceToken,
+        complete: up.received === total && !stale,
+        stale,
         blobKey,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
+    if (action === "invalidate_blob") {
+      const resourceUri = String(args.resourceUri || "");
+      const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+      if (tab) {
+        tab.blobPath = null;
+        tab.fenceToken = nextFenceToken();
+        clearPendingUploadsForUri(resourceUri);
+        persistTabs();
+      }
+      return okStructured("Invalidated cached tab blob.", {
+        ok: true,
+        contentGen: tab?.fenceToken || null,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
+        settings,
         tabs: serializeSessionTabs(),
       });
     }
@@ -1039,27 +1211,37 @@ async function handleToolCall(name, args = {}) {
       if (!tab) return errResult("该标签页已被关闭或超出缓存上限。");
       tab.lastUsedAt = Date.now();
       persistTabs();
-      if (!tab.blobPath || !fs.existsSync(tab.blobPath)) {
+      // Capture atomic metadata + tabRev snapshot BEFORE any async disk I/O so concurrent updates never mix snapshots
+      const snap = {
+        tabRev,
+        resourceUri: tab.resourceUri,
+        name: tab.name,
+        isText: Boolean(tab.isText),
+        blobPath: tab.blobPath,
+      };
+      if (!snap.blobPath || !fs.existsSync(snap.blobPath)) {
         return errResult("该标签页缓存内容已过期，请重新点击文件打开。");
       }
-      const tabExt = path.extname(tab.blobPath).toLowerCase() || ".bin";
-      const tabHash = path.basename(tab.blobPath, tabExt);
+      const tabExt = path.extname(snap.blobPath).toLowerCase() || ".bin";
+      const tabHash = path.basename(snap.blobPath, tabExt);
       const blobKey = `${tabHash}:${tabExt}`;
       lruSet(blobFilesByKey, blobKey, {
-        filePath: tab.blobPath,
-        filename: path.basename(tab.name || `file${tabExt}`),
+        filePath: snap.blobPath,
+        filename: path.basename(snap.name || `file${tabExt}`),
         ext: tabExt,
       });
-      const st = fs.statSync(tab.blobPath);
+      const st = fs.statSync(snap.blobPath);
       if (st.size > MAX_INLINE_SLIDE_RAW_BYTES) {
-        // Large files (>600KB) stream via app_get_pdf_chunk so CallToolResult stays under 1 MiB cap!
-        const chunkKey = `tab:${crypto.createHash("sha256").update(resourceUri).digest("hex").slice(0, 16)}`;
-        lruSet(pdfFilesByKey, chunkKey, tab.blobPath);
-        return okStructured(`Tab ${tab.name} (chunked)`, {
+        // Key by immutable content hash + size + mtime so concurrent updates never hijack an active download!
+        const chunkKey = `tab:${tabHash}:${st.size}:${Math.floor(st.mtimeMs)}`;
+        lruSet(pdfFilesByKey, chunkKey, snap.blobPath);
+        return okStructured(`Tab ${snap.name} (chunked)`, {
           ok: true,
-          resourceUri: tab.resourceUri,
-          name: tab.name,
-          isText: tab.isText,
+          serverEpoch: SERVER_EPOCH,
+          tabRev: snap.tabRev,
+          resourceUri: snap.resourceUri,
+          name: snap.name,
+          isText: snap.isText,
           blobKey,
           chunked: true,
           cacheKey: chunkKey,
@@ -1067,14 +1249,16 @@ async function handleToolCall(name, args = {}) {
           chunkSize: 524288,
         });
       }
-      const buf = await fs.promises.readFile(tab.blobPath);
-      return okStructured(`Tab ${tab.name}`, {
+      const buf = await fs.promises.readFile(snap.blobPath);
+      return okStructured(`Tab ${snap.name}`, {
         ok: true,
-        resourceUri: tab.resourceUri,
-        name: tab.name,
-        isText: tab.isText,
+        serverEpoch: SERVER_EPOCH,
+        tabRev: snap.tabRev,
+        resourceUri: snap.resourceUri,
+        name: snap.name,
+        isText: snap.isText,
         blobKey,
-        ...(tab.isText ? { text: buf.toString("utf8") } : { base64: buf.toString("base64") }),
+        ...(snap.isText ? { text: buf.toString("utf8") } : { base64: buf.toString("base64") }),
       });
     }
 
@@ -1082,10 +1266,12 @@ async function handleToolCall(name, args = {}) {
       const resourceUri = String(args.resourceUri || "");
       const idx = sessionTabs.findIndex((t) => t.resourceUri === resourceUri);
       if (idx >= 0) sessionTabs.splice(idx, 1);
-      pendingTabUploads.delete(resourceUri);
+      clearPendingUploadsForUri(resourceUri);
       persistTabs();
       return okStructured(`Closed tab.`, {
         ok: true,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         settings,
         tabs: serializeSessionTabs(),
       });
@@ -1100,6 +1286,8 @@ async function handleToolCall(name, args = {}) {
       }
       return okStructured(`Updated tab pin.`, {
         ok: true,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         settings,
         tabs: serializeSessionTabs(),
       });
@@ -1107,11 +1295,16 @@ async function handleToolCall(name, args = {}) {
 
     if (action === "clear_unpinned") {
       for (let i = sessionTabs.length - 1; i >= 0; i--) {
-        if (!sessionTabs[i].pinned) sessionTabs.splice(i, 1);
+        if (!sessionTabs[i].pinned) {
+          clearPendingUploadsForUri(sessionTabs[i].resourceUri);
+          sessionTabs.splice(i, 1);
+        }
       }
       persistTabs();
       return okStructured(`Cleared unpinned tabs.`, {
         ok: true,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         settings,
         tabs: serializeSessionTabs(),
       });
@@ -1128,6 +1321,8 @@ async function handleToolCall(name, args = {}) {
       const evicted = trimSessionTabs(st.settings.maxOpenTabs);
       return okStructured(`Updated settings.`, {
         ok: true,
+        serverEpoch: SERVER_EPOCH,
+        tabRev,
         settings: st.settings,
         tabs: serializeSessionTabs(),
         evicted,

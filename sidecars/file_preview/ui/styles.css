@@ -729,6 +729,7 @@ html, body {
   transform-origin: top left;
   background: #ffffff;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+  flex-shrink: 0;
 }
 
 .html-viewport-wrap.fill-mode .html-iframe-host {
@@ -781,6 +782,7 @@ html, body {
   cursor: pointer;
   text-align: left;
   color: var(--rp-fg);
+  flex-shrink: 0;
 }
 
 .ppt-thumb-item:hover {
@@ -828,14 +830,15 @@ html, body {
   min-height: 0;
   overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   padding: 14px;
   background: #12151e;
 }
 
 .ppt-slide-frame {
   position: relative;
+  margin: auto;
   background: #ffffff;
   border-radius: 6px;
   overflow: hidden;
@@ -912,14 +915,16 @@ html, body {
   min-height: 0;
   overflow: auto;
   background: #1e222d;
-  padding: 14px 10px;
+  padding: 16px 14px;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 14px;
+  align-items: flex-start;
+  gap: 16px;
 }
 
 .pdf-page-wrap {
+  flex-shrink: 0;
+  margin: 0 auto;
   background: #ffffff;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
   border-radius: 3px;
@@ -1361,8 +1366,8 @@ html, body {
   min-height: 0;
   overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   padding: 20px;
   background: var(--rp-bg);
 }
@@ -1379,9 +1384,10 @@ html, body {
 
 .image-stage img {
   display: block;
+  margin: auto;
+  flex-shrink: 0;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
   border-radius: 4px;
-  transition: width 0.1s ease;
 }
 
 /* =====================================================================
@@ -1393,7 +1399,9 @@ html, body {
   top: 44px;
   right: 10px;
   z-index: 80;
-  width: 280px;
+  width: min(280px, calc(100vw - 16px));
+  max-height: calc(100vh - 56px);
+  overflow-y: auto;
   padding: 12px 14px;
   border-radius: 10px;
   background: var(--rp-surface);

@@ -39,6 +39,7 @@ import {
   performPluginUpdate,
   resolvePluginRoot,
   startBackgroundAutoUpdateLoop,
+  triggerHostMcpRefresh,
 } from "./lib/plugin-updater.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -743,6 +744,19 @@ function handleSetActive(body = {}) {
   }
 }
 
+const MAX_PENDING_UPLOADS = 6;
+const MAX_PENDING_TOTAL_BYTES = 60 * 1024 * 1024;
+const MAX_SINGLE_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_INFLIGHT_BODY_BYTES = 72 * 1024 * 1024;
+const completedChunkUploads = new Map(); // uploadId -> { filename, totalChunks, path, completedAt }
+let inflightRequestBodyBytes = 0;
+
+function getPendingUploadTotalBytes() {
+  let sum = 0;
+  for (const v of pendingChunkUploads.values()) sum += v.totalBytes || 0;
+  return sum;
+}
+
 function handleUploadChunk(body = {}) {
   const uploadId = String(body.uploadId || "").trim();
   const filename = path.basename(String(body.filename || "file"));
@@ -769,19 +783,47 @@ function handleUploadChunk(body = {}) {
   if (!base64 || typeof base64 !== "string") {
     return { status: 400, body: { ok: false, error: "分块数据为空。" } };
   }
+  // Check encoded base64 length BEFORE allocating Buffer
+  const estBytes = Math.floor((base64.length * 3) / 4);
+  if (estBytes > MAX_SINGLE_CHUNK_BYTES) {
+    return { status: 413, body: { ok: false, error: "单个上传分块过大。" } };
+  }
   const chunkBuf = Buffer.from(base64, "base64");
-  if (chunkBuf.length > 4 * 1024 * 1024) {
+  if (chunkBuf.length > MAX_SINGLE_CHUNK_BYTES) {
     return { status: 413, body: { ok: false, error: "单个上传分块过大。" } };
   }
 
-  // Prune stale unfinished uploads older than 10 minutes
+  // Prune stale unfinished & completed upload records
   const now = Date.now();
   for (const [k, v] of pendingChunkUploads.entries()) {
     if (now - v.createdAt > 10 * 60 * 1000) pendingChunkUploads.delete(k);
   }
+  for (const [k, v] of completedChunkUploads.entries()) {
+    if (now - v.completedAt > 60 * 1000) completedChunkUploads.delete(k);
+  }
+
+  // Idempotent retry support for already-completed final chunk (verifies metadata AND exact chunk SHA-256!)
+  const doneEntry = completedChunkUploads.get(uploadId);
+  if (doneEntry) {
+    const retryHash = crypto.createHash("sha256").update(chunkBuf).digest("hex");
+    if (
+      doneEntry.filename !== filename ||
+      doneEntry.totalChunks !== totalChunks ||
+      doneEntry.chunkHashes?.[chunkIndex] !== retryHash
+    ) {
+      return { status: 409, body: { ok: false, error: "uploadId 已完成但重试分块元数据或内容冲突。" } };
+    }
+    return {
+      status: 200,
+      body: { ok: true, complete: true, path: doneEntry.path, name: doneEntry.filename },
+    };
+  }
 
   let entry = pendingChunkUploads.get(uploadId);
-  if (!entry || entry.totalChunks !== totalChunks || chunkIndex === 0) {
+  if (!entry) {
+    if (pendingChunkUploads.size >= MAX_PENDING_UPLOADS) {
+      return { status: 429, body: { ok: false, error: "并发分块上传任务过多，请稍后重试。" } };
+    }
     entry = {
       filename,
       chunks: new Array(totalChunks),
@@ -791,21 +833,52 @@ function handleUploadChunk(body = {}) {
       createdAt: now,
     };
     pendingChunkUploads.set(uploadId, entry);
+  } else if (entry.totalChunks !== totalChunks || entry.filename !== filename) {
+    return { status: 409, body: { ok: false, error: "分块上传会话元数据冲突，请重新发起上传。" } };
   }
 
-  if (!entry.chunks[chunkIndex]) entry.received++;
-  entry.chunks[chunkIndex] = chunkBuf;
-  entry.totalBytes += chunkBuf.length;
+  const prevChunk = entry.chunks[chunkIndex];
+  if (prevChunk) {
+    // Byte-exact idempotency: accept identical retries, reject conflicting bytes on same chunkIndex
+    if (Buffer.compare(prevChunk, chunkBuf) !== 0) {
+      return { status: 409, body: { ok: false, error: `分块 #${chunkIndex} 内容与先前已接收数据冲突。` } };
+    }
+    return {
+      status: 200,
+      body: { ok: true, complete: false, received: entry.received, totalChunks },
+    };
+  }
 
-  if (entry.totalBytes > MAX_BINARY_BYTES) {
+  const deltaBytes = chunkBuf.length;
+  if (entry.totalBytes + deltaBytes > MAX_BINARY_BYTES) {
     pendingChunkUploads.delete(uploadId);
     return { status: 413, body: { ok: false, error: "上传文件超过 50MB 上限。" } };
   }
+  if (getPendingUploadTotalBytes() + deltaBytes > MAX_PENDING_TOTAL_BYTES) {
+    pendingChunkUploads.delete(uploadId);
+    return { status: 413, body: { ok: false, error: "分块上传全局缓存达到上限，请稍后重试。" } };
+  }
+
+  entry.received++;
+  entry.chunks[chunkIndex] = chunkBuf;
+  entry.totalBytes += deltaBytes;
 
   if (entry.received === totalChunks) {
     pendingChunkUploads.delete(uploadId);
+    const chunkHashes = entry.chunks.map((c) => crypto.createHash("sha256").update(c).digest("hex"));
     const fullBuf = Buffer.concat(entry.chunks);
     const savedPath = saveUploadedFile(entry.filename, fullBuf);
+    completedChunkUploads.set(uploadId, {
+      filename: entry.filename,
+      totalChunks,
+      chunkHashes,
+      path: savedPath,
+      completedAt: now,
+    });
+    while (completedChunkUploads.size > 16) {
+      const oldest = completedChunkUploads.keys().next().value;
+      completedChunkUploads.delete(oldest);
+    }
     return {
       status: 200,
       body: { ok: true, complete: true, path: savedPath, name: entry.filename },
@@ -936,10 +1009,17 @@ async function startSidecarSdkMode() {
     }
     process.exit(0);
   };
+  let restartScheduled = false;
   const scheduleSidecarRestart = () => {
-    setTimeout(() => {
-      void shutdown();
-    }, 450);
+    if (restartScheduled) return;
+    restartScheduled = true;
+    // Wait until HTTP JSON response flushes cleanly before triggering host MCP/Sidecar refresh
+    setTimeout(async () => {
+      const refreshed = await triggerHostMcpRefresh();
+      if (!refreshed) {
+        await shutdown();
+      }
+    }, 500);
   };
 
   app.api(
@@ -976,34 +1056,70 @@ async function startSidecarSdkMode() {
   startBackgroundAutoUpdateLoop({ pluginRoot: PLUGIN_ROOT, scheduleRestart: scheduleSidecarRestart });
 }
 
-function readRequestJson(req) {
+function getRouteMaxJsonBytes(pathname) {
+  if (pathname === "/api/upload") return MAX_JSON_BODY_BYTES; // 70 MB (50 MB raw + base64)
+  if (pathname === "/api/upload-chunk") return 7 * 1024 * 1024; // 4 MB chunk (~5.33 MB base64) + JSON envelope
+  return 2 * 1024 * 1024; // All regular control/query APIs
+}
+
+function readRequestJson(req, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const contentLen = Number(req.headers["content-length"] || 0);
-    if (Number.isFinite(contentLen) && contentLen > MAX_JSON_BODY_BYTES) {
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
       reject(Object.assign(new Error("Request payload too large"), { statusCode: 413 }));
+      req.resume();
+      return;
+    }
+    if (Number.isFinite(contentLen) && inflightRequestBodyBytes + contentLen > MAX_INFLIGHT_BODY_BYTES) {
+      reject(Object.assign(new Error("Concurrent request body budget exceeded"), { statusCode: 429 }));
       req.resume();
       return;
     }
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const releaseBudget = () => {
+      inflightRequestBodyBytes = Math.max(0, inflightRequestBodyBytes - total);
+      total = 0;
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      releaseBudget();
+      reject(err);
+    };
     req.on("data", (chunk) => {
+      if (settled) return;
       total += chunk.length;
-      if (total > MAX_JSON_BODY_BYTES) {
-        reject(Object.assign(new Error("Request payload too large"), { statusCode: 413 }));
+      inflightRequestBodyBytes += chunk.length;
+      if (total > maxBytes) {
+        fail(Object.assign(new Error("Request payload too large"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      if (inflightRequestBodyBytes > MAX_INFLIGHT_BODY_BYTES) {
+        fail(Object.assign(new Error("Concurrent request body budget exceeded"), { statusCode: 429 }));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
-      if (chunks.length === 0) return resolve({});
+      if (settled) return;
+      settled = true;
       try {
+        if (chunks.length === 0) return resolve({});
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch (err) {
         reject(Object.assign(new Error(`Invalid JSON body: ${err.message}`), { statusCode: 400 }));
+      } finally {
+        releaseBudget();
       }
     });
-    req.on("error", reject);
+    req.on("close", () => {
+      if (!settled) releaseBudget();
+    });
+    req.on("error", fail);
   });
 }
 
@@ -1075,12 +1191,13 @@ async function startStandaloneMode(port) {
       }
       if (req.method === "GET" && STATIC_ROUTES[pathname]) {
         const info = STATIC_ROUTES[pathname];
+        const content = readStaticText(info.file);
         res.writeHead(200, {
           "Content-Type": info.contentType,
           "Cache-Control": info.noStore ? "no-store" : "public, max-age=3600",
           "X-Content-Type-Options": "nosniff",
         });
-        res.end(readStaticText(info.file));
+        res.end(content);
         return;
       }
       if (req.method === "GET" && pathname === "/api/health") {
@@ -1116,7 +1233,7 @@ async function startStandaloneMode(port) {
         return;
       }
       if (req.method === "POST") {
-        const body = await readRequestJson(req);
+        const body = await readRequestJson(req, getRouteMaxJsonBytes(pathname));
         if (pathname === "/api/files") return sendJson(await handleFiles(body));
         if (pathname === "/api/preview") return sendJson(await handlePreview(body));
         if (pathname === "/api/ppt-slide") return sendJson(await handlePptSlide(body));
@@ -1132,6 +1249,14 @@ async function startStandaloneMode(port) {
       res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: false, error: `Not found: ${pathname}` }));
     } catch (err) {
+      if (res.headersSent) {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       sendJson({
         status: err?.statusCode || 500,
         body: { ok: false, error: err instanceof Error ? err.message : String(err) },

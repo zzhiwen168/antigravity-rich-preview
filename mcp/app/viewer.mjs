@@ -50,6 +50,11 @@ const els = {
 
 const state = {
   loadGen: 0,
+  htmlRenderId: 0,
+  htmlContentVer: 0,
+  lastServerEpoch: null,
+  retiredEpochs: new Set(),
+  lastTabRev: 0,
   file: null, // { name, resourceUri }
   settings: { maxOpenTabs: 3, layoutMode: "tabs" },
   sessionTabs: [], // [{ resourceUri, name, ext, pinned, hasCachedBlob }]
@@ -62,24 +67,22 @@ const state = {
   cleanup: null,
   loadedUri: null,
   objectUrls: [],
-  // HTML interactive-by-default + 1-click safe-static toggle
+  // HTML interactive-by-default (in opaque sandboxed iframe) + 1-click safe-static toggle
   htmlInteractive: true,
   htmlStaticUris: new Set(),
   htmlStaticMode: "auto", // auto | w1440 | mobile | source
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
-  htmlAutoTargetW: null, // null = native 1:1, or numeric width when real overflow is detected
+  htmlAutoTargetW: null,
   htmlHudCollapsed: true,
   htmlHudUserCollapsed: false,
   htmlMounted: false,
-  htmlStyleEls: [],
-  htmlInlineStyledEls: [],
+  htmlStageHost: null,
+  htmlSandboxFrame: null,
   htmlHudHost: null,
   htmlHudShadow: null,
   htmlHudOutsideHandler: null,
   htmlSourceOpen: false,
   htmlResizeHandler: null,
-  htmlVirtualizerInstalled: false,
-  htmlReadyShimInstalled: false,
   sessionBlobKey: null,
   sessionBlobPromise: null,
   // PPT state
@@ -127,110 +130,20 @@ const PassthroughSchema = {
   },
 };
 
-// Keep genuine native viewport metrics before any virtualization override
-const nativeInnerWidthDesc = Object.getOwnPropertyDescriptor(window, "innerWidth");
-const nativeInnerHeightDesc = Object.getOwnPropertyDescriptor(window, "innerHeight");
-const nativeClientWidthDesc = Object.getOwnPropertyDescriptor(Element.prototype, "clientWidth");
-const nativeClientHeightDesc = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
-const nativeMatchMedia = window.matchMedia.bind(window);
+// Keep genuine native event listeners & window dimensions
 const nativeDocAddEvt = document.addEventListener.bind(document);
 const nativeDocRemEvt = document.removeEventListener.bind(document);
 const nativeWinAddEvt = window.addEventListener.bind(window);
 const nativeWinRemEvt = window.removeEventListener.bind(window);
 
 let virtualViewport = null; // null | { width, height, scale }
-let domContentLoadedShimActive = false;
 
 function getRealWindowWidth() {
-  return nativeInnerWidthDesc?.get ? nativeInnerWidthDesc.get.call(window) : window.innerWidth;
+  return window.innerWidth;
 }
 
 function getRealWindowHeight() {
-  return nativeInnerHeightDesc?.get ? nativeInnerHeightDesc.get.call(window) : window.innerHeight;
-}
-
-function installViewportVirtualizer() {
-  if (state.htmlVirtualizerInstalled) return;
-  state.htmlVirtualizerInstalled = true;
-  try {
-    Object.defineProperty(window, "innerWidth", {
-      configurable: true,
-      get() {
-        return virtualViewport ? virtualViewport.width : getRealWindowWidth();
-      },
-    });
-    Object.defineProperty(window, "innerHeight", {
-      configurable: true,
-      get() {
-        return virtualViewport ? virtualViewport.height : getRealWindowHeight();
-      },
-    });
-  } catch {
-    // non-configurable on some engines
-  }
-
-  try {
-    Object.defineProperty(document.documentElement, "clientWidth", {
-      configurable: true,
-      get() {
-        if (virtualViewport) return virtualViewport.width;
-        return nativeClientWidthDesc?.get
-          ? nativeClientWidthDesc.get.call(document.documentElement)
-          : getRealWindowWidth();
-      },
-    });
-    Object.defineProperty(document.documentElement, "clientHeight", {
-      configurable: true,
-      get() {
-        if (virtualViewport) return virtualViewport.height;
-        return nativeClientHeightDesc?.get
-          ? nativeClientHeightDesc.get.call(document.documentElement)
-          : getRealWindowHeight();
-      },
-    });
-  } catch {
-    // ignore
-  }
-
-  window.matchMedia = (query) => {
-    if (!virtualViewport || typeof query !== "string") {
-      return nativeMatchMedia(query);
-    }
-    const rewritten = rewriteMediaQueryCondition(query, virtualViewport.width, virtualViewport.height);
-    return nativeMatchMedia(rewritten);
-  };
-}
-
-function installReadyEventShim() {
-  if (state.htmlReadyShimInstalled) return;
-  state.htmlReadyShimInstalled = true;
-  document.addEventListener = function (type, listener, options) {
-    if (domContentLoadedShimActive && type === "DOMContentLoaded" && typeof listener === "function") {
-      queueMicrotask(() => {
-        try {
-          listener.call(document, new Event("DOMContentLoaded"));
-        } catch (err) {
-          console.warn("[rich-preview] DOMContentLoaded handler error:", err);
-        }
-      });
-      return;
-    }
-    return nativeDocAddEvt(type, listener, options);
-  };
-
-  window.addEventListener = function (type, listener, options) {
-    if (domContentLoadedShimActive && (type === "load" || type === "DOMContentLoaded") && typeof listener === "function") {
-      setTimeout(() => {
-        try {
-          listener.call(window, new Event(type));
-        } catch (err) {
-          console.warn(`[rich-preview] ${type} handler error:`, err);
-        }
-      }, 0);
-      return;
-    }
-    return nativeWinAddEvt(type, listener, options);
-  };
+  return window.innerHeight;
 }
 
 function escapeHtml(str) {
@@ -397,104 +310,6 @@ function isFullViewportAppHtml(html) {
   );
 }
 
-function measureHorizontalOverflowWidth() {
-  const realW = Math.max(240, getRealWindowWidth());
-  const baseW = virtualViewport ? virtualViewport.width : realW;
-  let neededW = 0;
-
-  const docScrollW = Math.max(
-    document.documentElement.scrollWidth || 0,
-    document.body.scrollWidth || 0
-  );
-  if (docScrollW > baseW + 20 && docScrollW <= 2600) {
-    neededW = Math.max(neededW, docScrollW);
-  }
-
-  // Detect horizontal clipping inside any visible block/slide/stage container
-  // (catches id-based containers like #deck-stage shrunk by flex-shrink:1!)
-  const candidates = document.body.querySelectorAll("div, section, main, article");
-  for (const el of candidates) {
-    if (el.id === "__rp_html_hud__") continue;
-    const cw = el.clientWidth || 0;
-    const ch = el.clientHeight || 0;
-    const sw = el.scrollWidth || 0;
-    if (cw < 240 || ch < 80 || sw <= cw + 18 || sw > 2600) continue;
-
-    const cs = window.getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden") continue;
-    if (cs.whiteSpace === "nowrap") continue;
-    // Skip intentionally scrollable containers (tables, carousels, code blocks)
-    if (cs.overflowX === "auto" || cs.overflowX === "scroll") continue;
-
-    const estW = Math.max(sw, Math.ceil(baseW * (sw / cw)));
-    if (estW > neededW && estW <= 2600) {
-      neededW = estW;
-    }
-
-    // If a self-scaling stage (has CSS transform, e.g. #deck-stage) is clipped only because
-    // its flex parent shrank it (missing flex-shrink: 0), lock flex-shrink: 0 so opening
-    // speaker notes or switching viewports never crushes it back into a square.
-    const parentCs = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
-    if (
-      parentCs &&
-      (parentCs.display === "flex" || parentCs.display === "inline-flex") &&
-      cs.transform &&
-      cs.transform !== "none" &&
-      cs.flexShrink !== "0"
-    ) {
-      el.style.flexShrink = "0";
-    }
-  }
-
-  return neededW > baseW + 18 ? neededW : 0;
-}
-
-function rewriteMediaQueryCondition(cond, vw, vh) {
-  return cond.replace(
-    /\(\s*(min-width|max-width|min-height|max-height)\s*:\s*(\d+(?:\.\d+)?)px\s*\)/gi,
-    (full, prop, numStr) => {
-      const n = Number(numStr);
-      const p = prop.toLowerCase();
-      if (p === "max-width") return vw <= n ? "(min-width: 0px)" : "(max-width: 0px)";
-      if (p === "min-width") return vw >= n ? "(min-width: 0px)" : "(max-width: 0px)";
-      if (p === "max-height") return vh <= n ? "(min-width: 0px)" : "(max-width: 0px)";
-      if (p === "min-height") return vh >= n ? "(min-width: 0px)" : "(max-width: 0px)";
-      return full;
-    }
-  );
-}
-
-function virtualizeCssText(cssText, vw, vh) {
-  if (!vw || !vh) return cssText;
-  const pxPerVw = vw / 100;
-  const pxPerVh = vh / 100;
-  const pxPerVmin = Math.min(vw, vh) / 100;
-  const pxPerVmax = Math.max(vw, vh) / 100;
-
-  // 1. Rewrite @media width/height breakpoints against virtual viewport
-  let out = cssText.replace(/@media\s+([^{]+)\{/gi, (full, cond) => {
-    return `@media ${rewriteMediaQueryCondition(cond, vw, vh)}{`;
-  });
-
-  // 2. Rewrite viewport units (vw, vh, dvw, dvh, svw, svh, lvw, lvh, vmin, vmax)
-  // Avoid matching inside words by requiring number + unit + boundary
-  out = out.replace(
-    /(-?\d*\.?\d+)(dvw|svw|lvw|vw|dvh|svh|lvh|vh|vmin|vmax)\b/gi,
-    (full, numStr, unit) => {
-      const val = Number(numStr);
-      if (!Number.isFinite(val)) return full;
-      const u = unit.toLowerCase();
-      let factor = pxPerVw;
-      if (u.endsWith("vh")) factor = pxPerVh;
-      else if (u === "vmin") factor = pxPerVmin;
-      else if (u === "vmax") factor = pxPerVmax;
-      return `${+(val * factor).toFixed(2)}px`;
-    }
-  );
-
-  return out;
-}
-
 function ensureHtmlHud() {
   if (state.htmlHudHost) return;
   const host = document.createElement("div");
@@ -632,7 +447,9 @@ function ensureHtmlHud() {
         right: 10px;
         z-index: 2147483647;
         pointer-events: auto;
-        width: 246px;
+        width: min(246px, calc(100vw - 16px));
+        max-height: calc(100vh - 64px);
+        overflow-y: auto;
         padding: 10px 12px;
         border-radius: 10px;
         background: rgba(15, 23, 42, 0.96);
@@ -790,7 +607,9 @@ function ensureHtmlHud() {
     const btn = shadow.getElementById("srcSave");
     const ta = shadow.getElementById("srcTa");
     const sessionUri = state.file?.resourceUri;
+    const snapFileObj = { name: state.file?.name || "preview.html", resourceUri: sessionUri };
     const saveGen = state.loadGen;
+    const saveRenderId = state.htmlRenderId;
     const snapshotText = ta.value;
     if (!sessionUri) return;
     try {
@@ -803,11 +622,25 @@ function ensureHtmlHud() {
         },
         PassthroughSchema
       );
-      if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
-      state.rawText = snapshotText;
+      // Always sync saved content to server via bounded chunked transport; invalidate old blob if re-caching fails!
+      const stillSameTab = state.file?.resourceUri === sessionUri && state.loadGen === saveGen;
+      if (stillSameTab) {
+        invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen);
+      } else {
+        void syncSavedHtmlCrossTab(snapFileObj, snapshotText);
+        return;
+      }
+      if (state.htmlRenderId !== saveRenderId) return;
       btn.textContent = "已保存";
       setTimeout(() => {
-        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
+        if (
+          state.file?.resourceUri !== sessionUri ||
+          state.loadGen !== saveGen ||
+          state.htmlRenderId !== saveRenderId ||
+          !state.htmlMounted
+        ) {
+          return;
+        }
         btn.disabled = false;
         btn.textContent = "保存并刷新";
         state.htmlSourceOpen = false;
@@ -815,7 +648,7 @@ function ensureHtmlHud() {
         mountNativeHtmlDocument(true);
       }, 400);
     } catch (err) {
-      if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
+      if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen || state.htmlRenderId !== saveRenderId) return;
       btn.disabled = false;
       btn.textContent = `保存失败: ${err?.message || err}`;
     }
@@ -901,8 +734,7 @@ function updateHtmlHud() {
             action: "pin",
             resourceUri: pinBtn.dataset.pinUri,
           });
-          if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
-          syncSessionUi();
+          applySessionSnapshot(res, { reconcile: true });
         } catch {
           // ignore
         }
@@ -959,21 +791,8 @@ function updateHtmlHud() {
     setPop.querySelector("#hSetClear")?.addEventListener("click", async () => {
       try {
         const res = await callTool("app_session_tabs", { action: "clear_unpinned" });
-        if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
         setPop.classList.add("hidden");
-        if (
-          state.file?.resourceUri &&
-          !state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri)
-        ) {
-          if (state.sessionTabs.length > 0) {
-            const next = state.sessionTabs[state.sessionTabs.length - 1];
-            state.loadedUri = null;
-            loadFile({ name: next.name, resourceUri: next.resourceUri });
-          } else {
-            showEmptyClosedState();
-          }
-        }
-        syncSessionUi();
+        applySessionSnapshot(res, { reconcile: true });
       } catch {
         // ignore
       }
@@ -1044,49 +863,26 @@ function computeHtmlTargetWidth() {
   if (mode === "w1600") return 1600;
   if (mode === "w1920") return 1920;
   if (mode === "mobile") return 390;
-  // "auto": stays native (null) unless real horizontal overflow was measured!
-  return state.htmlAutoTargetW;
+  // "auto": fit full-viewport presentations smoothly on narrow side panes, otherwise stay 1:1 responsive
+  const realW = Math.max(240, getRealWindowWidth());
+  if (isFullViewportAppHtml(state.rawText) && realW < 1080) {
+    return 1440;
+  }
+  return null;
 }
 
 function recomputeAutoFit() {
-  // Always test at genuine native 1:1 first so responsive pages adapt directly to sidebar size!
-  state.htmlAutoTargetW = null;
   applyHtmlViewportMode();
-  requestAnimationFrame(() => {
-    if (state.htmlMode !== "auto") return;
-    const realW = Math.max(240, getRealWindowWidth());
-    const overflowW = measureHorizontalOverflowWidth();
-    if (overflowW > realW + 18) {
-      // Snap cleanly to the smallest standard desktop width >= overflowW
-      const snapped =
-        overflowW <= 1280 ? 1280 :
-        overflowW <= 1440 ? 1440 :
-        overflowW <= 1600 ? 1600 :
-        overflowW <= 1920 ? 1920 : Math.min(2400, overflowW);
-      state.htmlAutoTargetW = snapped;
-      applyHtmlViewportMode();
-      // Second pass in case snapping revealed a still-wider inner card
-      requestAnimationFrame(() => {
-        if (state.htmlMode !== "auto") return;
-        const stillW = measureHorizontalOverflowWidth();
-        if (stillW > snapped + 18) {
-          state.htmlAutoTargetW =
-            stillW <= 1600 ? 1600 :
-            stillW <= 1920 ? 1920 : Math.min(2400, stillW);
-          applyHtmlViewportMode();
-        }
-        updateHtmlHud();
-      });
-      return;
-    }
-    updateHtmlHud();
-  });
+  updateHtmlHud();
 }
 
 function applyHtmlViewportMode() {
+  const stage = state.htmlStageHost;
+  const iframe = state.htmlSandboxFrame;
+  if (!stage || !iframe) return;
+
   const realW = Math.max(240, getRealWindowWidth());
   const realH = Math.max(200, getRealWindowHeight());
-  const isFullApp = isFullViewportAppHtml(state.rawText);
   const targetW = computeHtmlTargetWidth();
 
   let targetVp = null;
@@ -1095,130 +891,112 @@ function applyHtmlViewportMode() {
       const s = Math.min(1, realW / 390);
       targetVp = {
         width: 390,
-        height: Math.max(700, Math.round(realH / s)),
+        height: Math.max(760, Math.round(realH / s)),
         scale: s,
         mobile: true,
       };
     } else if (realW < targetW) {
       const scale = realW / targetW;
-      const vh = Math.max(300, Math.round(realH / scale));
+      const vh = Math.max(360, Math.round(realH / scale));
       targetVp = { width: targetW, height: vh, scale, mobile: false };
-    } else {
-      targetVp = null;
     }
   }
 
   virtualViewport = targetVp;
 
-  // Rewrite all user <style> blocks from pristine original CSS
-  for (const stEl of state.htmlStyleEls) {
-    const orig = stEl.dataset.rpOrigCss ?? "";
-    stEl.textContent = targetVp ? virtualizeCssText(orig, targetVp.width, targetVp.height) : orig;
-  }
-
-  // Rewrite inline style attributes that contain vw/vh units
-  for (const el of state.htmlInlineStyledEls) {
-    const orig = el.dataset.rpOrigStyle ?? "";
-    el.setAttribute(
-      "style",
-      targetVp ? virtualizeCssText(orig, targetVp.width, targetVp.height) : orig
-    );
-  }
-
-  // Apply root & body transform cleanly WITHOUT letting html { display: flex/grid } shift body!
-  const htmlEl = document.documentElement;
-  const bodyEl = document.body;
-
   if (targetVp) {
-    htmlEl.style.setProperty("display", "block", "important");
-    htmlEl.style.setProperty("position", "relative", "important");
-    htmlEl.style.setProperty("width", `${realW}px`, "important");
-    htmlEl.style.setProperty("height", `${realH}px`, "important");
-    htmlEl.style.setProperty("margin", "0", "important");
-    htmlEl.style.setProperty("padding", "0", "important");
-    htmlEl.style.setProperty("overflow-x", "hidden", "important");
-    htmlEl.style.setProperty("overflow-y", isFullApp && !targetVp.mobile ? "hidden" : "auto", "important");
-
-    const leftOffset = targetVp.mobile
-      ? Math.max(0, Math.floor((realW - targetVp.width * targetVp.scale) / 2))
-      : 0;
-    bodyEl.style.setProperty("position", "absolute", "important");
-    bodyEl.style.setProperty("top", "0", "important");
-    bodyEl.style.setProperty("left", `${leftOffset}px`, "important");
-    bodyEl.style.setProperty("margin", "0", "important");
-    bodyEl.style.setProperty("width", `${targetVp.width}px`, "important");
-    bodyEl.style.setProperty("min-width", `${targetVp.width}px`, "important");
-    bodyEl.style.setProperty("max-width", `${targetVp.width}px`, "important");
-    if (isFullApp && !targetVp.mobile) {
-      bodyEl.style.setProperty("height", `${targetVp.height}px`, "important");
-      bodyEl.style.setProperty("min-height", `${targetVp.height}px`, "important");
-    } else {
-      bodyEl.style.removeProperty("height");
-      bodyEl.style.setProperty("min-height", `${targetVp.height}px`, "important");
-    }
-    bodyEl.style.setProperty("transform-origin", "top left", "important");
-    bodyEl.style.setProperty("transform", `scale(${targetVp.scale})`, "important");
+    const scaledW = Math.round(targetVp.width * targetVp.scale);
+    const scaledH = Math.round(targetVp.height * targetVp.scale);
+    const leftOffset = targetVp.mobile ? Math.max(0, Math.floor((realW - scaledW) / 2)) : 0;
+    iframe.style.position = "absolute";
+    iframe.style.top = "0";
+    iframe.style.left = `${leftOffset}px`;
+    iframe.style.width = `${targetVp.width}px`;
+    iframe.style.height = `${targetVp.height}px`;
+    iframe.style.transformOrigin = "top left";
+    iframe.style.transform = `scale(${targetVp.scale})`;
+    stage.style.overflow = targetVp.mobile ? "auto" : "hidden";
+    stage.dataset.scaledSize = `${scaledW}x${scaledH}`;
   } else {
-    // Restore pristine original inline styles on <html> and <body>
-    const origHtmlStyle = htmlEl.dataset.rpOrigHtmlStyle || "";
-    if (origHtmlStyle) htmlEl.setAttribute("style", origHtmlStyle);
-    else htmlEl.removeAttribute("style");
-
-    const origBodyStyle = bodyEl.dataset.rpOrigBodyStyle || "";
-    if (origBodyStyle) bodyEl.setAttribute("style", origBodyStyle);
-    else bodyEl.removeAttribute("style");
-  }
-
-  // Notify user scripts (e.g. slide scalers, WebGL/canvas resizers) to recalculate immediately
-  window.dispatchEvent(new Event("resize"));
-}
-
-function ensureSafeStorage() {
-  // Opaque MCP App iframes may throw SecurityError on localStorage/sessionStorage access.
-  for (const key of ["localStorage", "sessionStorage"]) {
-    try {
-      void window[key];
-    } catch {
-      const mem = new Map();
-      const polyfill = {
-        getItem: (k) => (mem.has(String(k)) ? mem.get(String(k)) : null),
-        setItem: (k, v) => mem.set(String(k), String(v)),
-        removeItem: (k) => mem.delete(String(k)),
-        clear: () => mem.clear(),
-        key: (i) => Array.from(mem.keys())[i] ?? null,
-        get length() {
-          return mem.size;
-        },
-      };
-      try {
-        Object.defineProperty(window, key, { configurable: true, get: () => polyfill });
-      } catch {
-        // ignore
-      }
-    }
+    iframe.style.position = "static";
+    iframe.style.top = "";
+    iframe.style.left = "";
+    iframe.style.width = "100%";
+    iframe.style.height = "100%";
+    iframe.style.transform = "none";
+    iframe.style.transformOrigin = "top left";
+    stage.style.overflow = "hidden";
   }
 }
 
 // =========================================================================
-// 1A. OPTION A: SAFE STATIC HTML VIEWER (Default — Zero Untrusted JS Execution)
+// 1A. SAFE STATIC HTML VIEWER (Scriptless sandbox="" iframe + CSP + DOMPurify)
 // =========================================================================
 
 function sanitizeCssForStatic(cssText) {
   if (!cssText) return "";
   return String(cssText)
+    .replace(/<\/style/gi, "<\\/style")
     .replace(/@import\b[^;]+;?/gi, "")
     .replace(/expression\s*\([^)]*\)/gi, "")
     .replace(/behavior\s*:[^;]+;?/gi, "")
     .replace(/-moz-binding\s*:[^;]+;?/gi, "")
-    .replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, "none")
-    .replace(/(^|[},\s])html(?=\s*[,{:.#[\s])/gi, "$1.rp-static-root")
-    .replace(/(^|[},\s])body(?=\s*[,{:.#[\s])/gi, "$1.rp-static-body");
+    .replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, "none");
+}
+
+function buildSafeStaticHtmlDoc(rawHtml) {
+  const parsed = new DOMParser().parseFromString(rawHtml || "", "text/html");
+  let combinedCss = "";
+  parsed.querySelectorAll("style").forEach((st) => {
+    combinedCss += `\n${sanitizeCssForStatic(st.textContent || "")}\n`;
+  });
+
+  const cleanBodyHtml = DOMPurify.sanitize(parsed.body ? parsed.body.innerHTML : rawHtml || "", {
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
+    FORBID_ATTR: [
+      "onerror",
+      "onload",
+      "onclick",
+      "onmouseover",
+      "onmouseenter",
+      "onfocus",
+      "onblur",
+      "onchange",
+      "onsubmit",
+      "formaction",
+      "srcdoc",
+    ],
+    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
+  });
+
+  const tmp = document.createElement("div");
+  tmp.innerHTML = cleanBodyHtml;
+  tmp.querySelectorAll("a[href]").forEach((a) => {
+    a.setAttribute("rel", "noopener noreferrer");
+    a.setAttribute("target", "_blank");
+  });
+
+  const safeStyle = combinedCss.replace(/<\/style/gi, "<\\/style");
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https: http:;" />
+  <style>
+    html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
+    img, svg, video { max-width: 100%; }
+    ${safeStyle}
+  </style>
+</head>
+<body>${tmp.innerHTML}</body>
+</html>`;
 }
 
 function teardownInteractiveHtml() {
-  if (!state.htmlMounted) return;
+  state.htmlRenderId++;
+  if (!state.htmlMounted && !state.htmlStageHost && !state.htmlHudHost) return;
   state.htmlMounted = false;
-  domContentLoadedShimActive = false;
   virtualViewport = null;
 
   if (state.htmlResizeHandler) {
@@ -1230,10 +1008,20 @@ function teardownInteractiveHtml() {
     state.htmlHudOutsideHandler = null;
   }
 
-  document.head.querySelectorAll("[data-rp-user-node]").forEach((n) => n.remove());
-  state.htmlStyleEls = [];
-  state.htmlInlineStyledEls = [];
-
+  // Destroying the sandboxed iframe immediately terminates all document timers, WebGL contexts, and listeners!
+  if (state.htmlSandboxFrame) {
+    try {
+      state.htmlSandboxFrame.srcdoc = "";
+    } catch {
+      // ignore
+    }
+    state.htmlSandboxFrame.remove();
+    state.htmlSandboxFrame = null;
+  }
+  if (state.htmlStageHost) {
+    state.htmlStageHost.remove();
+    state.htmlStageHost = null;
+  }
   if (state.htmlHudHost) {
     state.htmlHudHost.remove();
     state.htmlHudHost = null;
@@ -1241,29 +1029,15 @@ function teardownInteractiveHtml() {
   }
   state.htmlSourceOpen = false;
 
-  // Restore clean <html> and <body> attributes
-  const htmlEl = document.documentElement;
-  for (const attr of Array.from(htmlEl.attributes)) {
-    if (attr.name !== "lang") htmlEl.removeAttribute(attr.name);
-  }
-  const bodyEl = document.body;
-  for (const attr of Array.from(bodyEl.attributes)) {
-    bodyEl.removeAttribute(attr.name);
-  }
-  bodyEl.innerHTML = "";
-
-  // Re-attach preserved viewer stylesheet and #rp-root shell
-  if (els.viewerStyle && !els.viewerStyle.isConnected) {
-    document.head.appendChild(els.viewerStyle);
-  }
-  if (els.root && !els.root.isConnected) {
-    bodyEl.appendChild(els.root);
+  if (els.root) {
+    els.root.classList.remove("rp-hidden");
   }
   applyTheme(app.getHostContext());
 }
 
 function renderHtmlSafeStatic() {
   teardownInteractiveHtml();
+  const renderId = ++state.htmlRenderId;
   clearMount();
   hideLoading();
 
@@ -1273,7 +1047,7 @@ function renderHtmlSafeStatic() {
 
   els.controls.innerHTML = `
     <div class="rp-group">
-      <span class="rp-safe-pill" title="已通过 DOMPurify 移除所有脚本与危险标签，保护 Antigravity 宿主会话安全">安全静态</span>
+      <span class="rp-safe-pill" title="已通过无脚本沙箱 iframe + CSP + DOMPurify 彻底禁止脚本执行">安全静态</span>
       <button class="rp-btn ${m === "auto" ? "active" : ""}" data-sm="auto">自适应</button>
       <button class="rp-btn ${m === "w1440" ? "active" : ""}" data-sm="w1440">1440</button>
       <button class="rp-btn ${m === "mobile" ? "active" : ""}" data-sm="mobile">移动</button>
@@ -1281,8 +1055,8 @@ function renderHtmlSafeStatic() {
     </div>
     <div class="rp-spacer"></div>
     <div class="rp-group">
-      <button class="rp-btn warn" id="rpTrustInteractive" title="仅对可信的本地 HTML 启用完整交互脚本与演示模式">信任并启用交互</button>
-      <button class="rp-btn" id="rpOpenSidecar" title="在 Sidecar 独立异源沙箱 iframe 中安全运行脚本（推荐用于外部来源 HTML）">隔离沙箱打开</button>
+      <button class="rp-btn warn" id="rpTrustInteractive" title="在独立异源沙箱 iframe 中启用完整交互脚本与演示模式（与宿主完全隔离）">信任并启用交互</button>
+      <button class="rp-btn" id="rpOpenSidecar" title="推送至 Sidecar 侧边栏独立沙箱预览">隔离沙箱打开</button>
     </div>
   `;
 
@@ -1303,18 +1077,73 @@ function renderHtmlSafeStatic() {
   document.getElementById("rpOpenSidecar")?.addEventListener("click", async () => {
     const btn = document.getElementById("rpOpenSidecar");
     if (!state.file) return;
+    // Capture immutable click snapshot BEFORE any await so switching tabs can never push the wrong file!
+    const clickGen = state.loadGen;
+    const clickContentVer = state.htmlContentVer;
+    const snapFile = { name: state.file.name || "preview.html", resourceUri: state.file.resourceUri };
+    const snapText = state.rawText;
+    const snapBytes = getRawBytes();
+    const snapBlobPromise = state.sessionBlobPromise;
+    const snapBlobKey = state.sessionBlobKey;
     try {
       if (btn) {
         btn.disabled = true;
         btn.textContent = "推送中...";
       }
-      await callTool("app_open_in_sidecar", {
-        filename: state.file.name || "preview.html",
-        base64: getRawBase64(),
-      });
+      let payload;
+      if (snapBytes && snapBytes.length > 450 * 1024) {
+        let blobKey = snapBlobKey;
+        if (!blobKey) {
+          if (snapBlobPromise) {
+            blobKey = await snapBlobPromise;
+          } else {
+            // Obtain a fresh server fenceToken before uploading fallback large HTML
+            const inv = await callTool("app_session_tabs", {
+              action: "invalidate_blob",
+              resourceUri: snapFile.resourceUri,
+            });
+            applySessionSnapshot(inv, { reconcile: false });
+            const fencedGen = typeof inv?.contentGen === "string" ? inv.contentGen : null;
+            blobKey = fencedGen
+              ? await cacheTabBlobSafely(snapFile, { text: snapText }, clickGen, clickContentVer, {
+                  expectedContentGen: fencedGen,
+                })
+              : null;
+          }
+        }
+        if (
+          state.loadGen !== clickGen ||
+          state.htmlContentVer !== clickContentVer ||
+          state.file?.resourceUri !== snapFile.resourceUri
+        ) {
+          return;
+        }
+        if (!blobKey) {
+          throw new Error("大文件缓存未就绪或超出 10 MB 限制，请直接在侧边栏中选择本地文件打开。");
+        }
+        payload = {
+          filename: snapFile.name,
+          blobKey,
+        };
+      } else {
+        payload = {
+          filename: snapFile.name,
+          base64: uint8ArrayToBase64(snapBytes || new TextEncoder().encode(snapText || "")),
+        };
+      }
+      if (
+        state.loadGen !== clickGen ||
+        state.htmlContentVer !== clickContentVer ||
+        state.file?.resourceUri !== snapFile.resourceUri
+      ) {
+        return;
+      }
+      await callTool("app_open_in_sidecar", payload);
+      if (state.loadGen !== clickGen || state.file?.resourceUri !== snapFile.resourceUri) return;
       showNotice("已推送至 Rich File Preview 侧边栏异源隔离沙箱（打开侧边栏面板即可交互预览）。");
       if (btn) btn.textContent = "已推送侧边栏";
     } catch (err) {
+      if (state.loadGen !== clickGen) return;
       showNotice(`推送至侧边栏失败：${err?.message || err}`);
       if (btn) {
         btn.disabled = false;
@@ -1324,7 +1153,7 @@ function renderHtmlSafeStatic() {
   });
 
   if (hasScripts && m !== "source") {
-    showNotice("安全静态预览已默认拦截页面内嵌脚本；若该文件可信，点击右上角「信任并启用交互」或「隔离沙箱打开」。");
+    showNotice("安全静态预览已通过无脚本沙箱彻底拦截内嵌脚本；若需动态交互，点击右上角「信任并启用交互」或「隔离沙箱打开」。");
   }
 
   if (m === "source") {
@@ -1355,7 +1184,9 @@ function renderHtmlSafeStatic() {
     document.getElementById("rpStaticSave")?.addEventListener("click", async () => {
       const saveBtn = document.getElementById("rpStaticSave");
       const sessionUri = state.file?.resourceUri;
+      const snapFileObj = { name: state.file?.name || "preview.html", resourceUri: sessionUri };
       const saveGen = state.loadGen;
+      const saveRenderId = renderId;
       const snapshotText = ta.value;
       if (!sessionUri) return;
       try {
@@ -1368,14 +1199,19 @@ function renderHtmlSafeStatic() {
           },
           PassthroughSchema
         );
-        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
-        state.rawText = snapshotText;
-        state.rawBytes = new TextEncoder().encode(snapshotText);
-        state.rawBase64 = uint8ArrayToBase64(state.rawBytes);
+        // Always sync saved content to server via bounded chunked transport; invalidate old blob if re-caching fails!
+        const stillSameTab = state.file?.resourceUri === sessionUri && state.loadGen === saveGen;
+        if (stillSameTab) {
+          invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen);
+        } else {
+          void syncSavedHtmlCrossTab(snapFileObj, snapshotText);
+          return;
+        }
+        if (state.htmlRenderId !== saveRenderId) return;
         state.htmlStaticMode = "auto";
         renderHtmlSafeStatic();
       } catch (err) {
-        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen) return;
+        if (state.file?.resourceUri !== sessionUri || state.loadGen !== saveGen || state.htmlRenderId !== saveRenderId) return;
         saveBtn.disabled = false;
         saveBtn.textContent = `保存失败: ${err?.message || err}`;
       }
@@ -1383,50 +1219,15 @@ function renderHtmlSafeStatic() {
     return;
   }
 
-  // Render sanitized static DOM inside isolated Shadow DOM so page styles never leak to #rp-topbar
+  // Render sanitized static document inside a strictly scriptless sandbox="" iframe (zero JS execution possible)
   const outer = document.createElement("div");
   outer.className = "rp-html-outer" + (m === "auto" ? " fill-mode" : "");
-  const frame = document.createElement("div");
+  const frame = document.createElement("iframe");
   frame.className = "rp-html-frame";
-  const shadow = frame.attachShadow({ mode: "open" });
-
-  let combinedCss = "";
-  parsed.querySelectorAll("style").forEach((st) => {
-    combinedCss += `\n${sanitizeCssForStatic(st.textContent || "")}\n`;
-  });
-
-  const cleanBodyHtml = DOMPurify.sanitize(parsed.body ? parsed.body.innerHTML : state.rawText, {
-    FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
-    FORBID_ATTR: [
-      "onerror",
-      "onload",
-      "onclick",
-      "onmouseover",
-      "onmouseenter",
-      "onfocus",
-      "onblur",
-      "onchange",
-      "onsubmit",
-      "formaction",
-      "srcdoc",
-    ],
-    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
-  });
-
-  shadow.innerHTML = `
-    <style>
-      :host { display: block; width: 100%; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
-      .rp-static-root, .rp-static-body { min-height: 100%; box-sizing: border-box; }
-      img, svg, video { max-width: 100%; }
-      ${combinedCss}
-    </style>
-    <div class="rp-static-root"><div class="rp-static-body">${cleanBodyHtml}</div></div>
-  `;
-
-  shadow.querySelectorAll("a[href]").forEach((a) => {
-    a.setAttribute("rel", "noopener noreferrer");
-    a.setAttribute("target", "_blank");
-  });
+  frame.setAttribute("sandbox", "");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  frame.style.border = "none";
+  frame.srcdoc = buildSafeStaticHtmlDoc(state.rawText || "");
 
   outer.appendChild(frame);
   els.mount.appendChild(outer);
@@ -1455,167 +1256,79 @@ function renderHtmlSafeStatic() {
   applyStaticScale();
   const ro = new ResizeObserver(applyStaticScale);
   ro.observe(outer);
-  state.cleanup = () => ro.disconnect();
+  state.cleanup = () => {
+    ro.disconnect();
+    try {
+      frame.srcdoc = "";
+    } catch {
+      // ignore
+    }
+  };
 }
 
 // =========================================================================
-// 1B. OPT-IN INTERACTIVE FULL-DOCUMENT HTML VIEWER (Reversible!)
+// 1B. INTERACTIVE HTML VIEWER (Opaque Sandboxed iframe — Isolated from MCP Bridge!)
 // =========================================================================
 
 async function mountNativeHtmlDocument(isReload = false) {
   const myGen = state.loadGen;
+  state.htmlRenderId++;
   state.htmlMounted = true;
-  ensureSafeStorage();
-  installViewportVirtualizer();
-  installReadyEventShim();
+  hideLoading();
 
-  // Detach (do NOT destroy!) our viewer stylesheet & #rp-root so teardownInteractiveHtml() can restore them cleanly
-  if (els.viewerStyle?.isConnected) els.viewerStyle.remove();
-  if (els.root?.isConnected) els.root.remove();
-
-  // If reloading after edit, clean previous user head/body nodes while keeping our HUD intact
-  if (isReload) {
-    document.head.querySelectorAll("[data-rp-user-node]").forEach((n) => n.remove());
-    document.body.innerHTML = "";
+  // Keep viewer shell intact in DOM (hidden) — NEVER execute untrusted document scripts in the viewer's own window!
+  if (els.root) {
+    els.root.classList.add("rp-hidden");
   }
+
+  // Destroy any previous interactive iframe immediately so old timers/listeners/WebGL terminate cleanly
+  if (state.htmlSandboxFrame) {
+    try {
+      state.htmlSandboxFrame.srcdoc = "";
+    } catch {
+      // ignore
+    }
+    state.htmlSandboxFrame.remove();
+    state.htmlSandboxFrame = null;
+  }
+
+  if (!state.htmlStageHost || !state.htmlStageHost.isConnected) {
+    const stage = document.createElement("div");
+    stage.id = "rp-interactive-stage";
+    stage.style.cssText =
+      "position:fixed;inset:0;width:100vw;height:100vh;background:#0b1020;overflow:hidden;z-index:1;";
+    document.body.appendChild(stage);
+    state.htmlStageHost = stage;
+  } else if (isReload) {
+    state.htmlStageHost.innerHTML = "";
+  }
+
+  // Strictly isolated opaque-origin sandbox iframe: allow-scripts WITHOUT allow-same-origin!
+  const iframe = document.createElement("iframe");
+  iframe.className = "rp-html-sandbox-frame";
+  iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-popups");
+  iframe.setAttribute("referrerpolicy", "no-referrer");
+  iframe.style.cssText = "display:block;border:none;width:100%;height:100%;background:#ffffff;";
+  state.htmlStageHost.appendChild(iframe);
+  state.htmlSandboxFrame = iframe;
 
   ensureHtmlHud();
-
-  const parsed = new DOMParser().parseFromString(state.rawText, "text/html");
-
-  // 1. Copy attributes from parsed <html> (e.g. data-theme, class, lang) onto real <html>
-  const htmlEl = document.documentElement;
-  htmlEl.removeAttribute("data-theme");
-  htmlEl.removeAttribute("style");
-  for (const attr of Array.from(parsed.documentElement.attributes)) {
-    htmlEl.setAttribute(attr.name, attr.value);
-  }
-  htmlEl.dataset.rpOrigHtmlStyle = parsed.documentElement.getAttribute("style") || "";
-
-  // 2. Copy <title>, allowlisted <link>, and <style> elements into real <head>
-  if (parsed.title) document.title = parsed.title;
-  state.htmlStyleEls = [];
-  state.htmlInlineStyledEls = [];
-
-  parsed.head.querySelectorAll('link[rel="stylesheet"], link[rel="preconnect"]').forEach((lnk) => {
-    const href = lnk.getAttribute("href") || "";
-    if (/^https:\/\//i.test(href)) {
-      const clone = document.createElement("link");
-      for (const attr of Array.from(lnk.attributes)) clone.setAttribute(attr.name, attr.value);
-      clone.dataset.rpUserNode = "1";
-      document.head.appendChild(clone);
-    }
-  });
-
-  // Collect all <style> elements (from both head & body)
-  const allStyles = Array.from(parsed.querySelectorAll("style"));
-  for (const st of allStyles) {
-    const cssText = st.textContent || "";
-    const realSt = document.createElement("style");
-    realSt.dataset.rpUserNode = "1";
-    realSt.dataset.rpOrigCss = cssText;
-    realSt.textContent = cssText;
-    document.head.appendChild(realSt);
-    state.htmlStyleEls.push(realSt);
-    st.remove();
-  }
-
-  // Collect all <script> tags in document order before moving DOM
-  const scripts = [];
-  parsed.querySelectorAll("script").forEach((s) => {
-    scripts.push({
-      type: (s.getAttribute("type") || "").trim().toLowerCase(),
-      src: s.getAttribute("src") || "",
-      code: s.textContent || "",
-    });
-    s.remove();
-  });
-
-  // 3. Copy parsed <body> attributes & children into real <body>
-  const bodyEl = document.body;
-  for (const attr of Array.from(bodyEl.attributes)) bodyEl.removeAttribute(attr.name);
-  for (const attr of Array.from(parsed.body.attributes)) {
-    bodyEl.setAttribute(attr.name, attr.value);
-  }
-  bodyEl.dataset.rpOrigBodyStyle = parsed.body.getAttribute("style") || "";
-  bodyEl.innerHTML = "";
-  while (parsed.body.firstChild) {
-    bodyEl.appendChild(document.adoptNode(parsed.body.firstChild));
-  }
-
-  // Track any elements with inline style containing vw/vh units
-  bodyEl.querySelectorAll("[style]").forEach((el) => {
-    const s = el.getAttribute("style") || "";
-    if (/\d+(?:dvw|svw|lvw|vw|dvh|svh|lvh|vh|vmin|vmax)\b/i.test(s)) {
-      el.dataset.rpOrigStyle = s;
-      state.htmlInlineStyledEls.push(el);
-    }
-  });
-
-  // 4. Apply initial virtual viewport BEFORE scripts execute so initial JS measurements see the exact virtual width!
   applyHtmlViewportMode();
   updateHtmlHud();
 
-  // 5. Execute scripts in order with DOMContentLoaded/load shim active
-  domContentLoadedShimActive = true;
-  for (const s of scripts) {
-    if (myGen !== state.loadGen || !state.htmlMounted) return;
-    if (s.type && !["text/javascript", "application/javascript", "module"].includes(s.type)) {
-      continue;
-    }
-    try {
-      if (s.src) {
-        if (!/^https:\/\//i.test(s.src)) continue;
-        await new Promise((resolve) => {
-          const el = document.createElement("script");
-          el.dataset.rpUserNode = "1";
-          if (s.type === "module") el.type = "module";
-          el.src = s.src;
-          el.onload = resolve;
-          el.onerror = resolve;
-          document.body.appendChild(el);
-        });
-      } else if (s.code.trim()) {
-        const el = document.createElement("script");
-        el.dataset.rpUserNode = "1";
-        if (s.type === "module") {
-          el.type = "module";
-          el.textContent = s.code;
-        } else {
-          el.textContent = s.code;
-        }
-        document.body.appendChild(el);
-      }
-    } catch (err) {
-      console.warn("[rich-preview] script error:", err);
-    }
-  }
-
-  // 6. After scripts settle, evaluate auto-fit (stays native 1:1 if page fits; only scales on genuine overflow)
-  setTimeout(() => {
-    if (myGen !== state.loadGen || !state.htmlMounted) return;
-    if (state.htmlMode === "auto") {
-      recomputeAutoFit();
-    } else {
-      window.dispatchEvent(new Event("resize"));
-    }
-  }, 150);
+  if (myGen !== state.loadGen || !state.htmlMounted) return;
+  iframe.srcdoc = state.rawText || "";
 
   // Register a single deduplicated host resize listener (cleaned up on teardown)
   if (!state.htmlResizeHandler) {
     let resizeTimer = null;
-    state.htmlResizeHandler = (e) => {
+    state.htmlResizeHandler = () => {
       if (!state.htmlMounted) return;
-      if (e && e.isTrusted === false) return;
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         if (!state.htmlMounted) return;
-        if (state.htmlMode === "auto") {
-          recomputeAutoFit();
-        } else {
-          applyHtmlViewportMode();
-          updateHtmlHud();
-        }
+        applyHtmlViewportMode();
+        updateHtmlHud();
       }, 60);
     };
     nativeWinAddEvt("resize", state.htmlResizeHandler);
@@ -1803,8 +1516,12 @@ function mountPptPlayer(data, myGen = state.loadGen) {
     document.getElementById("pPrev")?.addEventListener("click", () => goTo(state.pptSlideIdx - 1));
     document.getElementById("pNext")?.addEventListener("click", () => goTo(state.pptSlideIdx + 1));
     document.getElementById("pJump")?.addEventListener("change", (e) => {
-      const n = Number(e.target.value);
-      if (Number.isFinite(n)) goTo(n - 1);
+      const n = e.target.valueAsNumber;
+      if (!Number.isInteger(n) || n < 1 || n > total) {
+        e.target.value = String(state.pptSlideIdx + 1);
+        return;
+      }
+      goTo(n - 1);
     });
     document.getElementById("pFit")?.addEventListener("click", () => {
       state.pptZoom = "fit";
@@ -1901,7 +1618,7 @@ function mountPptPlayer(data, myGen = state.loadGen) {
       updateScale();
       if (clamped + 1 < total) fetchSlide(slides[clamped + 1].index).catch(() => {});
     } catch (err) {
-      if (myGen !== state.loadGen) return;
+      if (myGen !== state.loadGen || state.pptSlideIdx !== clamped) return;
       frame.innerHTML = `<div style="padding:20px;color:#ef4444;">${escapeHtml(err?.message || err)}</div>`;
     }
   }
@@ -2016,6 +1733,7 @@ async function renderDocxFast(myGen = ++state.loadGen) {
     ro.observe(scroll);
     state.cleanup = () => ro.disconnect();
   } catch (err) {
+    if (myGen !== state.loadGen) return;
     showError(err?.message || String(err));
   }
 }
@@ -2070,15 +1788,62 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   let cancelled = false;
   let renderGen = 0;
   let io = null;
+  let scrollHandler = null;
+  let scrollRaf = 0;
   let timer = null;
+  let lastLayoutWidth = 0;
+  let cachedFirstPage = null;
+  let lastValidAnchor = { pageIdx: 0, frac: 0 };
   const activeTasks = new Set();
   const wraps = [];
-  const MAX_RENDERED_CANVASES = 24;
+  const MAX_RENDERED_CANVASES = 10;
+  const MAX_PDF_TOTAL_PIXELS = 12_000_000; // ~48 MB RGBA hard cap across live + in-flight canvases
+  const MAX_CONCURRENT_RENDERS = 2;
+
+  function captureScrollAnchor() {
+    if (!wraps.length) return lastValidAnchor;
+    if (scroll.scrollTop <= 0) {
+      lastValidAnchor = { pageIdx: 0, frac: 0 };
+      return lastValidAnchor;
+    }
+    const st = scroll.scrollTop;
+    for (let i = 0; i < wraps.length; i++) {
+      const top = wraps[i].offsetTop;
+      const h = Math.max(1, wraps[i].offsetHeight);
+      if (top + h >= st) {
+        lastValidAnchor = { pageIdx: i, frac: Math.max(0, Math.min(1, (st - top) / h)) };
+        return lastValidAnchor;
+      }
+    }
+    lastValidAnchor = { pageIdx: wraps.length - 1, frac: 0 };
+    return lastValidAnchor;
+  }
+
+  function restoreScrollAnchor(anchor) {
+    if (!anchor || !wraps.length) return;
+    const w = wraps[Math.max(0, Math.min(wraps.length - 1, anchor.pageIdx))];
+    if (!w) return;
+    scroll.scrollTop = Math.round(w.offsetTop + w.offsetHeight * anchor.frac);
+  }
+
+  function isInStrictViewport(wrap) {
+    const sr = scroll.getBoundingClientRect();
+    const wr = wrap.getBoundingClientRect();
+    return wr.bottom > sr.top && wr.top < sr.bottom;
+  }
 
   function cancelPending() {
     if (io) {
       io.disconnect();
       io = null;
+    }
+    if (scrollHandler) {
+      scroll.removeEventListener("scroll", scrollHandler);
+      scrollHandler = null;
+    }
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
     }
     for (const task of activeTasks) {
       try {
@@ -2088,14 +1853,23 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       }
     }
     activeTasks.clear();
+    // Synchronously release GPU backing stores of all prior-generation canvases before any new allocation!
+    scroll.querySelectorAll("canvas").forEach((c) => {
+      c.width = 0;
+      c.height = 0;
+    });
   }
 
   // Register cleanup BEFORE starting any page render so switching files mid-render never leaks!
   const ro = new ResizeObserver(() => {
     if (state.pdfZoom !== "fit") return;
+    const cw = scroll.clientWidth;
+    if (cw < 120 || Math.abs(cw - lastLayoutWidth) <= 8) return;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (!cancelled) paintPages();
+      if (!cancelled && scroll.clientWidth >= 120 && Math.abs(scroll.clientWidth - lastLayoutWidth) > 8) {
+        paintPages();
+      }
     }, 180);
   });
 
@@ -2109,26 +1883,145 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   };
 
   async function paintPages() {
+    const anchor = captureScrollAnchor();
     const curGen = ++renderGen;
     cancelPending();
+
+    const first = cachedFirstPage || (cachedFirstPage = await pdfDoc.getPage(1));
+    if (cancelled || curGen !== renderGen) return;
+
     scroll.innerHTML = "";
     wraps.length = 0;
 
-    const first = await pdfDoc.getPage(1);
-    if (cancelled || curGen !== renderGen) return;
     const vp1 = first.getViewport({ scale: 1 });
-    const aw = Math.max(200, scroll.clientWidth - 24);
-    const scale = state.pdfZoom === "fit" ? Math.min(2.0, aw / vp1.width) : state.pdfZoom;
+    lastLayoutWidth = scroll.clientWidth;
+    const aw = Math.max(200, lastLayoutWidth - 24);
+    const scale = state.pdfZoom === "fit" ? Math.min(1.6, aw / vp1.width) : state.pdfZoom;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const estW = Math.round(vp1.width * scale);
     const estH = Math.round(vp1.height * scale);
 
-    const renderedQueue = [];
+    // Tracks BOTH rendered AND currently-rendering (reserved) canvas pixels so concurrent renders never exceed 12MP!
+    const allocatedWraps = new Map(); // wrap -> pixelCount
+    const deferredWraps = new Set(); // wraps deferred due to 12MP budget -> retried ONLY on viewport entry or budget release
+    let totalAllocatedPixels = 0;
+    const pendingQueue = [];
+    let runningCount = 0;
+    const MAX_CANVAS_PIXELS = 4_000_000;
+
+    const releaseWrapPixels = (candidate, removeCanvas = true) => {
+      if (removeCanvas) {
+        const oldCanvas = candidate.querySelector("canvas");
+        if (oldCanvas) {
+          oldCanvas.width = 0;
+          oldCanvas.height = 0;
+          oldCanvas.remove();
+        }
+        candidate.dataset.rendered = "0";
+        // If evicted while still inside the 350px prefetch zone, track it so scrolling into strict viewport always re-renders it!
+        if (candidate.dataset.visible === "1") {
+          deferredWraps.add(candidate);
+        }
+      }
+      const px = allocatedWraps.get(candidate) || 0;
+      totalAllocatedPixels = Math.max(0, totalAllocatedPixels - px);
+      allocatedWraps.delete(candidate);
+      return px > 0;
+    };
+
+    const scheduleDeferred = (onlyStrictViewport = true) => {
+      if (cancelled || curGen !== renderGen || deferredWraps.size === 0) return;
+      for (const w of Array.from(deferredWraps)) {
+        if (w.dataset.rendered === "1") {
+          deferredWraps.delete(w);
+          continue;
+        }
+        if (w.dataset.visible !== "1" && !isInStrictViewport(w)) {
+          deferredWraps.delete(w);
+          continue;
+        }
+        if (onlyStrictViewport && !isInStrictViewport(w)) continue;
+        deferredWraps.delete(w);
+        enqueuePage(Number(w.dataset.page), w);
+      }
+    };
+
+    const evictForBudget = (neededPixels = 0, keepWrap = null, isTargetInView = false) => {
+      const keepPrevPx = keepWrap ? allocatedWraps.get(keepWrap) || 0 : 0;
+      const netNeeded = Math.max(0, neededPixels - keepPrevPx);
+
+      // Pass 1: evict offscreen (not in prefetch range) non-rendering canvases oldest-first
+      for (const candidate of Array.from(allocatedWraps.keys())) {
+        if (
+          allocatedWraps.size <= MAX_RENDERED_CANVASES &&
+          totalAllocatedPixels + netNeeded <= MAX_PDF_TOTAL_PIXELS
+        ) {
+          break;
+        }
+        if (candidate === keepWrap || candidate.dataset.rendering === "1" || candidate.dataset.visible === "1") continue;
+        releaseWrapPixels(candidate, true);
+      }
+
+      // Pass 2: evict prefetch-only (NOT strictly inside visible viewport!) canvases farthest first
+      if (totalAllocatedPixels + netNeeded > MAX_PDF_TOTAL_PIXELS || allocatedWraps.size > MAX_RENDERED_CANVASES) {
+        const keepIdx = keepWrap ? Number(keepWrap.dataset.page || 1) : 1;
+        const prefetchOnly = Array.from(allocatedWraps.keys())
+          .filter((c) => c !== keepWrap && c.dataset.rendering !== "1" && !isInStrictViewport(c))
+          .sort((a, b) => Math.abs(Number(b.dataset.page) - keepIdx) - Math.abs(Number(a.dataset.page) - keepIdx));
+        for (const candidate of prefetchOnly) {
+          if (
+            allocatedWraps.size <= MAX_RENDERED_CANVASES &&
+            totalAllocatedPixels + netNeeded <= MAX_PDF_TOTAL_PIXELS
+          ) {
+            break;
+          }
+          releaseWrapPixels(candidate, true);
+        }
+      }
+
+      if (!isTargetInView && totalAllocatedPixels + netNeeded > MAX_PDF_TOTAL_PIXELS) {
+        return false;
+      }
+      return totalAllocatedPixels + netNeeded <= MAX_PDF_TOTAL_PIXELS;
+    };
+
+    const pumpQueue = () => {
+      while (runningCount < MAX_CONCURRENT_RENDERS && pendingQueue.length > 0) {
+        pendingQueue.sort((a, b) => (isInStrictViewport(b.wrap) ? 1 : 0) - (isInStrictViewport(a.wrap) ? 1 : 0));
+        const next = pendingQueue.shift();
+        if (!next || cancelled || curGen !== renderGen) continue;
+        if (next.wrap.dataset.visible !== "1" && !isInStrictViewport(next.wrap) && next.pageNum !== 1) {
+          next.wrap.dataset.queued = "0";
+          continue;
+        }
+        runningCount++;
+        void renderSinglePage(next.pageNum, next.wrap).finally(() => {
+          runningCount = Math.max(0, runningCount - 1);
+          const beforePx = totalAllocatedPixels;
+          evictForBudget(0);
+          // Only wake deferred wraps when budget actually freed (prevents microtask spinloop!)
+          if (totalAllocatedPixels < beforePx) {
+            scheduleDeferred(false);
+          }
+          pumpQueue();
+        });
+      }
+    };
+
+    const enqueuePage = (pageNum, wrap) => {
+      if (cancelled || curGen !== renderGen) return;
+      if (wrap.dataset.rendered === "1" || wrap.dataset.rendering === "1" || wrap.dataset.queued === "1") return;
+      wrap.dataset.queued = "1";
+      pendingQueue.push({ pageNum, wrap });
+      pumpQueue();
+    };
 
     const renderSinglePage = async (pageNum, wrap) => {
+      wrap.dataset.queued = "0";
       if (cancelled || curGen !== renderGen) return;
       if (wrap.dataset.rendered === "1" || wrap.dataset.rendering === "1") return;
       wrap.dataset.rendering = "1";
+      let reserved = false;
       try {
         const page = pageNum === 1 ? first : await pdfDoc.getPage(pageNum);
         if (cancelled || curGen !== renderGen) return;
@@ -2136,18 +2029,56 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
         wrap.style.width = `${Math.round(vp.width)}px`;
         wrap.style.height = `${Math.round(vp.height)}px`;
 
+        const rawPixels = Math.max(1, vp.width * vp.height);
+        let effDpr = Math.min(dpr, Math.sqrt(MAX_CANVAS_PIXELS / rawPixels));
+        let cw = Math.max(1, Math.round(vp.width * effDpr));
+        let ch = Math.max(1, Math.round(vp.height * effDpr));
+        let pagePixels = cw * ch;
+
+        const targetInView = isInStrictViewport(wrap);
+        const hasBudget = evictForBudget(pagePixels, wrap, targetInView);
+        if (!hasBudget) {
+          if (!targetInView) {
+            deferredWraps.add(wrap);
+            return; // Defer prefetch until it enters strict viewport or budget frees
+          }
+          // Hard ceiling guarantee: even for in-viewport pages, dynamically scale DPR to fit remaining 12MP budget!
+          const prevPxCur = allocatedWraps.get(wrap) || 0;
+          const availPixels = MAX_PDF_TOTAL_PIXELS - (totalAllocatedPixels - prevPxCur);
+          if (availPixels < 150_000) {
+            deferredWraps.add(wrap);
+            return; // Re-scheduled automatically when scroll/eviction frees budget
+          }
+          effDpr = Math.min(effDpr, Math.sqrt(availPixels / rawPixels));
+          cw = Math.max(1, Math.floor(vp.width * effDpr));
+          ch = Math.max(1, Math.floor(vp.height * effDpr));
+          pagePixels = cw * ch;
+          if (totalAllocatedPixels - prevPxCur + pagePixels > MAX_PDF_TOTAL_PIXELS) {
+            deferredWraps.add(wrap);
+            return;
+          }
+        }
+        deferredWraps.delete(wrap);
+
+        // Reserve pixel budget IMMEDIATELY BEFORE allocating canvas so concurrent renders see exact memory usage!
+        const prevPx = allocatedWraps.get(wrap) || 0;
+        totalAllocatedPixels = Math.max(0, totalAllocatedPixels - prevPx) + pagePixels;
+        allocatedWraps.delete(wrap);
+        allocatedWraps.set(wrap, pagePixels);
+        reserved = true;
+
         let canvas = wrap.querySelector("canvas");
         if (!canvas) {
           canvas = document.createElement("canvas");
           wrap.insertBefore(canvas, wrap.firstChild);
         }
-        canvas.width = Math.round(vp.width * dpr);
-        canvas.height = Math.round(vp.height * dpr);
+        canvas.width = cw;
+        canvas.height = ch;
         canvas.style.width = `${Math.round(vp.width)}px`;
         canvas.style.height = `${Math.round(vp.height)}px`;
 
         const ctx = canvas.getContext("2d");
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.setTransform(effDpr, 0, 0, effDpr, 0, 0);
         const task = page.render({ canvasContext: ctx, viewport: vp });
         activeTasks.add(task);
         try {
@@ -2155,25 +2086,25 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
         } finally {
           activeTasks.delete(task);
         }
-        if (cancelled || curGen !== renderGen) return;
-        wrap.dataset.rendered = "1";
-        renderedQueue.push(wrap);
-
-        while (renderedQueue.length > MAX_RENDERED_CANVASES) {
-          const oldest = renderedQueue.shift();
-          if (oldest && oldest !== wrap && oldest.dataset.visible !== "1") {
-            const oldCanvas = oldest.querySelector("canvas");
-            if (oldCanvas) {
-              oldCanvas.width = 0;
-              oldCanvas.height = 0;
-              oldCanvas.remove();
-            }
-            oldest.dataset.rendered = "0";
-          }
+        if (cancelled || curGen !== renderGen) {
+          if (reserved) releaseWrapPixels(wrap, true);
+          return;
         }
+        wrap.dataset.rendered = "1";
+        wrap.querySelector(".rp-pdf-err")?.remove();
+        evictForBudget(0, wrap, true);
       } catch (err) {
+        if (reserved) releaseWrapPixels(wrap, true);
         if (err && err.name !== "RenderingCancelledException") {
-          // ignore transient cancelled errors
+          console.error(`[rich-preview] PDF page ${pageNum} render error:`, err);
+          let errEl = wrap.querySelector(".rp-pdf-err");
+          if (!errEl) {
+            errEl = document.createElement("div");
+            errEl.className = "rp-pdf-err";
+            errEl.style.cssText = "padding:16px;color:#b91c1c;font-size:12px;";
+            wrap.appendChild(errEl);
+          }
+          errEl.textContent = `第 ${pageNum} 页渲染失败：${err?.message || err}`;
         }
       } finally {
         wrap.dataset.rendering = "0";
@@ -2196,20 +2127,40 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       wraps.push(wrap);
     }
 
+    restoreScrollAnchor(anchor);
+
     io = new IntersectionObserver(
       (entries) => {
+        const beforePx = totalAllocatedPixels;
         for (const entry of entries) {
           const wrap = entry.target;
           wrap.dataset.visible = entry.isIntersecting ? "1" : "0";
           if (entry.isIntersecting) {
-            renderSinglePage(Number(wrap.dataset.page), wrap);
+            enqueuePage(Number(wrap.dataset.page), wrap);
+          } else {
+            deferredWraps.delete(wrap);
           }
         }
+        evictForBudget(0);
+        if (totalAllocatedPixels < beforePx) {
+          scheduleDeferred(false);
+        }
       },
-      { root: scroll, rootMargin: "500px 0px" }
+      { root: scroll, rootMargin: "350px 0px" }
     );
+    scrollHandler = () => {
+      if (scrollRaf || deferredWraps.size === 0) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        const beforePx = totalAllocatedPixels;
+        evictForBudget(0);
+        scheduleDeferred(totalAllocatedPixels >= beforePx);
+      });
+    };
+    scroll.addEventListener("scroll", scrollHandler, { passive: true });
     for (const w of wraps) io.observe(w);
-    if (wraps[0]) renderSinglePage(1, wraps[0]);
+    const initialIdx = Math.max(0, Math.min(wraps.length - 1, anchor.pageIdx));
+    if (wraps[initialIdx]) enqueuePage(initialIdx + 1, wraps[initialIdx]);
   }
 
   const renderControls = () => {
@@ -2235,9 +2186,15 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
         }
       </div>
     `;
+    let lastValidPdfPage = 1;
     document.getElementById("pdfJump")?.addEventListener("change", (e) => {
-      const idx = Math.max(0, Math.min(numPages - 1, Number(e.target.value) - 1));
-      wraps[idx]?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const n = e.target.valueAsNumber;
+      if (!Number.isInteger(n) || n < 1 || n > numPages) {
+        e.target.value = String(lastValidPdfPage);
+        return;
+      }
+      lastValidPdfPage = n;
+      wraps[n - 1]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     document.getElementById("pdfFit")?.addEventListener("click", () => {
       state.pdfZoom = "fit";
@@ -2448,9 +2405,17 @@ function mountSpreadsheetShell(initialData, myGen) {
     }
   }
 
-  function paintTable(data) {
+  function paintTable(data, searchTerm = state.xlSearch) {
     currentData = data;
     selectedTd = null;
+    selectedText = "";
+    const refReset = document.getElementById("xlRef");
+    const fxReset = document.getElementById("xlFx");
+    if (refReset) refReset.textContent = "A1";
+    if (fxReset) {
+      fxReset.textContent = "点击任意单元格查看完整内容 · 点击列标题可排序 · 拖动列边界可调宽";
+      fxReset.title = "";
+    }
 
     const prevBtn = document.getElementById("xlPrev");
     const nextBtn = document.getElementById("xlNext");
@@ -2464,7 +2429,7 @@ function mountSpreadsheetShell(initialData, myGen) {
     const rows = data.rows || [];
     const matched = data.matchedRows ?? data.totalRows;
     if (statsEl) {
-      const matchPrefix = state.xlSearch.trim() ? `命中 ${matched} / ` : "";
+      const matchPrefix = String(searchTerm || "").trim() ? `命中 ${matched} / ` : "";
       const rangeStr =
         rows.length > 0
           ? `${data.page * data.pageSize + 1}–${data.page * data.pageSize + rows.length} · `
@@ -2476,7 +2441,7 @@ function mountSpreadsheetShell(initialData, myGen) {
 
     if (data.totalCols === 0 || rows.length === 0) {
       canvas.innerHTML = `<div class="rp-xl-empty">${
-        state.xlSearch.trim() ? "没有匹配当前搜索条件的数据行。" : "当前表格暂无数据行。"
+        String(searchTerm || "").trim() ? "没有匹配当前搜索条件的数据行。" : "当前表格暂无数据行。"
       }</div>`;
       return;
     }
@@ -2606,7 +2571,7 @@ function mountSpreadsheetShell(initialData, myGen) {
     // Build all body rows via DocumentFragment + ONE delegated click listener
     const tbody = document.createElement("tbody");
     const frag = document.createDocumentFragment();
-    const kw = state.xlSearch.trim().toLowerCase();
+    const kw = String(searchTerm || "").trim().toLowerCase();
 
     for (let rIdx = 0; rIdx < rows.length; rIdx++) {
       const row = rows[rIdx];
@@ -2682,22 +2647,25 @@ function mountSpreadsheetShell(initialData, myGen) {
     scroll.scrollTop = 0;
   }
 
+  let gridSeq = 0;
   async function refreshGrid(showSpinner = false) {
+    const myQuery = ++gridSeq;
+    const searchSnap = state.xlSearch;
     if (showSpinner && !isCsv) showLoading("正在加载数据...");
     try {
       const next = await fetchSpreadsheetData(myGen);
-      if (!next || myGen !== state.loadGen) return;
+      if (!next || myGen !== state.loadGen || myQuery !== gridSeq) return;
       state.xlPage = next.page || 0;
       hideLoading();
-      paintTable(next);
+      paintTable(next, searchSnap);
     } catch (err) {
-      if (myGen !== state.loadGen) return;
+      if (myGen !== state.loadGen || myQuery !== gridSeq) return;
       hideLoading();
       showNotice(`表格加载失败：${err?.message || err}`);
     }
   }
 
-  paintTable(initialData);
+  paintTable(initialData, state.xlSearch);
 
   // Wire persistent toolbar controls once (search input NEVER loses focus while typing!)
   const searchInput = document.getElementById("xlSearch");
@@ -2708,6 +2676,7 @@ function mountSpreadsheetShell(initialData, myGen) {
     isComposing = false;
     state.xlSearch = e.target.value;
     state.xlPage = 0;
+    gridSeq++; // Immediately invalidate any in-flight response during debounce window
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => refreshGrid(false), 120);
   });
@@ -2715,6 +2684,7 @@ function mountSpreadsheetShell(initialData, myGen) {
     if (isComposing) return;
     state.xlSearch = e.target.value;
     state.xlPage = 0;
+    gridSeq++; // Immediately invalidate any in-flight response during debounce window
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => refreshGrid(false), isCsv ? 100 : 180);
   });
@@ -2801,23 +2771,119 @@ function ensureOptimisticTab(file) {
   }
 }
 
-function mergeServerTabs(serverTabs, { preserveActive = true } = {}) {
-  if (!Array.isArray(serverTabs)) return;
-  state.sessionTabs = serverTabs.slice();
-  if (preserveActive && state.file?.resourceUri) {
-    ensureOptimisticTab(state.file);
+// Single authoritative commit funnel for ALL server session snapshots (retires superseded epochs so late old-server replies can never roll back state!)
+function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = null } = {}) {
+  if (!res || typeof res !== "object") return false;
+  if (typeof res.serverEpoch === "string" && res.serverEpoch) {
+    if (state.retiredEpochs.has(res.serverEpoch)) {
+      return false;
+    }
+    if (state.lastServerEpoch && state.lastServerEpoch !== res.serverEpoch) {
+      state.retiredEpochs.add(state.lastServerEpoch);
+      state.lastTabRev = 0;
+    }
+    state.lastServerEpoch = res.serverEpoch;
+  }
+  if (typeof res.tabRev === "number") {
+    if (res.tabRev < state.lastTabRev) {
+      return false;
+    }
+    state.lastTabRev = res.tabRev;
+  }
+  if (res.settings) {
+    state.settings = res.settings;
+  }
+  if (Array.isArray(res.tabs)) {
+    state.sessionTabs = res.tabs.slice();
+    // Only keep an unconfirmed optimistic tab when explicitly requested for an in-flight local open
+    if (preserveOptimisticUri && state.file?.resourceUri === preserveOptimisticUri) {
+      ensureOptimisticTab(state.file);
+    }
+  }
+  if (reconcile) {
+    reconcileActiveTabAfterMutation();
+  }
+  syncSessionUi();
+  return true;
+}
+
+function reconcileActiveTabAfterMutation() {
+  if (!state.file?.resourceUri) return;
+  const stillOpen = state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri);
+  if (!stillOpen) {
+    if (state.sessionTabs.length > 0) {
+      const next = state.sessionTabs[state.sessionTabs.length - 1];
+      state.loadedUri = null;
+      loadFile({ name: next.name, resourceUri: next.resourceUri });
+    } else {
+      showEmptyClosedState();
+    }
   }
 }
 
-async function cacheTabBlobSafely(file, item, myGen) {
+async function syncSavedHtmlCrossTab(file, snapshotText) {
+  if (!file?.resourceUri) return;
+  try {
+    // Advance server fenceToken FIRST via invalidate_blob so any in-flight older attach_blob/attach_chunk is fenced out!
+    const inv = await callTool("app_session_tabs", {
+      action: "invalidate_blob",
+      resourceUri: file.resourceUri,
+    });
+    applySessionSnapshot(inv, { reconcile: false });
+    const fencedGen = typeof inv?.contentGen === "string" && inv.contentGen ? inv.contentGen : null;
+    if (!fencedGen) return;
+    await cacheTabBlobSafely(file, { text: snapshotText }, state.loadGen, state.htmlContentVer, {
+      ignoreGenCheck: true,
+      expectedContentGen: fencedGen,
+    });
+  } catch {
+    // old blob already invalidated or unreachable
+  }
+}
+
+function invalidateAndRecacheHtml(file, snapshotText, myGen) {
+  state.rawText = snapshotText;
+  state.rawBytes = new TextEncoder().encode(snapshotText);
+  state.rawBase64 = uint8ArrayToBase64(state.rawBytes);
+  state.sessionBlobKey = null;
+  const nextVer = ++state.htmlContentVer;
+  state.sessionBlobPromise = (async () => {
+    try {
+      // Advance server fenceToken FIRST so any slower in-flight initial cache upload can NEVER overwrite this save!
+      const inv = await callTool("app_session_tabs", {
+        action: "invalidate_blob",
+        resourceUri: file.resourceUri,
+      });
+      applySessionSnapshot(inv, { reconcile: false });
+      const fencedGen = typeof inv?.contentGen === "string" && inv.contentGen ? inv.contentGen : null;
+      if (!fencedGen) return null;
+      return await cacheTabBlobSafely(file, { text: snapshotText }, myGen, nextVer, {
+        expectedContentGen: fencedGen,
+      });
+    } catch {
+      return null;
+    }
+  })();
+}
+
+async function cacheTabBlobSafely(
+  file,
+  item,
+  myGen,
+  myContentVer = state.htmlContentVer,
+  { ignoreGenCheck = false, expectedContentGen = null } = {}
+) {
   if (!file?.resourceUri || !item) return null;
+  // Mandatory server fenceToken: never send an unfenced blob write!
+  if (typeof expectedContentGen !== "string" || !expectedContentGen) return null;
+  if (!ignoreGenCheck && (myGen !== state.loadGen || myContentVer !== state.htmlContentVer)) return null;
   const isText = typeof item.text === "string";
   const bytes = isText
     ? new TextEncoder().encode(item.text)
     : item._bytes || base64ToUint8Array(item.blob);
 
-  // Skip oversized (>10MB) blobs safely while keeping metadata registered
-  if (!bytes || bytes.length === 0 || bytes.length > 10 * 1024 * 1024) return null;
+  // Allow 0-byte text saves ("") to overwrite old cached HTML; still skip oversized (>10MB) or empty binary blobs
+  if (!bytes || (!isText && bytes.length === 0) || bytes.length > 10 * 1024 * 1024) return null;
 
   const CHUNK_BYTES = 420 * 1024; // ~560 KB base64 -> always well below 1 MiB MCP tool limit
   if (bytes.length <= CHUNK_BYTES) {
@@ -2825,28 +2891,40 @@ async function cacheTabBlobSafely(file, item, myGen) {
       action: "attach_blob",
       resourceUri: file.resourceUri,
       isText,
+      expectedContentGen,
       ...(isText ? { text: item.text } : { base64: item.blob }),
     });
-    if (myGen === state.loadGen && res?.blobKey) state.sessionBlobKey = res.blobKey;
+    const accepted = applySessionSnapshot(res, { reconcile: false });
+    if (!accepted || res?.stale) return null;
+    if (!ignoreGenCheck && myGen === state.loadGen && myContentVer === state.htmlContentVer && res?.blobKey) {
+      state.sessionBlobKey = res.blobKey;
+    }
     return res?.blobKey || null;
   }
 
+  const uploadId = `t_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const totalChunks = Math.ceil(bytes.length / CHUNK_BYTES);
   let finalKey = null;
   for (let i = 0; i < totalChunks; i++) {
-    if (myGen !== state.loadGen) return null;
+    if (!ignoreGenCheck && (myGen !== state.loadGen || myContentVer !== state.htmlContentVer)) return null;
     const slice = bytes.subarray(i * CHUNK_BYTES, Math.min(bytes.length, (i + 1) * CHUNK_BYTES));
     const res = await callTool("app_session_tabs", {
       action: "attach_chunk",
+      uploadId,
       resourceUri: file.resourceUri,
       isText,
+      ...(i === 0 ? { expectedContentGen } : {}),
       chunkIndex: i,
       totalChunks,
       base64: uint8ArrayToBase64(slice),
     });
+    const accepted = applySessionSnapshot(res, { reconcile: false });
+    if (!accepted || res?.stale) return null;
     if (res?.blobKey) finalKey = res.blobKey;
   }
-  if (myGen === state.loadGen && finalKey) state.sessionBlobKey = finalKey;
+  if (!ignoreGenCheck && myGen === state.loadGen && myContentVer === state.htmlContentVer && finalKey) {
+    state.sessionBlobKey = finalKey;
+  }
   return finalKey;
 }
 
@@ -2894,8 +2972,7 @@ function syncSessionUi() {
               action: "pin",
               resourceUri: t.resourceUri,
             });
-            if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
-            syncSessionUi();
+            applySessionSnapshot(res, { reconcile: true });
           } catch {
             // ignore
           }
@@ -2918,11 +2995,17 @@ function syncSessionUi() {
 }
 
 function showEmptyClosedState() {
+  state.loadGen++;
   if (state.htmlMounted) teardownInteractiveHtml();
   clearMount();
   hideLoading();
   state.file = null;
   state.loadedUri = null;
+  state.rawBase64 = "";
+  state.rawBytes = null;
+  state.rawText = "";
+  state.sessionBlobKey = null;
+  state.sessionBlobPromise = null;
   if (els.badge) els.badge.textContent = "FILE";
   if (els.filename) els.filename.textContent = "已关闭预览";
   if (els.controls) els.controls.innerHTML = "";
@@ -2941,17 +3024,7 @@ function showEmptyClosedState() {
 async function closeSessionTab(resourceUri) {
   try {
     const res = await callTool("app_session_tabs", { action: "close", resourceUri });
-    if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
-    if (state.file?.resourceUri === resourceUri) {
-      if (state.sessionTabs.length > 0) {
-        const next = state.sessionTabs[state.sessionTabs.length - 1];
-        state.loadedUri = null;
-        loadFile({ name: next.name, resourceUri: next.resourceUri });
-      } else {
-        showEmptyClosedState();
-      }
-    }
-    syncSessionUi();
+    applySessionSnapshot(res, { reconcile: true });
   } catch {
     // ignore
   }
@@ -2964,12 +3037,10 @@ async function updateSessionSettings(partial) {
       ...(partial.maxOpenTabs !== undefined ? { maxOpenTabs: partial.maxOpenTabs } : {}),
       ...(partial.layoutMode !== undefined ? { layoutMode: partial.layoutMode } : {}),
     });
-    if (res.settings) state.settings = res.settings;
-    if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
-    if (Array.isArray(res.evicted) && res.evicted.length > 0) {
+    const accepted = applySessionSnapshot(res, { reconcile: true });
+    if (accepted && Array.isArray(res.evicted) && res.evicted.length > 0) {
       showNotice(`上限已设为 ${state.settings.maxOpenTabs}，已自动释放：${res.evicted.join("、")}`);
     }
-    syncSessionUi();
   } catch (err) {
     showNotice(`保存设置失败：${err?.message || err}`);
   }
@@ -3019,8 +3090,7 @@ function wireSettingsPopover() {
   els.setClear?.addEventListener("click", async () => {
     try {
       const res = await callTool("app_session_tabs", { action: "clear_unpinned" });
-      if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
-      syncSessionUi();
+      applySessionSnapshot(res, { reconcile: true });
       toggle(false);
     } catch {
       // ignore
@@ -3038,25 +3108,32 @@ async function readResourceWithSessionFallback(file, myGen) {
     name: file.name || "Untitled",
   })
     .then((reg) => {
-      if (reg?.settings) state.settings = reg.settings;
-      mergeServerTabs(reg?.tabs, { preserveActive: true });
-      if (Array.isArray(reg?.evicted) && reg.evicted.length > 0) {
+      if (myGen !== state.loadGen) return null;
+      const accepted = applySessionSnapshot(reg, { reconcile: true });
+      if (accepted && Array.isArray(reg?.evicted) && reg.evicted.length > 0) {
         showNotice(
           `已达最大预览窗口数 (${state.settings.maxOpenTabs})，已自动关闭「${reg.evicted.join("、")}」释放内存。`
         );
       }
-      syncSessionUi();
+      return typeof reg?.contentGen === "string" && reg.contentGen ? reg.contentGen : null;
     })
-    .catch(() => {});
+    .catch(() => null);
 
   try {
     const res = await app.readServerResource({ uri: file.resourceUri });
     if (myGen !== state.loadGen) return null;
     const item = res?.contents?.[0];
     if (item && (typeof item.blob === "string" || typeof item.text === "string")) {
-      // Step 2: Wait for tiny register to land, then cache raw content safely in <=420KB chunks
+      // Capture content version BEFORE awaiting register AND bind to server's registered fenceToken!
+      const initialContentVer = state.htmlContentVer;
       state.sessionBlobPromise = regPromise
-        .then(() => cacheTabBlobSafely(file, item, myGen))
+        .then((regContentGen) =>
+          regContentGen
+            ? cacheTabBlobSafely(file, item, myGen, initialContentVer, {
+                expectedContentGen: regContentGen,
+              })
+            : null
+        )
         .catch(() => null);
       return item;
     }
@@ -3099,6 +3176,7 @@ async function loadFile(file) {
     teardownInteractiveHtml();
   }
   clearMount();
+  if (els.controls) els.controls.innerHTML = "";
 
   state.loadedUri = file.resourceUri;
   state.file = file;
@@ -3204,12 +3282,13 @@ app.ontoolinput = (params) => {
 
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
-  if (sc?.settings) state.settings = sc.settings;
-  mergeServerTabs(sc?.tabs, { preserveActive: true });
-  syncSessionUi();
-  const file = sc?.file;
+  if (!sc) return;
+  const accepted = applySessionSnapshot(sc, { reconcile: false });
+  if (!accepted) return;
+  const file = sc.file;
   if (file?.resourceUri) {
-    loadFile(file);
+    const stillOpen = !Array.isArray(sc.tabs) || sc.tabs.some((t) => t.resourceUri === file.resourceUri);
+    if (stillOpen) loadFile(file);
   }
 };
 
@@ -3224,9 +3303,7 @@ async function boot() {
     applyTheme(app.getHostContext());
     callTool("app_session_tabs", { action: "list" })
       .then((res) => {
-        if (res?.settings) state.settings = res.settings;
-        mergeServerTabs(res?.tabs, { preserveActive: true });
-        syncSessionUi();
+        applySessionSnapshot(res, { reconcile: false, preserveOptimisticUri: state.file?.resourceUri || null });
       })
       .catch(() => {});
   } catch (err) {

@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 
 const MAX_RECENT = 30;
 const MAX_CACHE_ENTRIES = 60;
@@ -146,20 +148,172 @@ export function withSyncFileLock(lockName, fn, options = {}) {
   }
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function tryAcquireKernelSocketLock(socketPath) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref?.();
+    const onError = (err) => {
+      try {
+        server.close();
+      } catch {}
+      if (err && (err.code === "EADDRINUSE" || err.code === "EACCES")) {
+        resolve(null);
+      } else {
+        reject(err);
+      }
+    };
+    server.once("error", onError);
+    server.listen({ path: socketPath, exclusive: true }, () => {
+      server.removeListener("error", onError);
+      resolve(server);
+    });
+  });
+}
+
+function tryAcquireDarwinKernelFlock(lockPath) {
+  return new Promise((resolve) => {
+    // Use macOS built-in Perl Fcntl flock(LOCK_EX|LOCK_NB): OS kernel holds the lock on the fd and auto-releases on SIGKILL!
+    const script =
+      'use Fcntl qw(:flock); open(my $fh, ">>", $ARGV[0]) or exit(2); flock($fh, LOCK_EX | LOCK_NB) or exit(1); $|=1; print "OK\\n"; scalar <STDIN>;';
+    let child;
+    try {
+      child = spawn("/usr/bin/perl", ["-e", script, lockPath], { stdio: ["pipe", "pipe", "ignore"] });
+    } catch {
+      resolve({ status: "unavailable" });
+      return;
+    }
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    let out = "";
+    child.stdout.on("data", (d) => {
+      out += d.toString("utf8");
+      if (out.includes("OK")) {
+        finish({
+          status: "acquired",
+          release: () =>
+            new Promise((r) => {
+              const t = setTimeout(() => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {}
+                r();
+              }, 1500);
+              child.once("exit", () => {
+                clearTimeout(t);
+                r();
+              });
+              try {
+                child.stdin.end();
+              } catch {
+                try {
+                  child.kill("SIGTERM");
+                } catch {}
+              }
+            }),
+        });
+      }
+    });
+    child.once("error", () => finish({ status: "unavailable" }));
+    child.once("exit", (code) => {
+      finish(code === 1 ? { status: "busy" } : { status: "unavailable" });
+    });
+  });
+}
+
 export async function withAsyncFileLock(lockName, fn, options = {}) {
   const { locksDir } = getDataPaths();
   fs.mkdirSync(locksDir, { recursive: true });
-  const lockPath = path.join(locksDir, `${lockName}.lock`);
   const timeoutMs = options.timeoutMs ?? 90000;
-  const staleMs = options.staleMs ?? 120000;
   const deadline = Date.now() + timeoutMs;
 
+  // Primary OS-kernel-enforced mutex on Windows (named pipe) & Linux (abstract namespace socket):
+  // The kernel strictly forbids two holders AND automatically releases the lock on process crash/SIGKILL!
+  const scopeHash = crypto
+    .createHash("sha256")
+    .update(`${path.resolve(locksDir).toLowerCase()}|${lockName}`)
+    .digest("hex")
+    .slice(0, 24);
+  const kernelLockPath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\antigravity-rich-preview-${scopeHash}`
+      : process.platform === "linux"
+      ? `\0antigravity-rich-preview-${scopeHash}`
+      : null;
+
+  if (kernelLockPath) {
+    let server = null;
+    while (Date.now() < deadline) {
+      server = await tryAcquireKernelSocketLock(kernelLockPath);
+      if (server) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (!server) {
+      throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
+    }
+    try {
+      return await fn();
+    } finally {
+      await new Promise((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
+  }
+
+  // macOS (darwin): OS-kernel flock(LOCK_EX | LOCK_NB) auto-released by kernel on crash/SIGKILL!
+  const lockPath = path.join(locksDir, `${lockName}.lock`);
+  if (process.platform === "darwin") {
+    let releaseFlock = null;
+    let flockSupported = true;
+    while (Date.now() < deadline) {
+      const attempt = await tryAcquireDarwinKernelFlock(lockPath);
+      if (attempt.status === "acquired") {
+        releaseFlock = attempt.release;
+        break;
+      }
+      if (attempt.status === "unavailable") {
+        flockSupported = false;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (flockSupported) {
+      if (!releaseFlock) {
+        throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
+      }
+      try {
+        return await fn();
+      } finally {
+        await releaseFlock();
+      }
+    }
+  }
+
+  // Generic fallback: non-preempting O_EXCL lockfile (never races to delete another holder's lock)
+  const lockToken = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
   let acquired = false;
   while (Date.now() < deadline) {
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token: lockToken }), "utf8");
       } finally {
         fs.closeSync(fd);
       }
@@ -167,31 +321,23 @@ export async function withAsyncFileLock(lockName, fn, options = {}) {
       break;
     } catch (err) {
       if (err && err.code === "EEXIST") {
-        try {
-          const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > staleMs) {
-            fs.unlinkSync(lockPath);
-            continue;
-          }
-        } catch {
-          continue;
-        }
         await new Promise((r) => setTimeout(r, 120));
         continue;
       }
       throw err;
     }
   }
-
   if (!acquired) {
     throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
   }
-
   try {
     return await fn();
   } finally {
     try {
-      fs.unlinkSync(lockPath);
+      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (parsed?.token === lockToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
       // ignore
     }

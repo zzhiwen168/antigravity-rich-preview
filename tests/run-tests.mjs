@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -20,9 +21,16 @@ import {
   queryDelimitedPage,
 } from "../sidecars/file_preview/lib/csv-fast.mjs";
 import {
+  REQUIRED_BUNDLE_FILES,
+  assertAllowedDownloadUrl,
+  assertRequiredRegularFiles,
   checkForUpdates,
   compareSemver,
+  getRecoveryJournalPath,
+  isValidSemver,
   performPluginUpdate,
+  recoverInterruptedUpdateIfNeeded,
+  safeExtractZipBuffer,
 } from "../sidecars/file_preview/lib/plugin-updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -97,42 +105,44 @@ function makeStoredZip(entries) {
   const centralParts = [];
   let offset = 0;
 
-  for (const { name, data } of entries) {
+  for (const { name, data, deflate = false, unixMode = 0, hostOs = 3 } of entries) {
     const nameBuf = Buffer.from(name, "utf8");
-    const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
-    const crc = crc32(dataBuf);
+    const rawBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+    const dataBuf = deflate ? zlib.deflateRawSync(rawBuf) : rawBuf;
+    const method = deflate ? 8 : 0;
+    const crc = crc32(rawBuf);
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(0, 6);
-    local.writeUInt16LE(0, 8); // stored
+    local.writeUInt16LE(method, 8);
     local.writeUInt16LE(0, 10);
     local.writeUInt16LE(0, 12);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(dataBuf.length, 18);
-    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt32LE(rawBuf.length, 22);
     local.writeUInt16LE(nameBuf.length, 26);
     local.writeUInt16LE(0, 28);
     localParts.push(local, nameBuf, dataBuf);
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE((hostOs << 8) | 20, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0, 8);
-    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(method, 10);
     central.writeUInt16LE(0, 12);
     central.writeUInt16LE(0, 14);
     central.writeUInt32LE(crc, 16);
     central.writeUInt32LE(dataBuf.length, 20);
-    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt32LE(rawBuf.length, 24);
     central.writeUInt16LE(nameBuf.length, 28);
     central.writeUInt16LE(0, 30);
     central.writeUInt16LE(0, 32);
     central.writeUInt16LE(0, 34);
     central.writeUInt16LE(0, 36);
-    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(unixMode ? ((unixMode << 16) >>> 0) : 0, 38);
     central.writeUInt32LE(offset, 42);
     centralParts.push(central, nameBuf);
 
@@ -377,11 +387,25 @@ try {
     assert.ok(noComments.includes("复制绝对路径"), "Right-click Copy Path menu missing");
     assert.ok(noComments.includes("复制相对路径"), "Right-click Copy Relative Path menu missing");
     assert.ok(noComments.includes("在资源管理器中显示"), "Right-click Show in Explorer menu missing");
+    const sidecarCss = fs.readFileSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "styles.css"), "utf8");
+    const viewerCss = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.css"), "utf8");
+    assert.match(sidecarCss, /\.pdf-page-wrap\s*\{[^}]*flex-shrink:\s*0/, ".pdf-page-wrap must set flex-shrink: 0");
+    assert.match(viewerCss, /\.rp-pdf-page\s*\{[^}]*flex-shrink:\s*0/, ".rp-pdf-page must set flex-shrink: 0");
   });
 
-  await test("MCP App bundle defaults HTML to interactive mode with 1-click safe-static toggle & fast CSV UI", () => {
+  await test("MCP App bundle isolates interactive HTML in opaque sandbox iframe & supports 1-click safe static", () => {
     const src = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.mjs"), "utf8");
-    assert.ok(src.includes("htmlInteractive: true"), "HTML viewer should default to interactive mode");
+    const srcNoComments = src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    assert.ok(srcNoComments.includes("htmlInteractive: true"), "HTML viewer should default to interactive mode");
+    assert.ok(!srcNoComments.includes("allow-same-origin"), "MCP App viewer must NEVER grant allow-same-origin to untrusted HTML");
+    assert.ok(
+      srcNoComments.includes('sandbox", "allow-scripts allow-forms allow-popups"'),
+      "Interactive HTML must run inside opaque sandboxed iframe"
+    );
+    assert.ok(
+      srcNoComments.includes('sandbox", ""'),
+      "Safe static HTML must run inside scriptless sandbox='' iframe"
+    );
     const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
     assert.ok(bundle.includes("安全静态"), "Safe static HTML toggle missing from MCP App bundle");
     assert.ok(bundle.includes("信任并启用交互"), "Return-to-interactive button missing");
@@ -683,7 +707,7 @@ try {
         "base64"
       );
 
-      // 1. Chunked upload test for PDF (simulates large file picker upload)
+      // 1. Chunked upload test for PDF (including idempotent duplicate chunk retry + 409 metadata conflict)
       const upId = "test_pdf_chunk";
       const half = Math.floor(minPdf.length / 2);
       const ch0 = await httpRequest(sidecar.port, {
@@ -694,6 +718,31 @@ try {
       });
       assert.equal(ch0.status, 200);
       assert.equal(ch0.json.complete, false);
+      // Duplicate chunk retry with identical bytes must be idempotent
+      const ch0Dup = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 0, totalChunks: 2, base64: minPdf.subarray(0, half).toString("base64") },
+      });
+      assert.equal(ch0Dup.status, 200);
+      assert.equal(ch0Dup.json.complete, false);
+      // Duplicate chunkIndex with DIFFERENT bytes must return 409 conflict
+      const ch0BadBytes = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 0, totalChunks: 2, base64: Buffer.from("DIFF").toString("base64") },
+      });
+      assert.equal(ch0BadBytes.status, 409);
+      // Conflicting totalChunks on the same uploadId must return 409
+      const chConflict = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 1, totalChunks: 3, base64: minPdf.subarray(half).toString("base64") },
+      });
+      assert.equal(chConflict.status, 409);
       const ch1 = await httpRequest(sidecar.port, {
         method: "POST",
         reqPath: "/api/upload-chunk",
@@ -702,6 +751,24 @@ try {
       });
       assert.equal(ch1.status, 200);
       assert.equal(ch1.json.complete, true);
+      // Retrying final chunk with IDENTICAL bytes after completion must return original saved path idempotently
+      const ch1Retry = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 1, totalChunks: 2, base64: minPdf.subarray(half).toString("base64") },
+      });
+      assert.equal(ch1Retry.status, 200);
+      assert.equal(ch1Retry.json.complete, true);
+      assert.equal(ch1Retry.json.path, ch1.json.path);
+      // Retrying final chunk with DIFFERENT bytes after completion must return 409 conflict
+      const ch1DiffRetry = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/upload-chunk",
+        headers,
+        body: { uploadId: upId, filename: "sample.pdf", chunkIndex: 1, totalChunks: 2, base64: Buffer.from("TAMPERED").toString("base64") },
+      });
+      assert.equal(ch1DiffRetry.status, 409);
 
       const pdfPrev = await httpRequest(sidecar.port, {
         method: "POST",
@@ -741,10 +808,62 @@ try {
       }
     });
 
-    await test("Auto-updater enforces SemVer, dev-repo isolation, anti-downgrade, and ZIP safe upgrade", async () => {
+    await test("Auto-updater enforces SemVer 2.0, URL allowlist, DEFLATE+Windows ZIP safety, exact tag match, and safe upgrade", async () => {
+      // Every file in REQUIRED_BUNDLE_FILES must actually exist in this repo!
+      for (const rel of REQUIRED_BUNDLE_FILES) {
+        assert.ok(fs.existsSync(path.join(REPO_ROOT, rel)), `REQUIRED_BUNDLE_FILES missing in repo: ${rel}`);
+      }
+
+      // SemVer 2.0 edge cases
       assert.equal(compareSemver("1.5.0", "1.4.2"), 1);
       assert.equal(compareSemver("1.5.0", "1.5.0"), 0);
       assert.equal(compareSemver("1.4.9", "1.5.0"), -1);
+      assert.equal(compareSemver("1.5.0-rc.10", "1.5.0-rc.2"), 1);
+      assert.equal(compareSemver("1.5.0-beta-2", "1.5.0-beta-1"), 1);
+      assert.equal(compareSemver("1.5.0+build.1", "1.5.0+build.2"), 0);
+      assert.equal(compareSemver("1.5.0", "1.5.0-rc.1"), 1);
+      assert.equal(isValidSemver("1.5.0-01"), false);
+      assert.equal(isValidSemver("1.5.0+meta.1"), true);
+
+      // URL host allowlist & ZIP security checks (ZipSlip, reserved names, case-collision, POSIX symlink, valid DEFLATE + empty DEFLATE)
+      assert.throws(() => assertAllowedDownloadUrl("https://evil.example/a.zip"));
+      assert.throws(() => assertAllowedDownloadUrl("http://github.com/zzhiwen168/antigravity-rich-preview/archive/refs/tags/v1.9.0.zip"));
+      assert.ok(assertAllowedDownloadUrl("https://codeload.github.com/zzhiwen168/antigravity-rich-preview/zip/refs/tags/v1.9.0"));
+
+      await assert.rejects(() =>
+        safeExtractZipBuffer(makeStoredZip([{ name: "../escape.txt", data: "pwn" }]), path.join(tmpBase, "zipslip-out"))
+      );
+      await assert.rejects(() =>
+        safeExtractZipBuffer(makeStoredZip([{ name: "pkg/CON.txt", data: "bad" }]), path.join(tmpBase, "win-res-out"))
+      );
+      await assert.rejects(() =>
+        safeExtractZipBuffer(makeStoredZip([{ name: "pkg/trail.", data: "bad" }]), path.join(tmpBase, "win-dot-out"))
+      );
+      await assert.rejects(() =>
+        safeExtractZipBuffer(
+          makeStoredZip([
+            { name: "pkg/File.txt", data: "a" },
+            { name: "pkg/file.txt", data: "b" },
+          ]),
+          path.join(tmpBase, "dup-case-out")
+        )
+      );
+      await assert.rejects(() =>
+        safeExtractZipBuffer(
+          makeStoredZip([{ name: "pkg/link", data: "/etc/passwd", unixMode: 0o120777 }]),
+          path.join(tmpBase, "symlink-out")
+        )
+      );
+
+      // Valid DEFLATE archive INCLUDING an empty DEFLATE file (uncompSize === 0) must extract cleanly
+      const deflateDir = path.join(tmpBase, "deflate-ok");
+      const deflateZip = makeStoredZip([
+        { name: "pkg/hello.txt", data: "hello deflate world!", deflate: true },
+        { name: "pkg/empty.txt", data: "", deflate: true },
+      ]);
+      await safeExtractZipBuffer(deflateZip, deflateDir);
+      assert.equal(fs.readFileSync(path.join(deflateDir, "pkg", "hello.txt"), "utf8"), "hello deflate world!");
+      assert.equal(fs.readFileSync(path.join(deflateDir, "pkg", "empty.txt"), "utf8"), "");
 
       // Dev-repo auto-update must be skipped outside .gemini/config/plugins/
       const devFakeRoot = path.join(tmpBase, "dev-repo");
@@ -754,25 +873,41 @@ try {
       assert.equal(devRes.skipped, true);
       assert.equal(devRes.reason, "dev_repo_auto_disabled");
 
-      // Installed-like directory ZIP upgrade using mocked GitHub API + valid archive ZIP
+      // Installed-like directory ZIP upgrade using mocked GitHub API + full DEFLATE archive ZIP
       const fakeInstalled = path.join(tmpBase, ".gemini", "config", "plugins", "rich-preview");
       fs.mkdirSync(path.join(fakeInstalled, "mcp", "dist"), { recursive: true });
       fs.mkdirSync(path.join(fakeInstalled, "sidecars", "file_preview", "dist"), { recursive: true });
-      fs.mkdirSync(path.join(fakeInstalled, "sidecars", "file_preview", "ui"), { recursive: true });
+      fs.mkdirSync(path.join(fakeInstalled, "sidecars", "file_preview", "lib", "scripts"), { recursive: true });
+      fs.mkdirSync(path.join(fakeInstalled, "sidecars", "file_preview", "ui", "vendor"), { recursive: true });
       fs.writeFileSync(path.join(fakeInstalled, "plugin.json"), JSON.stringify({ name: "rich-preview", version: "1.4.0" }));
       fs.writeFileSync(path.join(fakeInstalled, "mcp", "dist", "server.mjs"), "console.log('old');\n");
 
       const pad = " ".repeat(4200);
-      const fakeZip = makeStoredZip([
-        { name: "antigravity-rich-preview-1.9.0/plugin.json", data: JSON.stringify({ name: "rich-preview", version: "1.9.0" }) },
-        { name: "antigravity-rich-preview-1.9.0/mcp/dist/server.mjs", data: `// ${pad}\nconsole.log('new-1.9.0');\n` },
-        { name: "antigravity-rich-preview-1.9.0/mcp/dist/file-viewer.html", data: "<!doctype html><html></html>" },
-        { name: "antigravity-rich-preview-1.9.0/sidecars/file_preview/dist/main.mjs", data: "console.log('sidecar-1.9.0');\n" },
-        { name: "antigravity-rich-preview-1.9.0/sidecars/file_preview/ui/index.html", data: "<!doctype html><html></html>" },
-        { name: "antigravity-rich-preview-1.9.0/sidecars/file_preview/ui/app.js", data: "(function(){})();\n" },
-      ]);
+      const buildReleaseZip = (ver, omitFile = null) => {
+        const files = [
+          { name: `antigravity-rich-preview-${ver}/plugin.json`, data: JSON.stringify({ name: "rich-preview", version: ver }) },
+          { name: `antigravity-rich-preview-${ver}/mcp_config.json`, data: "{}" },
+          { name: `antigravity-rich-preview-${ver}/mcp/dist/server.mjs`, data: `// ${pad}\nconsole.log('new-${ver}');\n` },
+          { name: `antigravity-rich-preview-${ver}/mcp/dist/file-viewer.html`, data: "<!doctype html><html></html>" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/sidecar.json`, data: "{}" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/dist/main.mjs`, data: `console.log('sidecar-${ver}');\n` },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/lib/scripts/export-ppt.ps1`, data: "# ppt" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/lib/scripts/export-word-pdf.ps1`, data: "# word" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/index.html`, data: "<!doctype html><html></html>" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/app.js`, data: "(function(){})();\n" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/styles.css`, data: "body{}" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/vendor/pdf-bundle.js`, data: "window.pdfjsLib={};" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/vendor/purify.min.js`, data: "window.DOMPurify={};" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/vendor/marked.min.js`, data: "window.marked={};" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/vendor/jszip.min.js`, data: "window.JSZip={};" },
+          { name: `antigravity-rich-preview-${ver}/sidecars/file_preview/ui/vendor/docx-preview.min.js`, data: "window.docx={};" },
+        ]
+          .filter((f) => !omitFile || !f.name.endsWith(omitFile))
+          .map((f) => ({ ...f, deflate: false }));
+        return makeStoredZip(files);
+      };
 
-      const mockFetch = async (url) => {
+      const makeMockFetch = (zipBuf) => async (url) => {
         if (String(url).includes("api.github.com")) {
           return {
             ok: true,
@@ -784,9 +919,64 @@ try {
             }),
           };
         }
-        return { ok: true, status: 200, arrayBuffer: async () => fakeZip };
+        return { ok: true, status: 200, arrayBuffer: async () => zipBuf };
       };
 
+      // Incomplete runtime package (missing styles.css) must be rejected without touching installed version!
+      const badMissing = await performPluginUpdate({
+        isAuto: false,
+        pluginRoot: fakeInstalled,
+        fetchImpl: makeMockFetch(buildReleaseZip("1.9.0", "styles.css")),
+      });
+      assert.equal(badMissing.ok, false);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(fakeInstalled, "plugin.json"), "utf8")).version, "1.4.0");
+
+      // Version mismatch between confirmed tag (1.9.0) and archive manifest (1.9.1) must be rejected!
+      const badVerMismatch = await performPluginUpdate({
+        isAuto: false,
+        pluginRoot: fakeInstalled,
+        fetchImpl: makeMockFetch(buildReleaseZip("1.9.1")),
+      });
+      assert.equal(badVerMismatch.ok, false);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(fakeInstalled, "plugin.json"), "utf8")).version, "1.4.0");
+
+      // Directory occupying a required regular file path must be rejected BEFORE touching live dir
+      const dirFakeRoot = path.join(tmpBase, "dir-for-file-test");
+      for (const rel of REQUIRED_BUNDLE_FILES) {
+        const full = path.join(dirFakeRoot, rel);
+        if (rel.endsWith("styles.css")) {
+          fs.mkdirSync(full, { recursive: true });
+        } else {
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, "ok");
+        }
+      }
+      assert.throws(() => assertRequiredRegularFiles(dirFakeRoot), /非普通文件/);
+
+      // Interrupted mid-write crash recovery via persisted update-recovery.json
+      const crashedBackup = path.join(tmpBase, "crashed-backup");
+      fs.mkdirSync(path.join(crashedBackup, "mcp", "dist"), { recursive: true });
+      fs.writeFileSync(path.join(crashedBackup, "plugin.json"), JSON.stringify({ name: "rich-preview", version: "1.4.0" }));
+      fs.writeFileSync(path.join(crashedBackup, "mcp", "dist", "server.mjs"), "console.log('restored-1.4.0');\n");
+      fs.writeFileSync(path.join(fakeInstalled, "mcp", "dist", "server.mjs"), "console.log('corrupted-half-write');\n");
+      fs.writeFileSync(
+        getRecoveryJournalPath(fakeInstalled),
+        JSON.stringify({
+          status: "in_progress",
+          pluginRoot: fakeInstalled,
+          backupDir: crashedBackup,
+          previousVersion: "1.4.0",
+          targetVersion: "1.9.0",
+          preExistingItems: ["plugin.json", "mcp/dist"],
+          createdPaths: [],
+        })
+      );
+      const rec = recoverInterruptedUpdateIfNeeded(fakeInstalled);
+      assert.equal(rec.recovered, true);
+      assert.ok(fs.readFileSync(path.join(fakeInstalled, "mcp", "dist", "server.mjs"), "utf8").includes("restored-1.4.0"));
+
+      // Complete exact-match release package succeeds cleanly
+      const mockFetch = makeMockFetch(buildReleaseZip("1.9.0"));
       const chk = await checkForUpdates({ force: true, pluginRoot: fakeInstalled, fetchImpl: mockFetch });
       assert.equal(chk.updateAvailable, true);
       assert.equal(chk.latestVersion, "1.9.0");
@@ -802,6 +992,8 @@ try {
       });
       assert.equal(upg.ok, true, `ZIP upgrade failed: ${upg.message}`);
       assert.equal(upg.currentVersion, "1.9.0");
+      assert.equal(upg.installed, true);
+      assert.equal(upg.reloadScheduled, true);
       assert.equal(restarted, true);
       assert.ok(fs.readFileSync(path.join(fakeInstalled, "mcp", "dist", "server.mjs"), "utf8").includes("new-1.9.0"));
 
@@ -994,20 +1186,30 @@ try {
       });
       assert.equal(cfg.result.structuredContent.settings.maxOpenTabs, 3);
 
-      // Register 3 tabs -> all 3 kept
+      // Register 3 tabs -> attach fenced blobs -> all 3 kept
+      const reg1 = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://t1", name: "a.html" },
+      });
       await mcp.rpc("tools/call", {
         name: "app_session_tabs",
-        arguments: { action: "register", resourceUri: "antigravity-file://t1", name: "a.html", text: "<h1>A</h1>" },
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://t1",
+          expectedContentGen: reg1.result.structuredContent.contentGen,
+          isText: true,
+          text: "<h1>A</h1>",
+        },
       });
       await new Promise((r) => setTimeout(r, 15));
       await mcp.rpc("tools/call", {
         name: "app_session_tabs",
-        arguments: { action: "register", resourceUri: "antigravity-file://t2", name: "b.csv", text: "k,v\n1,2" },
+        arguments: { action: "register", resourceUri: "antigravity-file://t2", name: "b.csv" },
       });
       await new Promise((r) => setTimeout(r, 15));
       await mcp.rpc("tools/call", {
         name: "app_session_tabs",
-        arguments: { action: "register", resourceUri: "antigravity-file://t3", name: "c.html", text: "<h1>C</h1>" },
+        arguments: { action: "register", resourceUri: "antigravity-file://t3", name: "c.html" },
       });
 
       // Pin tab 1 so tab 2 becomes LRU victim when tab 4 opens
@@ -1043,17 +1245,20 @@ try {
       assert.equal(shrink.result.structuredContent.tabs.length, 2);
 
       // Chunked upload (>600KB) via attach_chunk + chunked get via app_get_pdf_chunk
-      await mcp.rpc("tools/call", {
+      const regBig = await mcp.rpc("tools/call", {
         name: "app_session_tabs",
         arguments: { action: "register", resourceUri: "antigravity-file://big", name: "big.docx" },
       });
+      const bigFence = regBig.result.structuredContent.contentGen;
       const c0 = Buffer.alloc(400 * 1024, 0x41);
       const c1 = Buffer.alloc(350 * 1024, 0x42);
       await mcp.rpc("tools/call", {
         name: "app_session_tabs",
         arguments: {
           action: "attach_chunk",
+          uploadId: "big_u1",
           resourceUri: "antigravity-file://big",
+          expectedContentGen: bigFence,
           isText: false,
           chunkIndex: 0,
           totalChunks: 2,
@@ -1064,6 +1269,7 @@ try {
         name: "app_session_tabs",
         arguments: {
           action: "attach_chunk",
+          uploadId: "big_u1",
           resourceUri: "antigravity-file://big",
           isText: false,
           chunkIndex: 1,
@@ -1079,6 +1285,171 @@ try {
       });
       assert.equal(gotBig.result.structuredContent.chunked, true);
       assert.equal(gotBig.result.structuredContent.totalBytes, 750 * 1024);
+
+      // Generation fence: unfenced writes, late continuation chunks after invalidate, AND close+reopen old tokens MUST all be rejected!
+      const regFence = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://fence", name: "fence.html" },
+      });
+      const oldGen = regFence.result.structuredContent.contentGen;
+      assert.equal(typeof oldGen, "string");
+
+      // 1. Missing fence MUST be rejected
+      const unfenced = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://fence",
+          isText: true,
+          text: "<h1>UNFENCED</h1>",
+        },
+      });
+      assert.equal(unfenced.result.structuredContent.stale, true);
+      assert.equal(unfenced.result.structuredContent.blobKey, null);
+
+      // 2. Start chunked upload, invalidate, send late chunk #1 -> MUST be rejected AND MUST NOT break new fence!
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_chunk",
+          uploadId: "old_stream",
+          resourceUri: "antigravity-file://fence",
+          expectedContentGen: oldGen,
+          isText: true,
+          chunkIndex: 0,
+          totalChunks: 2,
+          base64: Buffer.from("OLD0").toString("base64"),
+        },
+      });
+      const invFence = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "invalidate_blob", resourceUri: "antigravity-file://fence" },
+      });
+      const newGen = invFence.result.structuredContent.contentGen;
+      assert.notEqual(newGen, oldGen);
+
+      const lateCont = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_chunk",
+          uploadId: "old_stream",
+          resourceUri: "antigravity-file://fence",
+          isText: true,
+          chunkIndex: 1,
+          totalChunks: 2,
+          base64: Buffer.from("OLD1").toString("base64"),
+        },
+      });
+      assert.equal(lateCont.result.structuredContent.stale, true);
+
+      // Old attach_blob rejected
+      const lateWrite = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://fence",
+          isText: true,
+          expectedContentGen: oldGen,
+          text: "<h1>STALE OLD</h1>",
+        },
+      });
+      assert.equal(lateWrite.result.structuredContent.stale, true);
+
+      // Fresh save with newGen STILL succeeds cleanly (including 0-byte empty HTML "")!
+      const freshWrite = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://fence",
+          isText: true,
+          expectedContentGen: newGen,
+          text: "",
+        },
+      });
+      assert.equal(freshWrite.result.structuredContent.stale, false);
+      assert.ok(freshWrite.result.structuredContent.blobKey, "0-byte HTML save must produce valid blobKey");
+      const gotFence = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: "antigravity-file://fence" },
+      });
+      assert.equal(gotFence.result.structuredContent.text, "");
+
+      // 3. Close + reopen same URI allocates a brand-new fenceToken -> prior token MUST be rejected!
+      const postFreshGen = freshWrite.result.structuredContent.contentGen;
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "close", resourceUri: "antigravity-file://fence" },
+      });
+      const reopened = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://fence", name: "fence.html" },
+      });
+      const reopenGen = reopened.result.structuredContent.contentGen;
+      assert.notEqual(reopenGen, postFreshGen);
+      const staleAfterReopen = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://fence",
+          isText: true,
+          expectedContentGen: postFreshGen,
+          text: "<h1>FROM CLOSED TAB</h1>",
+        },
+      });
+      assert.equal(staleAfterReopen.result.structuredContent.stale, true);
+      const freshAfterReopen = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://fence",
+          isText: true,
+          expectedContentGen: reopenGen,
+          text: "<h1>FRESH</h1>",
+        },
+      });
+      assert.equal(freshAfterReopen.result.structuredContent.stale, false);
+      const gotReopen = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: "antigravity-file://fence" },
+      });
+      assert.equal(gotReopen.result.structuredContent.text, "<h1>FRESH</h1>");
+
+      // 4. Bypass closure: late register(text) AND late app_render_excel_bytes(oldBytes, resourceUri)
+      //    MUST NOT overwrite tab.blobPath NOR invalidate the active fenceToken!
+      const activeFence = freshAfterReopen.result.structuredContent.contentGen;
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://fence", name: "fence.html", text: "<h1>OLD REG</h1>" },
+      });
+      await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: {
+          filename: "old.csv",
+          resourceUri: "antigravity-file://fence",
+          base64: Buffer.from("a,b\n1,2\n").toString("base64"),
+        },
+      });
+      const stillFresh = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: "antigravity-file://fence" },
+      });
+      assert.equal(stillFresh.result.structuredContent.text, "<h1>FRESH</h1>");
+      const nextLegitWrite = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: "antigravity-file://fence",
+          expectedContentGen: activeFence,
+          isText: true,
+          text: "<h1>NEXT LEGIT</h1>",
+        },
+      });
+      assert.equal(nextLegitWrite.result.structuredContent.stale, false);
+      const gotLegit = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: "antigravity-file://fence" },
+      });
+      assert.equal(gotLegit.result.structuredContent.text, "<h1>NEXT LEGIT</h1>");
 
       // Restore default 3
       await mcp.rpc("tools/call", {

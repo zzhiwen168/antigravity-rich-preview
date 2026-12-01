@@ -163,7 +163,9 @@ html, body {
   top: 36px;
   right: 10px;
   z-index: 10050;
-  width: 264px;
+  width: min(264px, calc(100vw - 16px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
   padding: 11px 12px;
   border-radius: 9px;
   background: var(--rp-surface);
@@ -488,6 +490,7 @@ html, body {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
   /* Establish containing block for position:fixed descendants */
   transform: translateZ(0);
+  flex-shrink: 0;
 }
 
 .rp-html-outer.fill-mode .rp-html-frame {
@@ -556,6 +559,7 @@ html, body {
   cursor: pointer;
   text-align: left;
   color: var(--rp-fg);
+  flex-shrink: 0;
 }
 
 .rp-ppt-thumb.active {
@@ -599,14 +603,15 @@ html, body {
   min-height: 0;
   overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   padding: 12px;
   background: #12151e;
 }
 
 .rp-ppt-frame {
   position: relative;
+  margin: auto;
   background: #ffffff;
   border-radius: 6px;
   overflow: hidden;
@@ -682,14 +687,16 @@ html, body {
   min-height: 0;
   overflow: auto;
   background: #1e222d;
-  padding: 12px 10px;
+  padding: 14px 12px;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 12px;
+  align-items: flex-start;
+  gap: 14px;
 }
 
 .rp-pdf-page {
+  flex-shrink: 0;
+  margin: 0 auto;
   background: #ffffff;
   box-shadow: 0 6px 22px rgba(0, 0, 0, 0.4);
   border-radius: 3px;
