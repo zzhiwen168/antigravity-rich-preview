@@ -1,0 +1,14 @@
+{
+  "name": "rich-preview-sidecar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity side-pane rich file previewer for HTML, PPT/PPTX, Word, Excel, PDF, Markdown, and images.",
+  "dependencies": {
+    "docx-preview": "^0.3.3",
+    "jszip": "^3.10.1",
+    "marked": "^15.0.0",
+    "pdfjs-dist": "^4.10.38",
+    "xlsx": "^0.18.5"
+  }
+}

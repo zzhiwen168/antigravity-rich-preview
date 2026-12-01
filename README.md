@@ -1,0 +1,112 @@
+# Antigravity Rich File Preview
+
+> 高保真 **Google Antigravity 桌面版** 侧边栏富文件渲染插件 —— 点击文件即自动渲染 **HTML / 网页 PPT、PowerPoint、Word、Excel / CSV**，并附带独立 Sidecar 文件预览面板与 Agent MCP 联动能力。
+>
+> A rich file viewer plugin for **Google Antigravity Desktop** combining an **MCP App custom file viewer** (click-to-render right in file tabs) and a **Sidecar auxiliary pane** for HTML, web slide decks, PowerPoint, Word, Excel, PDF, Markdown, and images.
+
+---
+
+## 核心特性 / Features
+
+### 1. 点击即自动渲染（MCP App Custom File Viewer）
+通过 Antigravity 官方 `com.google.antigravity/ui` 的 `type: "file"` 扩展名认领机制，点击以下文件自动以富媒体渲染视图打开，替代原本的纯源码预览（保留原生 PDF / Markdown / 图片查看器不覆盖）：
+
+- **HTML / 网页 PPT（`.html`, `.htm`）**
+  - 原生挂载真实 `<html>` / `<body>`，零宿主样式污染，完整保留 `:root`、CSS 变量、`rem` 与 `data-theme`。
+  - 右上角零占位悬浮 Shadow DOM 控制条（可一键收起），支持 **`自动` / `原生` / `1440` / `1600` / `1920` / `移动`** 视口切换。
+  - 缩放模式下同步虚拟化 CSS `vw/vh`、`@media` 断点与 `window.innerWidth/innerHeight`，窄侧边栏完整显示宽屏网页 PPT 无裁切；切宽度保留当前页码。
+  - 内置 **`源码`** 视图，支持在具备写权限时直接编辑并保存写回本地文件。
+- **PowerPoint（`.pptx`, `.ppt`）**
+  - **双引擎自动选择**：Windows 本机检测到 Microsoft PowerPoint 时静默调用 COM 导出高清 PNG 幻灯片 + 提取演讲备注（按文件哈希与修改时间自动缓存）；跨平台支持 LibreOffice 无头转换；无 Office 环境或失败时自动回退内置零依赖纯 JS **OOXML 解析渲染器**。
+  - 支持键盘 `←`/`→` 翻页、缩略图栏、缩放适应、演讲备注面板，工具栏一键切换 `Office 高保真` ↔ `极速 OOXML`。
+- **Word（`.docx`, `.doc`, `.rtf`）**
+  - `.docx` 默认使用本地离线 **`docx-preview`** 毫秒级渲染，并自动按侧边栏宽度等比缩放 A4 页面。
+  - 支持一键切换 **Office COM / LibreOffice 高保真 PDF 视图**（`.doc` 与 `.rtf` 自动走高保真 PDF + 离线 PDF.js 渲染）。
+- **Excel / CSV（`.xlsx`, `.xls`, `.xlsm`, `.csv`, `.tsv`）**
+  - 本地离线 **SheetJS (`xlsx`)** 多工作表解析，自动识别 UTF-8 / GB18030 中文 CSV。
+  - 支持合并单元格、冻结行列头、公式栏查看与复制、表内搜索高亮与大表分页。
+
+### 2. 独立 Sidecar 侧边栏面板（无 10 MiB 限制 + 多文件本地 HTML 支持）
+在 Antigravity 右侧栏 **`+`** 菜单或左侧栏 **Plugins** 打开 **File Preview** 面板，补足 `antigravity-file://` 的 10 MiB 单文件边界：
+- 自动扫描当前工作区可预览文件、支持拖拽/本地文件选择器、历史记录与路径直达。
+- 对多文件本地 HTML 自动内联同目录相对路径 CSS / JS / 图片，并支持保存时自动热刷新。
+- 附带 **PDF、Markdown、SVG 与图片** 离线预览。
+
+### 3. Agent MCP 联动（`preview_file` / `list_previewable_files`）
+内置 MCP 工具、Skill 与 Rule：当 Agent 生成或修改 HTML / PPT / Word / Excel 文件时，可自动推送到侧边栏预览面板。
+
+---
+
+## 环境要求 / Requirements
+
+- **Google Antigravity Desktop**（支持 MCP Apps `v2.34.0+` 与 Sidecar UI）
+- **Node.js 20+**
+- **可选（用于 `.pptx`/`.ppt`/`.doc` 高保真 Office 渲染）**：
+  - Windows：已安装 Microsoft Office（PowerPoint / Word）或 LibreOffice
+  - macOS / Linux：已安装 LibreOffice（未安装时 `.pptx` / `.docx` / `.xlsx` / `.html` 仍可直接通过内置纯 JS 引擎渲染）
+
+---
+
+## 一键安装 / Quick Install
+
+```bash
+git clone https://github.com/zzhiwen168/antigravity-rich-preview.git
+cd antigravity-rich-preview
+node scripts/install.mjs
+```
+
+安装脚本会自动完成：
+1. 将插件文件部署到 `~/.gemini/config/plugins/rich-preview/`
+2. 安装 `sidecars/file_preview` 与 `mcp` 依赖
+3. 打包离线单文件 MCP App 查看器 `mcp/dist/file-viewer.html`
+
+安装完成后，在 **Antigravity Desktop** 中：
+1. 打开 **Customizations → Installed → Rich File Preview**。
+2. 确认插件与 **Rich File Preview** Sidecar 已开启（如为升级覆盖，可在 **MCP** 下点击 **Restart** 重载）。
+3. 直接在文件树或对话中点击任意 `.html` / `.pptx` / `.docx` / `.xlsx` / `.csv` 文件即可自动渲染。
+
+---
+
+## 项目结构 / Repository Layout
+
+```text
+antigravity-rich-preview/
+├── plugin.json                        # Antigravity 插件清单
+├── mcp_config.json                    # MCP 服务配置
+├── assets/logo.svg                    # 插件图标
+├── rules/AGENTS.md                    # Agent 自动联动规则
+├── skills/rich-preview/SKILL.md       # Agent 技能说明
+├── scripts/install.mjs                # 跨平台一键安装与构建脚本
+├── mcp/
+│   ├── server.mjs                     # MCP 服务端（type: "file" 入口 + app-only 渲染工具）
+│   ├── build-app.mjs                  # esbuild 单文件打包脚本
+│   └── app/
+│       ├── viewer.mjs                 # 自定义文件查看器前端（HTML / PPT / Word / Excel）
+│       └── viewer.css                 # 非 HTML 文件查看器样式
+└── sidecars/file_preview/
+    ├── sidecar.json                   # Sidecar AUX_PANE / SIDEBAR 配置
+    ├── main.mjs                       # Sidecar 服务（支持 --standalone-port 本地调试）
+    ├── lib/                           # HTML / Office COM / OOXML / Excel / 扫描与状态模块
+    └── ui/                            # 独立侧边栏面板前端
+```
+
+---
+
+## 本地开发与调试 / Development
+
+```bash
+# 安装依赖
+npm run setup
+
+# 重新打包 MCP App 自定义文件查看器
+npm run build
+
+# 独立启动 Sidecar 面板用于浏览器调试
+node sidecars/file_preview/main.mjs --standalone-port=0
+```
+
+---
+
+## License
+
+[MIT](./LICENSE)

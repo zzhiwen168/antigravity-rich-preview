@@ -1,0 +1,21 @@
+{
+  "name": "rich-preview",
+  "displayName": "Rich File Preview",
+  "version": "1.1.1",
+  "description": "Automatic click-to-render custom file viewer & side-pane previewer for HTML (including web PPT decks), PowerPoint (.pptx/.ppt), Word (.docx/.doc), Excel (.xlsx/.csv), PDF, Markdown, and images.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "zzhiwen168",
+    "url": "https://github.com/zzhiwen168"
+  },
+  "homepage": "https://github.com/zzhiwen168/antigravity-rich-preview",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zzhiwen168/antigravity-rich-preview"
+  },
+  "suggestedPrompts": [
+    "在侧边栏预览当前项目的 HTML 演示文稿或网页",
+    "打开并预览本地的 PPTX 或 Word 文档",
+    "列出当前工作区所有可预览的办公文档与网页"
+  ]
+}

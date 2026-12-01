@@ -1,0 +1,14 @@
+{
+  "name": "rich-preview-mcp",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP App custom file viewer and agent bridge for Rich File Preview.",
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
