@@ -11,6 +11,7 @@ import {
   normalizeFilePath,
   pruneMcpBlobs,
   readState,
+  saveSessionTabs,
   saveUploadedFile,
   setActiveFile,
   updateSettings,
@@ -189,6 +190,7 @@ const TOOLS = [
         filename: { type: "string" },
         base64: { type: "string" },
         cacheKey: { type: "string" },
+        resourceUri: { type: "string" },
         mode: { type: "string", enum: ["auto", "office", "fast"] },
       },
     },
@@ -217,8 +219,10 @@ const TOOLS = [
       properties: {
         filename: { type: "string" },
         base64: { type: "string" },
+        cacheKey: { type: "string" },
+        resourceUri: { type: "string" },
       },
-      required: ["filename", "base64"],
+      required: ["filename"],
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -247,6 +251,7 @@ const TOOLS = [
         filename: { type: "string" },
         base64: { type: "string" },
         cacheKey: { type: "string" },
+        resourceUri: { type: "string" },
         sheet: { type: "string" },
         page: { type: "number" },
         pageSize: { type: "number" },
@@ -283,12 +288,26 @@ const TOOLS = [
       properties: {
         action: {
           type: "string",
-          enum: ["list", "register", "get", "close", "pin", "clear_unpinned", "set_settings"],
+          enum: [
+            "list",
+            "register",
+            "attach_blob",
+            "attach_chunk",
+            "get",
+            "close",
+            "pin",
+            "clear_unpinned",
+            "set_settings",
+          ],
         },
         resourceUri: { type: "string" },
         name: { type: "string" },
         base64: { type: "string" },
         text: { type: "string" },
+        blobKey: { type: "string" },
+        isText: { type: "boolean" },
+        chunkIndex: { type: "number" },
+        totalChunks: { type: "number" },
         pinned: { type: "boolean" },
         maxOpenTabs: { type: "number" },
         layoutMode: { type: "string", enum: ["tabs", "split"] },
@@ -303,11 +322,20 @@ const TOOLS = [
 const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, ext }
 const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, slides? }
 const pdfFilesByKey = new Map(); // cacheKey -> filePath (PDF or oversized PNG slide)
-// Bounded multi-file session tab registry (metadata only in RAM; bytes stored on disk in cache/mcp_blobs)
-const sessionTabs = []; // [{ resourceUri, name, ext, blobPath, isText, pinned, lastUsedAt }]
+// Bounded multi-file session tab registry persisted to state.json (metadata only in RAM; bytes in cache/mcp_blobs)
+const sessionTabs = readState().sessionTabs.slice(0, 8);
+const pendingTabUploads = new Map(); // resourceUri -> { chunks: Buffer[], totalChunks, name, isText }
 
 function getPreviewSettings() {
   return readState().settings;
+}
+
+function persistTabs() {
+  try {
+    saveSessionTabs(sessionTabs);
+  } catch {
+    // ignore disk persist failure
+  }
 }
 
 function trimSessionTabs(maxTabs) {
@@ -335,6 +363,7 @@ function trimSessionTabs(maxTabs) {
     const [removed] = sessionTabs.splice(victimIdx, 1);
     if (removed) evicted.push(removed.name);
   }
+  persistTabs();
   return evicted;
 }
 
@@ -411,11 +440,26 @@ function decodeBoundedBase64(base64, maxBytes = MAX_MCP_INPUT_BYTES) {
   return buf;
 }
 
-function ensureHashFile(filename, base64, existingCacheKey) {
+function ensureHashFile(filename, base64, existingCacheKey, resourceUri = null) {
   if (existingCacheKey) {
     const found = lruGet(blobFilesByKey, existingCacheKey);
     if (found && fs.existsSync(found.filePath)) {
       return { cacheKey: existingCacheKey, ...found };
+    }
+  }
+  if (resourceUri) {
+    const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+    if (tab?.blobPath && fs.existsSync(tab.blobPath)) {
+      const ext = path.extname(tab.blobPath).toLowerCase() || ".bin";
+      const hash = path.basename(tab.blobPath, ext);
+      const cacheKey = `${hash}:${ext}`;
+      const entry = {
+        filePath: tab.blobPath,
+        filename: path.basename(filename || tab.name || `file${ext}`),
+        ext,
+      };
+      lruSet(blobFilesByKey, cacheKey, entry);
+      return { cacheKey, ...entry };
     }
   }
   const buf = decodeBoundedBase64(base64, MAX_MCP_INPUT_BYTES);
@@ -434,6 +478,13 @@ function ensureHashFile(filename, base64, existingCacheKey) {
   }
   const entry = { filePath, filename: path.basename(filename || `file${ext}`), ext };
   lruSet(blobFilesByKey, cacheKey, entry);
+  if (resourceUri) {
+    const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+    if (tab && !tab.blobPath) {
+      tab.blobPath = filePath;
+      persistTabs();
+    }
+  }
   return { cacheKey, ...entry };
 }
 
@@ -568,7 +619,12 @@ async function handleToolCall(name, args = {}) {
 
   // ---- App-only helper tools ----
   if (name === "app_render_ppt_bytes") {
-    const { cacheKey, filePath, ext } = ensureHashFile(args.filename, args.base64, args.cacheKey);
+    const { cacheKey, filePath, ext } = ensureHashFile(
+      args.filename,
+      args.base64,
+      args.cacheKey,
+      args.resourceUri
+    );
     const mode = args.mode || "auto";
     const caps = await detectOfficeCapabilities();
     const canUseOffice = caps.powerpointCom || Boolean(caps.libreOfficePath);
@@ -726,7 +782,12 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "app_render_word_pdf_bytes") {
-    const { cacheKey, filePath } = ensureHashFile(args.filename, args.base64, args.cacheKey);
+    const { cacheKey, filePath } = ensureHashFile(
+      args.filename,
+      args.base64,
+      args.cacheKey,
+      args.resourceUri
+    );
     const { pdfPath, engine, fromCache } = await convertOfficeToPdf(filePath, "word");
     const pdfKey = `${cacheKey}:word_pdf`;
     lruSet(pdfFilesByKey, pdfKey, pdfPath);
@@ -774,7 +835,12 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "app_render_excel_bytes") {
-    const { cacheKey, filePath } = ensureHashFile(args.filename, args.base64, args.cacheKey);
+    const { cacheKey, filePath } = ensureHashFile(
+      args.filename,
+      args.base64,
+      args.cacheKey,
+      args.resourceUri
+    );
     const data = await renderSpreadsheet(filePath, {
       sheet: args.sheet,
       page: args.page || 0,
@@ -825,8 +891,13 @@ async function handleToolCall(name, args = {}) {
       const tabName = path.basename(String(args.name || "Untitled"));
       if (!resourceUri) return errResult("Missing resourceUri.");
       let blobPath = null;
-      let isText = false;
-      if (typeof args.text === "string" && Buffer.byteLength(args.text, "utf8") <= MAX_MCP_INPUT_BYTES) {
+      let isText = Boolean(args.isText);
+      if (args.blobKey) {
+        const found = lruGet(blobFilesByKey, args.blobKey);
+        if (found && fs.existsSync(found.filePath)) {
+          blobPath = found.filePath;
+        }
+      } else if (typeof args.text === "string" && Buffer.byteLength(args.text, "utf8") <= MAX_MCP_INPUT_BYTES) {
         const buf = Buffer.from(args.text, "utf8");
         const entry = ensureHashFile(tabName, buf.toString("base64"));
         blobPath = entry.filePath;
@@ -845,14 +916,100 @@ async function handleToolCall(name, args = {}) {
       });
     }
 
+    if (action === "attach_blob") {
+      const resourceUri = String(args.resourceUri || "");
+      const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+      if (!tab) return okStructured("Tab already closed.", { ok: true, tabs: serializeSessionTabs() });
+      let blobKey = null;
+      if (args.blobKey) {
+        const found = lruGet(blobFilesByKey, args.blobKey);
+        if (found && fs.existsSync(found.filePath)) {
+          tab.blobPath = found.filePath;
+          tab.isText = Boolean(args.isText);
+          blobKey = args.blobKey;
+          persistTabs();
+        }
+      } else if (typeof args.text === "string") {
+        const buf = Buffer.from(args.text, "utf8");
+        if (buf.length <= MAX_MCP_INPUT_BYTES) {
+          const entry = ensureHashFile(tab.name, buf.toString("base64"));
+          tab.blobPath = entry.filePath;
+          tab.isText = true;
+          blobKey = entry.cacheKey;
+          persistTabs();
+        }
+      } else if (typeof args.base64 === "string" && args.base64.length > 0) {
+        const entry = ensureHashFile(tab.name, args.base64);
+        tab.blobPath = entry.filePath;
+        tab.isText = Boolean(args.isText);
+        blobKey = entry.cacheKey;
+        persistTabs();
+      }
+      return okStructured(`Attached blob to ${tab.name}.`, {
+        ok: true,
+        blobKey,
+        settings,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
+    if (action === "attach_chunk") {
+      const resourceUri = String(args.resourceUri || "");
+      const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
+      if (!tab) return okStructured("Tab closed.", { ok: true, tabs: serializeSessionTabs() });
+      const idx = Number(args.chunkIndex);
+      const total = Number(args.totalChunks);
+      if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || total < 1 || total > 32 || idx >= total) {
+        return errResult("无效的分块上传参数。");
+      }
+      const chunkBuf = decodeBoundedBase64(args.base64, 700 * 1024);
+      let up = pendingTabUploads.get(resourceUri);
+      if (!up || up.totalChunks !== total || idx === 0) {
+        up = { chunks: new Array(total), totalChunks: total, received: 0, totalBytes: 0, isText: Boolean(args.isText) };
+        pendingTabUploads.set(resourceUri, up);
+      }
+      if (!up.chunks[idx]) up.received++;
+      up.chunks[idx] = chunkBuf;
+      up.totalBytes += chunkBuf.length;
+      if (up.totalBytes > MAX_MCP_INPUT_BYTES) {
+        pendingTabUploads.delete(resourceUri);
+        return errResult("分块累计体积超过上限。");
+      }
+      let blobKey = null;
+      if (up.received === total) {
+        pendingTabUploads.delete(resourceUri);
+        const fullBuf = Buffer.concat(up.chunks);
+        const entry = ensureHashFile(tab.name, fullBuf.toString("base64"));
+        tab.blobPath = entry.filePath;
+        tab.isText = up.isText;
+        blobKey = entry.cacheKey;
+        persistTabs();
+      }
+      return okStructured(`Chunk ${idx + 1}/${total}`, {
+        ok: true,
+        complete: up.received === total,
+        blobKey,
+        tabs: serializeSessionTabs(),
+      });
+    }
+
     if (action === "get") {
       const resourceUri = String(args.resourceUri || "");
       const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
       if (!tab) return errResult("该标签页已被关闭或超出缓存上限。");
       tab.lastUsedAt = Date.now();
+      persistTabs();
       if (!tab.blobPath || !fs.existsSync(tab.blobPath)) {
         return errResult("该标签页缓存内容已过期，请重新点击文件打开。");
       }
+      const tabExt = path.extname(tab.blobPath).toLowerCase() || ".bin";
+      const tabHash = path.basename(tab.blobPath, tabExt);
+      const blobKey = `${tabHash}:${tabExt}`;
+      lruSet(blobFilesByKey, blobKey, {
+        filePath: tab.blobPath,
+        filename: path.basename(tab.name || `file${tabExt}`),
+        ext: tabExt,
+      });
       const st = fs.statSync(tab.blobPath);
       if (st.size > MAX_INLINE_SLIDE_RAW_BYTES) {
         // Large files (>600KB) stream via app_get_pdf_chunk so CallToolResult stays under 1 MiB cap!
@@ -863,6 +1020,7 @@ async function handleToolCall(name, args = {}) {
           resourceUri: tab.resourceUri,
           name: tab.name,
           isText: tab.isText,
+          blobKey,
           chunked: true,
           cacheKey: chunkKey,
           totalBytes: st.size,
@@ -875,6 +1033,7 @@ async function handleToolCall(name, args = {}) {
         resourceUri: tab.resourceUri,
         name: tab.name,
         isText: tab.isText,
+        blobKey,
         ...(tab.isText ? { text: buf.toString("utf8") } : { base64: buf.toString("base64") }),
       });
     }
@@ -883,6 +1042,8 @@ async function handleToolCall(name, args = {}) {
       const resourceUri = String(args.resourceUri || "");
       const idx = sessionTabs.findIndex((t) => t.resourceUri === resourceUri);
       if (idx >= 0) sessionTabs.splice(idx, 1);
+      pendingTabUploads.delete(resourceUri);
+      persistTabs();
       return okStructured(`Closed tab.`, {
         ok: true,
         settings,
@@ -895,6 +1056,7 @@ async function handleToolCall(name, args = {}) {
       const tab = sessionTabs.find((t) => t.resourceUri === resourceUri);
       if (tab) {
         tab.pinned = typeof args.pinned === "boolean" ? args.pinned : !tab.pinned;
+        persistTabs();
       }
       return okStructured(`Updated tab pin.`, {
         ok: true,
@@ -907,6 +1069,7 @@ async function handleToolCall(name, args = {}) {
       for (let i = sessionTabs.length - 1; i >= 0; i--) {
         if (!sessionTabs[i].pinned) sessionTabs.splice(i, 1);
       }
+      persistTabs();
       return okStructured(`Cleared unpinned tabs.`, {
         ok: true,
         settings,

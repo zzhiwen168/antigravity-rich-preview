@@ -69,15 +69,19 @@ const state = {
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
   htmlAutoTargetW: null, // null = native 1:1, or numeric width when real overflow is detected
   htmlHudCollapsed: true,
+  htmlHudUserCollapsed: false,
   htmlMounted: false,
   htmlStyleEls: [],
   htmlInlineStyledEls: [],
   htmlHudHost: null,
   htmlHudShadow: null,
+  htmlHudOutsideHandler: null,
   htmlSourceOpen: false,
   htmlResizeHandler: null,
   htmlVirtualizerInstalled: false,
   htmlReadyShimInstalled: false,
+  sessionBlobKey: null,
+  sessionBlobPromise: null,
   // PPT state
   pptMode: "auto",
   pptBlobKey: null,
@@ -130,6 +134,7 @@ const nativeClientWidthDesc = Object.getOwnPropertyDescriptor(Element.prototype,
 const nativeClientHeightDesc = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
 const nativeMatchMedia = window.matchMedia.bind(window);
 const nativeDocAddEvt = document.addEventListener.bind(document);
+const nativeDocRemEvt = document.removeEventListener.bind(document);
 const nativeWinAddEvt = window.addEventListener.bind(window);
 const nativeWinRemEvt = window.removeEventListener.bind(window);
 
@@ -504,34 +509,162 @@ function ensureHtmlHud() {
       .hud-wrap {
         position: fixed;
         top: 8px;
-        right: 10px;
+        right: 8px;
+        max-width: calc(100vw - 16px);
         z-index: 2147483647;
         pointer-events: auto;
         font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
         font-size: 11.5px;
         display: flex;
-        align-items: center;
+        flex-direction: column;
+        align-items: stretch;
         gap: 4px;
-        padding: 4px 6px;
-        border-radius: 999px;
-        background: rgba(15, 23, 42, 0.84);
-        border: 1px solid rgba(148, 163, 184, 0.32);
-        backdrop-filter: blur(10px);
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+        padding: 5px 7px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.88);
+        border: 1px solid rgba(148, 163, 184, 0.34);
+        backdrop-filter: blur(12px);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
         color: #f1f5f9;
-        opacity: 0.72;
+        opacity: 0.86;
         transition: opacity 0.16s ease;
         user-select: none;
+        box-sizing: border-box;
       }
       .hud-wrap:hover, .hud-wrap.pinned {
         opacity: 1;
       }
       .hud-wrap.collapsed {
-        padding: 3px 8px;
-        opacity: 0.55;
+        flex-direction: row;
+        align-items: center;
+        border-radius: 999px;
+        padding: 3px 9px;
+        opacity: 0.78;
       }
       .hud-wrap.collapsed:hover {
         opacity: 1;
+      }
+      .hud-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+        min-width: 0;
+      }
+      .hud-tabs-row {
+        flex-wrap: nowrap;
+        padding-bottom: 4px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      }
+      .hud-tabs-scroll {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: 1;
+        min-width: 0;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .hud-tabs-scroll::-webkit-scrollbar {
+        display: none;
+      }
+      .hud-tab {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        height: 22px;
+        max-width: 176px;
+        padding: 0 4px 0 8px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid transparent;
+        color: #cbd5e1;
+        font-size: 11px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .hud-tab:hover {
+        background: rgba(255, 255, 255, 0.15);
+        color: #ffffff;
+      }
+      .hud-tab.active {
+        background: #3b82f6;
+        color: #ffffff;
+      }
+      .hud-tab-lbl {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+      .hud-tab-act {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        border: none;
+        border-radius: 999px;
+        background: transparent;
+        color: inherit;
+        font-size: 11px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 0;
+        opacity: 0.72;
+        flex-shrink: 0;
+      }
+      .hud-tab-act:hover {
+        background: rgba(0, 0, 0, 0.28);
+        opacity: 1;
+      }
+      .hud-tab-act.pinned {
+        color: #fbbf24;
+        opacity: 1;
+      }
+      .hud-tab-close:hover {
+        background: rgba(239, 68, 68, 0.85);
+        color: #ffffff;
+      }
+      .hud-set-pop {
+        position: fixed;
+        top: 52px;
+        right: 10px;
+        z-index: 2147483647;
+        pointer-events: auto;
+        width: 246px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.96);
+        border: 1px solid rgba(148, 163, 184, 0.34);
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+        color: #f1f5f9;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 11.5px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .hud-set-pop.hidden {
+        display: none;
+      }
+      .hud-set-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 600;
+      }
+      .hud-set-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .hud-set-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-top: 6px;
+        border-top: 1px solid rgba(148, 163, 184, 0.22);
       }
       .hud-btn {
         height: 22px;
@@ -611,6 +744,7 @@ function ensureHtmlHud() {
       }
     </style>
     <div id="hudWrap" class="hud-wrap"></div>
+    <div id="hudSetPop" class="hud-set-pop hidden"></div>
     <div id="srcOverlay" class="src-overlay hidden">
       <div class="src-bar">
         <span id="srcTitle">HTML 源码</span>
@@ -628,6 +762,18 @@ function ensureHtmlHud() {
   document.documentElement.appendChild(host);
   state.htmlHudHost = host;
   state.htmlHudShadow = shadow;
+
+  // Dismiss HTML HUD settings popover cleanly when clicking anywhere outside it
+  state.htmlHudOutsideHandler = (e) => {
+    const pop = shadow.getElementById("hudSetPop");
+    if (!pop || pop.classList.contains("hidden")) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    const quotaBtn = shadow.getElementById("hudQuota");
+    if (!path.includes(pop) && (!quotaBtn || !path.includes(quotaBtn))) {
+      pop.classList.add("hidden");
+    }
+  };
+  nativeDocAddEvt("click", state.htmlHudOutsideHandler);
 
   shadow.getElementById("srcClose")?.addEventListener("click", () => {
     state.htmlSourceOpen = false;
@@ -679,17 +825,20 @@ function ensureHtmlHud() {
 function updateHtmlHud() {
   if (!state.htmlHudShadow) return;
   const wrap = state.htmlHudShadow.getElementById("hudWrap");
+  const setPop = state.htmlHudShadow.getElementById("hudSetPop");
   if (!wrap) return;
 
   if (state.htmlHudCollapsed) {
+    setPop?.classList.add("hidden");
     wrap.className = "hud-wrap collapsed";
     const tabCount = state.sessionTabs.length;
     const maxTabs = state.settings.maxOpenTabs || 3;
     const tag = virtualViewport ? `${virtualViewport.width} (${Math.round(virtualViewport.scale * 100)}%)` : "预览";
-    const tabBadge = tabCount > 1 ? `📑${tabCount}/${maxTabs} · ` : "";
-    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开预览视口、多文件标签与源码控制条">${tabBadge}${tag} ▾</button>`;
+    const tabBadge = tabCount > 0 ? `📑${tabCount}/${maxTabs} · ` : "";
+    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开预览视口、多文件标签与设置控制条">${tabBadge}${tag} ▾</button>`;
     state.htmlHudShadow.getElementById("hudExpand")?.addEventListener("click", () => {
       state.htmlHudCollapsed = false;
+      state.htmlHudUserCollapsed = false;
       updateHtmlHud();
     });
     return;
@@ -700,38 +849,72 @@ function updateHtmlHud() {
   const dim = virtualViewport ? `${virtualViewport.width}×${virtualViewport.height} (${pct})` : `${getRealWindowWidth()}×${getRealWindowHeight()}`;
   const tabs = state.sessionTabs || [];
   const maxTabs = state.settings.maxOpenTabs || 3;
-  const tabsHtml =
-    tabs.length > 1
-      ? tabs
-          .map((t) => {
-            const active = state.file?.resourceUri === t.resourceUri;
-            const shortName = t.name.length > 16 ? `${t.name.slice(0, 15)}…` : t.name;
-            return `<button class="hud-btn ${active ? "active" : ""}" data-tab-uri="${escapeHtml(t.resourceUri)}" title="${escapeHtml(t.name)}">${t.pinned ? "📌" : ""}${escapeHtml(shortName)}</button>`;
-          })
-          .join("") + `<span class="hud-sep"></span>`
+
+  const tabsRowHtml =
+    tabs.length > 0
+      ? `<div class="hud-row hud-tabs-row">
+          <div class="hud-tabs-scroll">
+            ${tabs
+              .map((t) => {
+                const active = state.file?.resourceUri === t.resourceUri;
+                const shortName = t.name.length > 18 ? `${t.name.slice(0, 17)}…` : t.name;
+                return `<div class="hud-tab ${active ? "active" : ""}" data-tab-uri="${escapeHtml(t.resourceUri)}" title="${escapeHtml(t.name)}">
+                  <span class="hud-tab-lbl">${escapeHtml(shortName)}</span>
+                  <button class="hud-tab-act ${t.pinned ? "pinned" : ""}" data-pin-uri="${escapeHtml(t.resourceUri)}" title="${t.pinned ? "取消固定" : "固定（不被自动关闭）"}">📌</button>
+                  <button class="hud-tab-act hud-tab-close" data-close-uri="${escapeHtml(t.resourceUri)}" title="关闭此预览标签">×</button>
+                </div>`;
+              })
+              .join("")}
+          </div>
+          <span class="hud-sep"></span>
+          <button class="hud-btn" id="hudQuota" title="设置最大同时预览窗口数（默认 3）">⚙️${tabs.length}/${maxTabs}</button>
+          <button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>
+        </div>`
       : "";
 
   wrap.className = "hud-wrap";
   wrap.innerHTML = `
-    ${tabsHtml}
-    <button class="hud-btn ${m === "auto" ? "active" : ""}" data-m="auto" title="默认原生自适应，仅在页面溢出时自动等比缩放">自动</button>
-    <button class="hud-btn ${m === "native" ? "active" : ""}" data-m="native" title="强制 1:1 原生侧边栏尺寸（永不缩放）">原生</button>
-    <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口完整缩放">1440</button>
-    <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口完整缩放">1600</button>
-    <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口完整缩放">1920</button>
-    <button class="hud-btn ${m === "mobile" ? "active" : ""}" data-m="mobile" title="390px 移动端视口">移动</button>
-    <span class="hud-sep"></span>
-    <span class="hud-info">${dim}</span>
-    <span class="hud-sep"></span>
-    <button class="hud-btn" id="hudQuota" title="调整最大同时预览窗口数（当前 ${tabs.length}/${maxTabs}）">⚙️${tabs.length}/${maxTabs}</button>
-    <button class="hud-btn ${state.htmlSourceOpen ? "active" : ""}" id="hudSrc">源码</button>
-    <button class="hud-btn" id="hudExitSafe" title="退出交互模式，返回 DOMPurify 安全静态视图">安全静态</button>
-    <button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>
+    ${tabsRowHtml}
+    <div class="hud-row">
+      <button class="hud-btn ${m === "auto" ? "active" : ""}" data-m="auto" title="默认原生自适应，仅在页面溢出时自动等比缩放">自动</button>
+      <button class="hud-btn ${m === "native" ? "active" : ""}" data-m="native" title="强制 1:1 原生侧边栏尺寸（永不缩放）">原生</button>
+      <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口完整缩放">1440</button>
+      <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口完整缩放">1600</button>
+      <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口完整缩放">1920</button>
+      <button class="hud-btn ${m === "mobile" ? "active" : ""}" data-m="mobile" title="390px 移动端视口">移动</button>
+      <span class="hud-sep"></span>
+      <span class="hud-info">${dim}</span>
+      <span class="hud-sep"></span>
+      <button class="hud-btn ${state.htmlSourceOpen ? "active" : ""}" id="hudSrc">源码</button>
+      <button class="hud-btn" id="hudExitSafe" title="切换到 DOMPurify 安全静态视图">安全静态</button>
+      ${tabs.length === 0 ? `<button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>` : ""}
+    </div>
   `;
 
-  wrap.querySelectorAll("[data-tab-uri]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const uri = btn.dataset.tabUri;
+  wrap.querySelectorAll("[data-tab-uri]").forEach((el) => {
+    el.addEventListener("click", async (e) => {
+      const pinBtn = e.target.closest("[data-pin-uri]");
+      if (pinBtn) {
+        e.stopPropagation();
+        try {
+          const res = await callTool("app_session_tabs", {
+            action: "pin",
+            resourceUri: pinBtn.dataset.pinUri,
+          });
+          if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
+          syncSessionUi();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      const closeBtn = e.target.closest("[data-close-uri]");
+      if (closeBtn) {
+        e.stopPropagation();
+        await closeSessionTab(closeBtn.dataset.closeUri);
+        return;
+      }
+      const uri = el.dataset.tabUri;
       const target = state.sessionTabs.find((t) => t.resourceUri === uri);
       if (target && uri !== state.file?.resourceUri) {
         loadFile({ name: target.name, resourceUri: target.resourceUri });
@@ -739,9 +922,73 @@ function updateHtmlHud() {
     });
   });
 
-  state.htmlHudShadow.getElementById("hudQuota")?.addEventListener("click", () => {
-    const next = (state.settings.maxOpenTabs % 8) + 1;
-    updateSessionSettings({ maxOpenTabs: next });
+  const renderHudSettingsPop = () => {
+    if (!setPop) return;
+    const curMax = state.settings.maxOpenTabs || 3;
+    const curCount = (state.sessionTabs || []).length;
+    setPop.innerHTML = `
+      <div class="hud-set-head">
+        <span>最大同时预览窗口数</span>
+        <span style="color:#60a5fa;font-family:monospace;">${curCount}/${curMax}</span>
+      </div>
+      <div class="hud-set-row">
+        <button class="hud-btn" id="hSetMinus" ${curMax <= 1 ? "disabled" : ""}>-</button>
+        <input id="hSetRange" type="range" min="1" max="8" step="1" value="${curMax}" style="flex:1;accent-color:#3b82f6;" />
+        <button class="hud-btn" id="hSetPlus" ${curMax >= 8 ? "disabled" : ""}>+</button>
+        <span id="hSetVal" style="min-width:16px;text-align:center;font-weight:700;color:#60a5fa;">${curMax}</span>
+      </div>
+      <div style="font-size:10.5px;color:#94a3b8;line-height:1.45;">默认 3 个（可设 1–8）。超出上限自动关闭最早未固定标签。</div>
+      <div class="hud-set-foot">
+        <button class="hud-btn" id="hSetClear">关闭其他/未固定</button>
+        <button class="hud-btn active" id="hSetDone">完成</button>
+      </div>
+    `;
+    setPop.querySelector("#hSetMinus")?.addEventListener("click", () => {
+      updateSessionSettings({ maxOpenTabs: Math.max(1, curMax - 1) }).then(renderHudSettingsPop);
+    });
+    setPop.querySelector("#hSetPlus")?.addEventListener("click", () => {
+      updateSessionSettings({ maxOpenTabs: Math.min(8, curMax + 1) }).then(renderHudSettingsPop);
+    });
+    setPop.querySelector("#hSetRange")?.addEventListener("input", (e) => {
+      const v = setPop.querySelector("#hSetVal");
+      if (v) v.textContent = e.target.value;
+    });
+    setPop.querySelector("#hSetRange")?.addEventListener("change", (e) => {
+      updateSessionSettings({ maxOpenTabs: Number(e.target.value) || 3 }).then(renderHudSettingsPop);
+    });
+    setPop.querySelector("#hSetClear")?.addEventListener("click", async () => {
+      try {
+        const res = await callTool("app_session_tabs", { action: "clear_unpinned" });
+        if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
+        setPop.classList.add("hidden");
+        if (
+          state.file?.resourceUri &&
+          !state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri)
+        ) {
+          if (state.sessionTabs.length > 0) {
+            const next = state.sessionTabs[state.sessionTabs.length - 1];
+            state.loadedUri = null;
+            loadFile({ name: next.name, resourceUri: next.resourceUri });
+          } else {
+            showEmptyClosedState();
+          }
+        }
+        syncSessionUi();
+      } catch {
+        // ignore
+      }
+    });
+    setPop.querySelector("#hSetDone")?.addEventListener("click", () => {
+      setPop.classList.add("hidden");
+    });
+  };
+
+  state.htmlHudShadow.getElementById("hudQuota")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!setPop) return;
+    const willOpen = setPop.classList.contains("hidden");
+    if (willOpen) renderHudSettingsPop();
+    setPop.classList.toggle("hidden", !willOpen);
   });
 
   wrap.querySelectorAll("[data-m]").forEach((btn) => {
@@ -783,6 +1030,8 @@ function updateHtmlHud() {
 
   state.htmlHudShadow.getElementById("hudCollapse")?.addEventListener("click", () => {
     state.htmlHudCollapsed = true;
+    state.htmlHudUserCollapsed = true;
+    setPop?.classList.add("hidden");
     updateHtmlHud();
   });
 }
@@ -975,6 +1224,10 @@ function teardownInteractiveHtml() {
   if (state.htmlResizeHandler) {
     nativeWinRemEvt("resize", state.htmlResizeHandler);
     state.htmlResizeHandler = null;
+  }
+  if (state.htmlHudOutsideHandler) {
+    nativeDocRemEvt("click", state.htmlHudOutsideHandler);
+    state.htmlHudOutsideHandler = null;
   }
 
   document.head.querySelectorAll("[data-rp-user-node]").forEach((n) => n.remove());
@@ -1403,14 +1656,29 @@ async function fetchChunkedBinary(cacheKey, totalBytes, chunkSize = 524288, myGe
   return full;
 }
 
+async function ensureServerBlobKeyForLargeFile() {
+  const bytes = getRawBytes();
+  if (bytes.length > 420 * 1024 && state.sessionBlobPromise) {
+    try {
+      await state.sessionBlobPromise;
+    } catch {
+      // ignore and fall back to inline base64
+    }
+  }
+  return state.sessionBlobKey || null;
+}
+
 async function renderPptFlow(mode = "auto", myGen = ++state.loadGen) {
   state.pptMode = mode;
   showLoading(mode === "fast" ? "正在极速解析 PPTX..." : "正在渲染幻灯片（首次转换会自动缓存）...");
   try {
+    const sharedKey = state.pptBlobKey || (await ensureServerBlobKeyForLargeFile());
+    if (myGen !== state.loadGen) return;
     const data = await callTool("app_render_ppt_bytes", {
       filename: state.file.name,
-      base64: state.pptBlobKey ? undefined : getRawBase64(),
-      cacheKey: state.pptBlobKey || undefined,
+      resourceUri: state.file.resourceUri,
+      base64: sharedKey ? undefined : getRawBase64(),
+      cacheKey: sharedKey || undefined,
       mode,
     });
     if (myGen !== state.loadGen) return;
@@ -1755,9 +2023,13 @@ async function renderDocxFast(myGen = ++state.loadGen) {
 async function renderWordOfficePdf(myGen = ++state.loadGen) {
   showLoading("正在调用 Office 转换为高保真 PDF...");
   try {
+    const sharedKey = await ensureServerBlobKeyForLargeFile();
+    if (myGen !== state.loadGen) return;
     const meta = await callTool("app_render_word_pdf_bytes", {
       filename: state.file.name,
-      base64: getRawBase64(),
+      resourceUri: state.file.resourceUri,
+      base64: sharedKey ? undefined : getRawBase64(),
+      cacheKey: sharedKey || undefined,
     });
     if (myGen !== state.loadGen) return;
     await fetchAndRenderChunkedPdf(meta, "word", myGen);
@@ -2043,10 +2315,13 @@ async function fetchSpreadsheetData(myGen) {
     });
   }
 
+  const sharedKey = state.xlCacheKey || (await ensureServerBlobKeyForLargeFile());
+  if (myGen !== state.loadGen) return null;
   const data = await callTool("app_render_excel_bytes", {
     filename: state.file.name,
-    base64: state.xlCacheKey ? undefined : getRawBase64(),
-    cacheKey: state.xlCacheKey || undefined,
+    resourceUri: state.file.resourceUri,
+    base64: sharedKey ? undefined : getRawBase64(),
+    cacheKey: sharedKey || undefined,
     sheet: state.xlSheet || undefined,
     page: state.xlPage,
     pageSize: state.xlPageSize,
@@ -2504,9 +2779,85 @@ function mountSpreadsheetShell(initialData, myGen) {
 // Multi-File Session Tabs & Configurable Max Open Tabs (v1.4.0)
 // =========================================================================
 
+function ensureOptimisticTab(file) {
+  if (!file || !file.resourceUri) return;
+  const exists = state.sessionTabs.some((t) => t.resourceUri === file.resourceUri);
+  if (!exists) {
+    state.sessionTabs.push({
+      resourceUri: file.resourceUri,
+      name: file.name || "Untitled",
+      ext: extOf(file.name),
+      pinned: false,
+      hasCachedBlob: false,
+    });
+    const maxTabs = state.settings?.maxOpenTabs || 3;
+    while (state.sessionTabs.length > maxTabs) {
+      const idx = state.sessionTabs.findIndex(
+        (t) => !t.pinned && t.resourceUri !== file.resourceUri
+      );
+      if (idx >= 0) state.sessionTabs.splice(idx, 1);
+      else break;
+    }
+  }
+}
+
+function mergeServerTabs(serverTabs, { preserveActive = true } = {}) {
+  if (!Array.isArray(serverTabs)) return;
+  state.sessionTabs = serverTabs.slice();
+  if (preserveActive && state.file?.resourceUri) {
+    ensureOptimisticTab(state.file);
+  }
+}
+
+async function cacheTabBlobSafely(file, item, myGen) {
+  if (!file?.resourceUri || !item) return null;
+  const isText = typeof item.text === "string";
+  const bytes = isText
+    ? new TextEncoder().encode(item.text)
+    : item._bytes || base64ToUint8Array(item.blob);
+
+  // Skip oversized (>10MB) blobs safely while keeping metadata registered
+  if (!bytes || bytes.length === 0 || bytes.length > 10 * 1024 * 1024) return null;
+
+  const CHUNK_BYTES = 420 * 1024; // ~560 KB base64 -> always well below 1 MiB MCP tool limit
+  if (bytes.length <= CHUNK_BYTES) {
+    const res = await callTool("app_session_tabs", {
+      action: "attach_blob",
+      resourceUri: file.resourceUri,
+      isText,
+      ...(isText ? { text: item.text } : { base64: item.blob }),
+    });
+    if (myGen === state.loadGen && res?.blobKey) state.sessionBlobKey = res.blobKey;
+    return res?.blobKey || null;
+  }
+
+  const totalChunks = Math.ceil(bytes.length / CHUNK_BYTES);
+  let finalKey = null;
+  for (let i = 0; i < totalChunks; i++) {
+    if (myGen !== state.loadGen) return null;
+    const slice = bytes.subarray(i * CHUNK_BYTES, Math.min(bytes.length, (i + 1) * CHUNK_BYTES));
+    const res = await callTool("app_session_tabs", {
+      action: "attach_chunk",
+      resourceUri: file.resourceUri,
+      isText,
+      chunkIndex: i,
+      totalChunks,
+      base64: uint8ArrayToBase64(slice),
+    });
+    if (res?.blobKey) finalKey = res.blobKey;
+  }
+  if (myGen === state.loadGen && finalKey) state.sessionBlobKey = finalKey;
+  return finalKey;
+}
+
 function syncSessionUi() {
   const tabs = state.sessionTabs || [];
   const maxTabs = state.settings?.maxOpenTabs || 3;
+
+  // Auto-expand HTML HUD when >=2 tabs are open (unless user explicitly collapsed it)
+  if (tabs.length >= 2 && !state.htmlHudUserCollapsed) {
+    state.htmlHudCollapsed = false;
+  }
 
   if (els.quotaBtn) els.quotaBtn.textContent = `⚙️ ${tabs.length}/${maxTabs}`;
   if (els.setUsage) els.setUsage.textContent = `${tabs.length} / ${maxTabs}`;
@@ -2566,14 +2917,39 @@ function syncSessionUi() {
   if (state.htmlMounted) updateHtmlHud();
 }
 
+function showEmptyClosedState() {
+  if (state.htmlMounted) teardownInteractiveHtml();
+  clearMount();
+  hideLoading();
+  state.file = null;
+  state.loadedUri = null;
+  if (els.badge) els.badge.textContent = "FILE";
+  if (els.filename) els.filename.textContent = "已关闭预览";
+  if (els.controls) els.controls.innerHTML = "";
+  if (els.mount) {
+    els.mount.innerHTML = `
+      <div class="rp-center-card">
+        <div class="rp-card-box" style="text-align:center;">
+          <div style="font-weight:600;font-size:14px;margin-bottom:6px;">预览标签已关闭</div>
+          <div style="font-size:12px;color:var(--rp-muted);">点击文件树或对话中的任意支持文件即可重新打开预览。</div>
+        </div>
+      </div>
+    `;
+  }
+}
+
 async function closeSessionTab(resourceUri) {
   try {
     const res = await callTool("app_session_tabs", { action: "close", resourceUri });
     if (Array.isArray(res.tabs)) state.sessionTabs = res.tabs;
-    if (state.file?.resourceUri === resourceUri && state.sessionTabs.length > 0) {
-      const next = state.sessionTabs[state.sessionTabs.length - 1];
-      state.loadedUri = null;
-      loadFile({ name: next.name, resourceUri: next.resourceUri });
+    if (state.file?.resourceUri === resourceUri) {
+      if (state.sessionTabs.length > 0) {
+        const next = state.sessionTabs[state.sessionTabs.length - 1];
+        state.loadedUri = null;
+        loadFile({ name: next.name, resourceUri: next.resourceUri });
+      } else {
+        showEmptyClosedState();
+      }
     }
     syncSessionUi();
   } catch {
@@ -2622,6 +2998,12 @@ function wireSettingsPopover() {
       toggle(false);
     }
   });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      toggle(false);
+      state.htmlHudShadow?.getElementById("hudSetPop")?.classList.add("hidden");
+    }
+  });
   els.setMinus?.addEventListener("click", () => {
     updateSessionSettings({ maxOpenTabs: Math.max(1, (state.settings.maxOpenTabs || 3) - 1) });
   });
@@ -2647,29 +3029,35 @@ function wireSettingsPopover() {
 }
 
 async function readResourceWithSessionFallback(file, myGen) {
+  // Step 1: Register tiny metadata immediately so EVERY file type & size always appears in the tab bar!
+  ensureOptimisticTab(file);
+  syncSessionUi();
+  const regPromise = callTool("app_session_tabs", {
+    action: "register",
+    resourceUri: file.resourceUri,
+    name: file.name || "Untitled",
+  })
+    .then((reg) => {
+      if (reg?.settings) state.settings = reg.settings;
+      mergeServerTabs(reg?.tabs, { preserveActive: true });
+      if (Array.isArray(reg?.evicted) && reg.evicted.length > 0) {
+        showNotice(
+          `已达最大预览窗口数 (${state.settings.maxOpenTabs})，已自动关闭「${reg.evicted.join("、")}」释放内存。`
+        );
+      }
+      syncSessionUi();
+    })
+    .catch(() => {});
+
   try {
     const res = await app.readServerResource({ uri: file.resourceUri });
     if (myGen !== state.loadGen) return null;
     const item = res?.contents?.[0];
     if (item && (typeof item.blob === "string" || typeof item.text === "string")) {
-      // Background-register into bounded server tab cache (default max 3) so switching back always works
-      callTool("app_session_tabs", {
-        action: "register",
-        resourceUri: file.resourceUri,
-        name: file.name || "Untitled",
-        ...(typeof item.text === "string" ? { text: item.text } : { base64: item.blob }),
-      })
-        .then((reg) => {
-          if (reg?.settings) state.settings = reg.settings;
-          if (Array.isArray(reg?.tabs)) state.sessionTabs = reg.tabs;
-          if (Array.isArray(reg?.evicted) && reg.evicted.length > 0) {
-            showNotice(
-              `已达最大预览窗口数 (${state.settings.maxOpenTabs})，已自动关闭「${reg.evicted.join("、")}」释放内存。`
-            );
-          }
-          syncSessionUi();
-        })
-        .catch(() => {});
+      // Step 2: Wait for tiny register to land, then cache raw content safely in <=420KB chunks
+      state.sessionBlobPromise = regPromise
+        .then(() => cacheTabBlobSafely(file, item, myGen))
+        .catch(() => null);
       return item;
     }
   } catch {
@@ -2681,6 +3069,7 @@ async function readResourceWithSessionFallback(file, myGen) {
     resourceUri: file.resourceUri,
   });
   if (myGen !== state.loadGen) return null;
+  if (cached.blobKey) state.sessionBlobKey = cached.blobKey;
   if (cached.chunked && cached.cacheKey) {
     const full = await fetchChunkedBinary(
       cached.cacheKey,
@@ -2719,6 +3108,8 @@ async function loadFile(file) {
   state.htmlStaticMode = "auto";
   state.pptBlobKey = null;
   state.pptSlideIdx = 0;
+  state.sessionBlobKey = null;
+  state.sessionBlobPromise = null;
   state.xlCacheKey = null;
   state.xlSheet = null;
   state.xlPage = 0;
@@ -2814,7 +3205,7 @@ app.ontoolinput = (params) => {
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (sc?.settings) state.settings = sc.settings;
-  if (Array.isArray(sc?.tabs)) state.sessionTabs = sc.tabs;
+  mergeServerTabs(sc?.tabs, { preserveActive: true });
   syncSessionUi();
   const file = sc?.file;
   if (file?.resourceUri) {
@@ -2834,7 +3225,7 @@ async function boot() {
     callTool("app_session_tabs", { action: "list" })
       .then((res) => {
         if (res?.settings) state.settings = res.settings;
-        if (Array.isArray(res?.tabs)) state.sessionTabs = res.tabs;
+        mergeServerTabs(res?.tabs, { preserveActive: true });
         syncSessionUi();
       })
       .catch(() => {});

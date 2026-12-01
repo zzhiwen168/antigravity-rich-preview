@@ -383,6 +383,7 @@ try {
     assert.ok(bundle.includes("rp-col-resizer"), "Drag column resizer missing");
     assert.ok(bundle.includes("rp-tabbar"), "MCP App multi-tab bar missing");
     assert.ok(bundle.includes("rp-settings-pop"), "MCP App maxOpenTabs settings popover missing");
+    assert.ok(bundle.includes("data-close-uri"), "HTML HUD per-tab close button missing");
   });
 
   await test("Office COM PowerShell scripts enforce AutomationSecurity=3 and PID ownership", () => {
@@ -863,6 +864,44 @@ try {
       });
       assert.equal(shrink.result.structuredContent.settings.maxOpenTabs, 2);
       assert.equal(shrink.result.structuredContent.tabs.length, 2);
+
+      // Chunked upload (>600KB) via attach_chunk + chunked get via app_get_pdf_chunk
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: "antigravity-file://big", name: "big.docx" },
+      });
+      const c0 = Buffer.alloc(400 * 1024, 0x41);
+      const c1 = Buffer.alloc(350 * 1024, 0x42);
+      await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_chunk",
+          resourceUri: "antigravity-file://big",
+          isText: false,
+          chunkIndex: 0,
+          totalChunks: 2,
+          base64: c0.toString("base64"),
+        },
+      });
+      const doneUp = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_chunk",
+          resourceUri: "antigravity-file://big",
+          isText: false,
+          chunkIndex: 1,
+          totalChunks: 2,
+          base64: c1.toString("base64"),
+        },
+      });
+      assert.equal(doneUp.result.structuredContent.complete, true);
+
+      const gotBig = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: "antigravity-file://big" },
+      });
+      assert.equal(gotBig.result.structuredContent.chunked, true);
+      assert.equal(gotBig.result.structuredContent.totalBytes, 750 * 1024);
 
       // Restore default 3
       await mcp.rpc("tools/call", {

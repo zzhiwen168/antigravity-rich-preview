@@ -214,6 +214,7 @@ export function defaultState() {
     preferredMode: "auto",
     workspaceRoots: [],
     recentFiles: [],
+    sessionTabs: [],
     settings: normalizeSettings(),
     updatedAt: new Date().toISOString(),
   };
@@ -230,6 +231,7 @@ export function readState() {
       ...parsed,
       workspaceRoots: Array.isArray(parsed.workspaceRoots) ? parsed.workspaceRoots : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles : [],
+      sessionTabs: Array.isArray(parsed.sessionTabs) ? parsed.sessionTabs : [],
       settings: normalizeSettings(parsed.settings),
     };
   } catch (err) {
@@ -241,6 +243,29 @@ export function readState() {
     }
     return defaultState();
   }
+}
+
+export function saveSessionTabs(tabs = []) {
+  return withSyncFileLock("state", () => {
+    const state = readState();
+    const cleaned = (Array.isArray(tabs) ? tabs : [])
+      .filter((t) => t && typeof t.resourceUri === "string" && t.resourceUri)
+      .slice(0, MAX_OPEN_TABS_LIMIT)
+      .map((t) => ({
+        resourceUri: t.resourceUri,
+        name: String(t.name || "Untitled"),
+        ext: String(t.ext || ""),
+        blobPath: t.blobPath || null,
+        isText: Boolean(t.isText),
+        pinned: Boolean(t.pinned),
+        lastUsedAt: Number(t.lastUsedAt) || Date.now(),
+      }));
+    return writeState({
+      ...state,
+      sessionTabs: cleaned,
+      updatedAt: new Date().toISOString(),
+    });
+  });
 }
 
 export function updateSettings(partial = {}, options = {}) {
