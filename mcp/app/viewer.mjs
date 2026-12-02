@@ -17,14 +17,16 @@ import {
   formatByteCount,
   formatOverLimitMessage,
   formatResourceReadFailure,
+  isHostOversizeFailure,
   normalizeResourceError,
+  shouldProbeHostLargeFile,
 } from "./resource-error.mjs";
 
 // Attach bundled worker directly on globalThis so PDF.js v4 runs completely offline
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.2";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.3";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -51,8 +53,13 @@ const state = {
   lastServerEpoch: null,
   retiredEpochs: new Set(),
   lastTabRev: 0,
+  hasReceivedToolInput: false,
   activeToolInputUri: null,
   pendingInputAwaitingResult: false,
+  pendingInputLoadGen: 0,
+  pendingToolInputCountByUri: new Map(),
+  activeRetryHandler: null,
+  activeAllowLocalPicker: false,
   hostVerifiedRead: null, // { uri, gen, contentVer } bound strictly to the current host-served readServerResource result!
   userInteractiveOptIn: null, // { uri, gen, contentVer } set ONLY on explicit trusted user click for this exact document!
   file: null, // { name, resourceUri }
@@ -84,6 +91,8 @@ const state = {
   htmlResizeHandler: null,
   sessionBlobKey: null,
   sessionBlobPromise: null,
+  serverBackedBlobKey: null,
+  serverBackedBytes: 0,
   // PPT state
   pptMode: "auto",
   pptBlobKey: null,
@@ -253,25 +262,98 @@ function clearMount() {
   if (els.mount) els.mount.innerHTML = "";
 }
 
-function showError(msg) {
+function isServerRenderedFormat(category, ext) {
+  if (category === "excel") return !isDelimitedExt(ext);
+  if (category === "ppt") return true;
+  if (category === "word") return ext !== ".docx";
+  return false;
+}
+
+function showError(msg, opts = {}) {
   hideLoading();
   clearMount();
   if (!els.mount) return;
+  const errorGen = state.loadGen;
+  const allowPicker =
+    opts?.allowLocalPicker !== undefined ? Boolean(opts.allowLocalPicker) : Boolean(state.activeAllowLocalPicker);
+  const showRetry = opts?.showRetry !== false;
+  const onRetry = typeof opts?.onRetry === "function" ? opts.onRetry : state.activeRetryHandler;
+  const candidate =
+    opts?.confirmCandidate && opts.confirmCandidate.confirmToken
+      ? Object.freeze({
+          confirmToken: String(opts.confirmCandidate.confirmToken),
+          hostResourceUri: String(opts.confirmCandidate.hostResourceUri || ""),
+          displayHint: String(opts.confirmCandidate.displayHint || ""),
+          totalBytes: Number(opts.confirmCandidate.totalBytes || 0),
+          mtimeIso: String(opts.confirmCandidate.mtimeIso || ""),
+          name: String(opts.confirmCandidate.name || ""),
+          ext: String(opts.confirmCandidate.ext || ""),
+        })
+      : null;
   els.mount.innerHTML = `
     <div class="rp-center-card">
-      <div class="rp-card-box">
-        <div class="rp-error-title">预览加载失败</div>
+      <div class="rp-card-box" id="rp-error-card">
+        <div class="rp-error-title">${candidate ? "大文件需确认后渲染" : "预览加载失败"}</div>
         <pre class="rp-error-pre">${escapeHtml(msg)}</pre>
-        <button class="rp-btn active" id="rp-retry-btn">重试</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          ${candidate ? `<button class="rp-btn active" id="rp-confirm-large-btn">确认并直接渲染该工作区文件</button>` : ""}
+          ${allowPicker ? `<button class="rp-btn${candidate ? "" : " active"}" id="rp-pick-local-btn">选择本地文件直接渲染</button>` : ""}
+          ${showRetry ? `<button class="rp-btn${candidate || allowPicker ? "" : " active"}" id="rp-retry-btn">重试</button>` : ""}
+        </div>
+        ${
+          allowPicker
+            ? `<input type="file" id="rp-local-file-input" style="display:none" accept=".xlsx,.xlsm,.xls,.csv,.tsv,.pptx,.ppt,.docx,.doc,.rtf,.html,.htm" />
+               <div style="margin-top:8px;font-size:12px;opacity:0.75;">也可直接将本地文件拖拽到此卡片区域预览（支持最大 50 MiB）</div>`
+            : ""
+        }
       </div>
     </div>
   `;
   document.getElementById("rp-retry-btn")?.addEventListener("click", () => {
-    if (state.file) {
+    if (state.loadGen !== errorGen) return;
+    if (onRetry) {
+      onRetry();
+    } else if (state.file) {
       state.loadedUri = null;
       loadFile(state.file);
     }
   });
+  if (candidate) {
+    document.getElementById("rp-confirm-large-btn")?.addEventListener("click", () => {
+      if (state.loadGen !== errorGen) return;
+      void loadConfirmedLargeFile(candidate);
+    });
+  }
+  if (allowPicker) {
+    const pickerBtn = document.getElementById("rp-pick-local-btn");
+    const pickerInput = document.getElementById("rp-local-file-input");
+    const card = document.getElementById("rp-error-card");
+    pickerBtn?.addEventListener("click", () => {
+      if (state.loadGen !== errorGen) return;
+      pickerInput?.click();
+    });
+    pickerInput?.addEventListener("change", () => {
+      if (state.loadGen !== errorGen) return;
+      const f = pickerInput.files?.[0];
+      if (f) void loadPickedLocalFile(f);
+    });
+    card?.addEventListener("dragover", (e) => {
+      if (state.loadGen !== errorGen) return;
+      e.preventDefault();
+      card.style.outline = "2px dashed var(--color-ring-info, #2563eb)";
+    });
+    card?.addEventListener("dragleave", () => {
+      if (state.loadGen !== errorGen) return;
+      card.style.outline = "";
+    });
+    card?.addEventListener("drop", (e) => {
+      e.preventDefault();
+      card.style.outline = "";
+      if (state.loadGen !== errorGen) return;
+      const f = e.dataTransfer?.files?.[0];
+      if (f) void loadPickedLocalFile(f);
+    });
+  }
 }
 
 async function callTool(name, args) {
@@ -1319,13 +1401,22 @@ function renderHtmlSafeStatic() {
           if (snapBlobPromise) {
             blobKey = await snapBlobPromise;
           } else {
-            // Obtain a fresh server fenceToken before uploading fallback large HTML
-            const inv = await callTool("app_session_tabs", {
+            // Obtain a fresh server fenceToken before uploading fallback large HTML (register first if local-picked://)
+            let inv = await callTool("app_session_tabs", {
               action: "invalidate_blob",
               resourceUri: snapFile.resourceUri,
             });
             applySessionSnapshot(inv, { reconcile: false });
-            const fencedGen = typeof inv?.contentGen === "string" ? inv.contentGen : null;
+            let fencedGen = typeof inv?.contentGen === "string" && inv.contentGen ? inv.contentGen : null;
+            if (!fencedGen) {
+              const reg = await callTool("app_session_tabs", {
+                action: "register",
+                resourceUri: snapFile.resourceUri,
+                name: snapFile.name || "preview.html",
+              });
+              applySessionSnapshot(reg, { reconcile: false });
+              fencedGen = typeof reg?.contentGen === "string" && reg.contentGen ? reg.contentGen : null;
+            }
             blobKey = fencedGen
               ? await cacheTabBlobSafely(snapFile, { text: snapText }, clickGen, clickContentVer, {
                   expectedContentGen: fencedGen,
@@ -1342,7 +1433,7 @@ function renderHtmlSafeStatic() {
         }
         if (!blobKey) {
           throw new Error(
-            `大文件缓存未就绪或超出 12 MiB（${formatByteCount(MAX_MCP_APP_BYTES)} 字节）限制，请直接在侧边栏「File Preview」面板中选择本地文件打开。`
+            `大文件缓存未就绪或超出 50 MiB（${formatByteCount(MAX_MCP_APP_BYTES)} 字节）限制，请直接在侧边栏「File Preview」面板中选择本地文件打开。`
           );
         }
         payload = {
@@ -1625,6 +1716,9 @@ async function fetchChunkedBinary(cacheKey, totalBytes, chunkSize = 524288, myGe
 }
 
 async function ensureServerBlobKeyForLargeFile() {
+  if (state.serverBackedBlobKey) {
+    return state.serverBackedBlobKey;
+  }
   const bytes = getRawBytes();
   if (bytes.length > MAX_MCP_APP_BYTES) {
     throw new Error(formatOverLimitMessage(bytes.length, MAX_MCP_APP_BYTES));
@@ -3047,6 +3141,7 @@ function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = 
       return false;
     }
     state.lastTabRev = res.tabRev;
+    if (els.root) els.root.dataset.lastTabRev = String(state.lastTabRev);
   }
   if (res.settings) {
     state.settings = res.settings;
@@ -3058,8 +3153,9 @@ function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = 
       ensureOptimisticTab(state.file);
     }
     if (reconcile && state.file?.resourceUri) {
+      const isLocalFallbackUri = /^local-(?:confirmed|picked):\/\//i.test(state.file.resourceUri);
       const stillOpen = state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri);
-      if (!stillOpen) {
+      if (!stillOpen && !isLocalFallbackUri) {
         state.loadGen++;
         state.hostVerifiedRead = null;
         state.userInteractiveOptIn = null;
@@ -3211,7 +3307,7 @@ async function cacheTabBlobSafely(
     ? new TextEncoder().encode(item.text)
     : item._bytes || base64ToUint8Array(item.blob);
 
-  // Allow 0-byte text saves ("") to overwrite old cached HTML; skip empty binary blobs or files > MAX_MCP_APP_BYTES (12 MB)
+  // Allow 0-byte text saves ("") to overwrite old cached HTML; skip empty binary blobs or files > MAX_MCP_APP_BYTES (50 MiB)
   if (!bytes || (!isText && bytes.length === 0) || bytes.length > MAX_MCP_APP_BYTES) return null;
 
   const CHUNK_BYTES = 420 * 1024; // ~560 KB base64 -> always well below 1 MiB MCP tool limit
@@ -3221,7 +3317,7 @@ async function cacheTabBlobSafely(
       resourceUri: file.resourceUri,
       isText,
       expectedContentGen,
-      ...(isText ? { text: item.text } : { base64: item.blob }),
+      ...(isText ? { text: item.text } : { base64: item.blob || uint8ArrayToBase64(bytes) }),
     });
     const accepted = applySessionSnapshot(res, { reconcile: false });
     if (!accepted || res?.stale) return null;
@@ -3311,6 +3407,50 @@ async function readResourceWithSessionFallback(file, myGen) {
     hostReadErr = normalizeResourceError(err, "宿主读取失败");
   }
 
+  // Step 2: ONLY when host failure classifies as "oversize" AND reports Antigravity's exact 10 MiB cap,
+  // probe authorized local workspaces for a single-use confirmation candidate (NEVER auto-reads without user click!).
+  let resolveExtra = {};
+  let confirmCandidate = null;
+  const oversizeInfo = shouldProbeHostLargeFile(file, hostReadErr);
+  if (oversizeInfo) {
+    if (oversizeInfo.actualBytes > MAX_MCP_APP_BYTES) {
+      resolveExtra = { overLocalCapBytes: oversizeInfo.actualBytes };
+    } else {
+      try {
+        showLoading(`文件大于 10 MiB，正在查找已授权工作区中的匹配文件...`);
+        const probed = await callTool("app_probe_large_file", {
+          resourceUri: file.resourceUri,
+          name: file.name || "",
+          expectedBytes: oversizeInfo.actualBytes,
+        });
+        if (myGen !== state.loadGen) return null;
+        if (probed?.found && probed.confirmToken) {
+          confirmCandidate = {
+            confirmToken: probed.confirmToken,
+            hostResourceUri: file.resourceUri,
+            displayHint: probed.displayHint || file.name || "",
+            totalBytes: Number(probed.totalBytes || oversizeInfo.actualBytes),
+            mtimeIso: probed.mtimeIso || "",
+            name: file.name || "",
+            ext: probed.ext || state.ext,
+          };
+          resolveExtra = {
+            candidateHint: confirmCandidate.displayHint,
+            candidateBytes: confirmCandidate.totalBytes,
+            candidateMtime: confirmCandidate.mtimeIso,
+          };
+        } else if (probed?.ambiguous) {
+          resolveExtra = { ambiguousCount: Number(probed.matchCount) || 2 };
+        } else if (probed?.scanIncomplete) {
+          resolveExtra = { scanIncomplete: true };
+        }
+      } catch {
+        if (myGen !== state.loadGen) return null;
+        // Fall through cleanly to session cache & structured error display
+      }
+    }
+  }
+
   // Fallback to cached session tab blob (handles host-scoped antigravity-file:// URIs across tab switches);
   // if cache lookup OR chunked fetch fails, ALWAYS surface the real host error instead of losing hostReadErr!
   try {
@@ -3345,13 +3485,229 @@ async function readResourceWithSessionFallback(file, myGen) {
     throw new Error("缓存内容缺失");
   } catch (cacheErr) {
     if (myGen !== state.loadGen) return null;
-    throw new Error(formatResourceReadFailure(file, hostReadErr, cacheErr));
+    const outErr = new Error(formatResourceReadFailure(file, hostReadErr, cacheErr, resolveExtra));
+    outErr._showLocalPicker = isHostOversizeFailure(file, hostReadErr);
+    outErr._confirmCandidate = confirmCandidate;
+    throw outErr;
   }
 }
 
 // =========================================================================
 // Main File Loader (Antigravity `antigravity-file://` via `resources/read`)
 // =========================================================================
+
+async function renderLoadedState(myGen) {
+  if (myGen !== state.loadGen) return;
+  if (state.category === "html") {
+    // Strict fail-closed default: ALWAYS render scriptless Safe Static until explicit per-document user click!
+    state.htmlInteractive = false;
+    state.userInteractiveOptIn = null;
+    renderHtmlSafeStatic();
+  } else if (state.category === "ppt") {
+    await renderPptFlow("auto", myGen);
+  } else if (state.category === "word") {
+    if (state.ext === ".docx") {
+      await renderDocxFast(myGen);
+    } else {
+      await renderWordOfficePdf(myGen);
+    }
+  } else if (state.category === "excel") {
+    await renderExcelFlow(null, 0, state.xlPageSize, myGen);
+  } else {
+    hideLoading();
+    clearMount();
+    const wrap = document.createElement("div");
+    wrap.className = "rp-source-wrap";
+    const ta = document.createElement("textarea");
+    ta.className = "rp-source-editor";
+    ta.readOnly = true;
+    ta.value = state.rawText || decodeUtf8(getRawBytes());
+    wrap.appendChild(ta);
+    els.mount.appendChild(wrap);
+  }
+}
+
+function resetLocalSessionState(name, resourceUri, ext, category) {
+  state.hostVerifiedRead = null;
+  state.userInteractiveOptIn = null;
+  state.activeRetryHandler = null;
+  state.activeAllowLocalPicker = false;
+  if (state.htmlMounted) teardownInteractiveHtml();
+  clearMount();
+  if (els.controls) els.controls.innerHTML = "";
+
+  state.loadedUri = resourceUri;
+  state.file = { name, resourceUri };
+  state.ext = ext;
+  state.category = category;
+  state.htmlInteractive = false;
+  state.htmlStaticMode = "auto";
+  state.pptBlobKey = null;
+  state.pptSlideIdx = 0;
+  state.sessionBlobKey = null;
+  state.sessionBlobPromise = null;
+  state.serverBackedBlobKey = null;
+  state.serverBackedBytes = 0;
+  state.xlCacheKey = null;
+  state.xlSheet = null;
+  state.xlPage = 0;
+  state.xlHasHeader = isDelimitedExt(ext);
+  state.xlSortCol = -1;
+  state.xlSortDir = "none";
+  state.xlDelimiter = "auto";
+  state.xlSearch = "";
+  state.xlCustomWidths.clear();
+  state.csvRawText = null;
+  state.csvParsed = null;
+  state.rawBase64 = "";
+  state.rawBytes = null;
+  state.rawText = "";
+
+  if (els.badge) {
+    els.badge.textContent = isDelimitedExt(ext) ? ext.slice(1).toUpperCase() : badgeLabel(category);
+    els.badge.dataset.cat = category;
+  }
+  if (els.filename) {
+    els.filename.textContent = name;
+    els.filename.title = name;
+  }
+  showNotice("");
+}
+
+async function loadConfirmedLargeFile(candidate) {
+  if (!candidate?.confirmToken) return;
+  const confirmGen = ++state.loadGen;
+  const name = candidate.name || state.file?.name || "large_file";
+  // Independent confirmed session URI so original host antigravity-file:// session cache is NEVER polluted!
+  const confirmedUri = `local-confirmed://${Date.now()}_${Math.random().toString(36).slice(2, 8)}/${encodeURIComponent(name)}`;
+  const ext = candidate.ext || extOf(name);
+  const category = categoryOf(ext);
+  resetLocalSessionState(name, confirmedUri, ext, category);
+  const hostUri = candidate.hostResourceUri || "";
+  state.activeAllowLocalPicker = true;
+  state.activeRetryHandler = hostUri
+    ? () => {
+        state.loadedUri = null;
+        void loadFile({ name, resourceUri: hostUri });
+      }
+    : null;
+
+  try {
+    showLoading(`正在核验并创建大文件快照 ${name}...`);
+    const snap = await callTool("app_confirm_large_file", {
+      confirmToken: candidate.confirmToken,
+      resourceUri: hostUri,
+    });
+    if (confirmGen !== state.loadGen) return;
+    if (!snap?.blobKey) {
+      throw new Error("未能获取大文件快照，请手动选择本地文件渲染。");
+    }
+    state.sessionBlobKey = snap.blobKey;
+    state.serverBackedBlobKey = snap.blobKey;
+    state.serverBackedBytes = Number(snap.totalBytes || candidate.totalBytes || 0);
+    if (!isServerRenderedFormat(category, ext)) {
+      if (!snap.streamKey) throw new Error("缺少大文件分块读取句柄。");
+      showLoading(`正在从不可变快照流式加载 ${name}...`);
+      const full = await fetchChunkedBinary(
+        snap.streamKey,
+        state.serverBackedBytes,
+        snap.chunkSize || 524288,
+        confirmGen
+      );
+      if (confirmGen !== state.loadGen) return;
+      if (!full) throw new Error("大文件流式读取未完成。");
+      state.rawBytes = full;
+      // Preserve rawBytes for CSV/TSV so ensureLocalCsvParsed() runs decodeBytesSmart() (GBK/UTF-16/UTF-8 parity!)
+      if (category === "html" || category === "other") {
+        state.rawText = decodeUtf8(full);
+      }
+    }
+    await renderLoadedState(confirmGen);
+  } catch (err) {
+    if (confirmGen !== state.loadGen) return;
+    showError(err?.message || String(err), {
+      allowLocalPicker: true,
+      showRetry: Boolean(hostUri),
+      onRetry: state.activeRetryHandler,
+    });
+  }
+}
+
+async function loadPickedLocalFile(pickedFile) {
+  if (!pickedFile) return;
+  const pickGen = ++state.loadGen;
+  const name = pickedFile.name || "local_file";
+  // ALWAYS allocate an independent local-picked:// URI so picking file B NEVER overwrites host file A's cache or sameUri check!
+  const resourceUri = `local-picked://${Date.now()}_${Math.random().toString(36).slice(2, 8)}/${encodeURIComponent(name)}`;
+  const ext = extOf(name);
+  const category = categoryOf(ext);
+  resetLocalSessionState(name, resourceUri, ext, category);
+  state.activeAllowLocalPicker = true;
+  state.activeRetryHandler = () => {
+    void loadPickedLocalFile(pickedFile);
+  };
+
+  let isDeterministicLimitError = false;
+  try {
+    if (pickedFile.size > MAX_MCP_APP_BYTES) {
+      isDeterministicLimitError = true;
+      throw new Error(formatOverLimitMessage(pickedFile.size, MAX_MCP_APP_BYTES));
+    }
+    const isTextFormat = category === "html" || isDelimitedExt(ext) || category === "other";
+    if (!isTextFormat && pickedFile.size === 0) {
+      isDeterministicLimitError = true;
+      throw new Error("所选文件为空（0 字节），无法渲染。");
+    }
+    showLoading(`正在读取本地文件 ${name}...`);
+    const ab = await pickedFile.arrayBuffer();
+    if (pickGen !== state.loadGen) return;
+    const bytes = new Uint8Array(ab);
+
+    if (isServerRenderedFormat(category, ext)) {
+      showLoading(`正在上传 ${name} 至本地渲染引擎（约 ${(bytes.length / (1024 * 1024)).toFixed(1)} MiB）...`);
+      await callTool("app_session_tabs", {
+        action: "register",
+        resourceUri,
+        name,
+      });
+      if (pickGen !== state.loadGen) return;
+      const inv = await callTool("app_session_tabs", {
+        action: "invalidate_blob",
+        resourceUri,
+      });
+      if (pickGen !== state.loadGen) return;
+      applySessionSnapshot(inv, { reconcile: false });
+      const fence = typeof inv?.contentGen === "string" && inv.contentGen ? inv.contentGen : null;
+      if (!fence) throw new Error("本地分块缓存初始化失败，请重试。");
+      const blobKey = await cacheTabBlobSafely(
+        { name, resourceUri },
+        { _bytes: bytes },
+        pickGen,
+        state.htmlContentVer,
+        { expectedContentGen: fence }
+      );
+      if (pickGen !== state.loadGen) return;
+      if (!blobKey) throw new Error("大文件分块上传未完成，请重试或改用侧边栏「File Preview」面板。");
+      state.sessionBlobKey = blobKey;
+      state.serverBackedBlobKey = blobKey;
+      state.serverBackedBytes = bytes.length;
+    } else {
+      state.rawBytes = bytes;
+      // Preserve rawBytes for CSV/TSV so ensureLocalCsvParsed() runs decodeBytesSmart() (GBK/UTF-16/UTF-8 parity!)
+      if (category === "html" || category === "other") {
+        state.rawText = decodeUtf8(bytes);
+      }
+    }
+    await renderLoadedState(pickGen);
+  } catch (err) {
+    if (pickGen !== state.loadGen) return;
+    showError(err?.message || String(err), {
+      allowLocalPicker: true,
+      showRetry: !isDeterministicLimitError,
+      onRetry: isDeterministicLimitError ? null : state.activeRetryHandler,
+    });
+  }
+}
 
 async function loadFile(file) {
   if (!file || !file.resourceUri) return;
@@ -3369,51 +3725,9 @@ async function loadFile(file) {
   }
 
   const myGen = ++state.loadGen;
-  state.hostVerifiedRead = null;
-  state.userInteractiveOptIn = null;
-  if (state.htmlMounted) {
-    teardownInteractiveHtml();
-  }
-  clearMount();
-  if (els.controls) els.controls.innerHTML = "";
-
-  state.loadedUri = file.resourceUri;
-  state.file = { name: file.name, resourceUri: file.resourceUri };
-  state.ext = extOf(file.name);
-  state.category = categoryOf(state.ext);
-  // Always start in Safe Static (sandbox="" + DOMPurify); scripts require explicit per-document user click opt-in!
-  state.htmlInteractive = false;
-  state.htmlStaticMode = "auto";
-  state.pptBlobKey = null;
-  state.pptSlideIdx = 0;
-  state.sessionBlobKey = null;
-  state.sessionBlobPromise = null;
-  state.xlCacheKey = null;
-  state.xlSheet = null;
-  state.xlPage = 0;
-  state.xlHasHeader = isDelimitedExt(state.ext);
-  state.xlSortCol = -1;
-  state.xlSortDir = "none";
-  state.xlDelimiter = "auto";
-  state.xlSearch = "";
-  state.xlCustomWidths.clear();
-  state.csvRawText = null;
-  state.csvParsed = null;
-  state.rawBase64 = "";
-  state.rawBytes = null;
-  state.rawText = "";
-
-  if (els.badge) {
-    els.badge.textContent = isDelimitedExt(state.ext)
-      ? state.ext.slice(1).toUpperCase()
-      : badgeLabel(state.category);
-    els.badge.dataset.cat = state.category;
-  }
-  if (els.filename) {
-    els.filename.textContent = file.name || "Untitled";
-    els.filename.title = file.name || "";
-  }
-  showNotice("");
+  const ext = extOf(file.name);
+  const category = categoryOf(ext);
+  resetLocalSessionState(file.name || "Untitled", file.resourceUri, ext, category);
   showLoading(`正在读取 ${file.name || "文件"}...`);
   syncSessionUi();
 
@@ -3435,36 +3749,13 @@ async function loadFile(file) {
       throw new Error("不支持的资源内容格式。");
     }
 
-    if (state.category === "html") {
-      // Strict fail-closed default: ALWAYS render scriptless Safe Static until explicit per-document user click!
-      state.htmlInteractive = false;
-      state.userInteractiveOptIn = null;
-      renderHtmlSafeStatic();
-    } else if (state.category === "ppt") {
-      await renderPptFlow("auto", myGen);
-    } else if (state.category === "word") {
-      if (state.ext === ".docx") {
-        await renderDocxFast(myGen);
-      } else {
-        await renderWordOfficePdf(myGen);
-      }
-    } else if (state.category === "excel") {
-      await renderExcelFlow(null, 0, state.xlPageSize, myGen);
-    } else {
-      hideLoading();
-      clearMount();
-      const wrap = document.createElement("div");
-      wrap.className = "rp-source-wrap";
-      const ta = document.createElement("textarea");
-      ta.className = "rp-source-editor";
-      ta.readOnly = true;
-      ta.value = state.rawText || decodeUtf8(getRawBytes());
-      wrap.appendChild(ta);
-      els.mount.appendChild(wrap);
-    }
+    await renderLoadedState(myGen);
   } catch (err) {
     if (myGen !== state.loadGen) return;
-    showError(err?.message || String(err));
+    showError(err?.message || String(err), {
+      allowLocalPicker: Boolean(err?._showLocalPicker),
+      confirmCandidate: err?._confirmCandidate || null,
+    });
   }
 }
 
@@ -3472,12 +3763,23 @@ async function loadFile(file) {
 // Register MCP App Handlers BEFORE connect()
 // =========================================================================
 
+function setPendingToolResultFlag(pending) {
+  state.pendingInputAwaitingResult = Boolean(pending);
+  if (els.root) {
+    els.root.dataset.pendingResult = state.pendingInputAwaitingResult ? "1" : "0";
+  }
+}
+
 app.ontoolinput = (params) => {
   const file = params?.arguments?.file;
   if (file?.resourceUri) {
+    state.hasReceivedToolInput = true;
+    const prevCount = state.pendingToolInputCountByUri.get(file.resourceUri) || 0;
+    state.pendingToolInputCountByUri.set(file.resourceUri, prevCount + 1);
     state.activeToolInputUri = file.resourceUri;
-    state.pendingInputAwaitingResult = true;
+    setPendingToolResultFlag(true);
     loadFile({ name: file.name, resourceUri: file.resourceUri });
+    state.pendingInputLoadGen = state.loadGen;
   }
 };
 
@@ -3485,23 +3787,45 @@ app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (!sc) return;
   const file = sc.file;
-  // While awaiting the result of a pending ontoolinput, ignore results belonging to earlier superseded URIs
-  // (update session tabs via reconcile: false without clobbering the active preview).
-  // Once no ontoolinput is pending, result-only tool calls are accepted if non-stale (applySessionSnapshot enforces monotonic tabRev).
-  if (state.pendingInputAwaitingResult && file?.resourceUri && file.resourceUri !== state.activeToolInputUri) {
-    applySessionSnapshot(sc, { reconcile: false });
+  const resultUri = typeof file?.resourceUri === "string" && file.resourceUri.trim() ? file.resourceUri : null;
+
+  // Decrement in-flight invocation count ONLY when resultUri positively matches a tracked invocation!
+  let matchedTrackedInvocation = false;
+  let remainingForUri = 0;
+  if (resultUri && state.pendingToolInputCountByUri.has(resultUri)) {
+    matchedTrackedInvocation = true;
+    remainingForUri = Math.max(0, (state.pendingToolInputCountByUri.get(resultUri) || 0) - 1);
+    if (remainingForUri === 0) {
+      state.pendingToolInputCountByUri.delete(resultUri);
+    } else {
+      state.pendingToolInputCountByUri.set(resultUri, remainingForUri);
+    }
+  }
+
+  // Once ontoolinput has been received from the host, ontoolinput is strictly authoritative for which file is loaded:
+  // ontoolresult NEVER reloads or switches the active preview, and a URI-less or unmatched result NEVER clears
+  // pendingResult or triggers reconcile! Pending clears ONLY when a positively matched active-URI result drains count to 0.
+  if (state.hasReceivedToolInput) {
+    const drainedActiveUri = Boolean(
+      resultUri && resultUri === state.activeToolInputUri && matchedTrackedInvocation && remainingForUri === 0
+    );
+    const canReconcile = drainedActiveUri && state.loadGen === state.pendingInputLoadGen;
+    if (drainedActiveUri && state.pendingInputAwaitingResult) {
+      setPendingToolResultFlag(false);
+    }
+    applySessionSnapshot(sc, { reconcile: canReconcile });
     return;
   }
+
+  // Cold-boot fallback ONLY when host dispatched ontoolresult without any prior ontoolinput
   const accepted = applySessionSnapshot(sc, { reconcile: true });
   if (!accepted) return;
-  if (state.pendingInputAwaitingResult && (!file?.resourceUri || file.resourceUri === state.activeToolInputUri)) {
-    state.pendingInputAwaitingResult = false;
-  }
-  if (!file?.resourceUri) return;
-  const stillOpen = !Array.isArray(sc.tabs) || sc.tabs.some((t) => t.resourceUri === file.resourceUri);
+  if (!resultUri) return;
+  const stillOpen = !Array.isArray(sc.tabs) || sc.tabs.some((t) => t.resourceUri === resultUri);
   if (stillOpen) {
-    state.activeToolInputUri = file.resourceUri;
+    state.activeToolInputUri = resultUri;
     loadFile(file);
+    state.pendingInputLoadGen = state.loadGen;
   }
 };
 

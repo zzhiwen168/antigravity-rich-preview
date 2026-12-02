@@ -10,15 +10,19 @@ import {
   mergeWorkspaceRoots,
   normalizeFilePath,
   pruneMcpBlobs,
+  publishTempContentAddressedFile,
   readState,
   saveSessionTabs,
   saveUploadedFile,
+  saveUploadedFileFromFd,
   setActiveFile,
+  snapshotFdToContentAddressedFile,
   updateSettings,
 } from "../sidecars/file_preview/lib/shared-state.mjs";
 import {
   assertReadablePreviewFile,
   isBlockedExecutable,
+  isPathInsideDir,
   isSensitivePath,
   safeRealpath,
 } from "../sidecars/file_preview/lib/path-auth.mjs";
@@ -54,12 +58,34 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.2";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.3";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
+const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_STREAM_READ_BYTES = 80 * 1024 * 1024;
+const MAX_CHUNK_UPLOAD_COUNT = 128;
+const MAX_TOTAL_PENDING_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_PENDING_UPLOADS = 3;
+const HOST_RESOURCE_READ_MIN_LARGE_BYTES = 10 * 1024 * 1024;
 const MAX_INLINE_SLIDE_RAW_BYTES = 600 * 1024; // ~800 KB base64 -> safely below 1 MiB host CallToolResult limit
 const MAX_INLINE_HTML_BYTES = 750 * 1024;
 const MAX_LRU_ITEMS = 24;
+const LARGE_SCAN_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".hg",
+  ".svn",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".cache",
+  "dist",
+  "build",
+  "target",
+  ".next",
+  ".nuxt",
+  "tmp",
+]);
 
 const CLAIMED_EXTENSIONS = [
   ".html",
@@ -347,6 +373,37 @@ const TOOLS = [
     _meta: { ui: { visibility: ["app"] } },
   },
   {
+    name: "app_probe_large_file",
+    title: "Probe Authorized Large Local File Candidate",
+    description:
+      "App-only: non-blockingly probe already-authorized local workspace roots and recent preview history for a uniquely matching claimed-extension candidate (10-50 MiB), returning only a short displayHint and a single-use confirmation token bound to resourceUri without reading file contents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        resourceUri: { type: "string" },
+        name: { type: "string" },
+        expectedBytes: { type: "number" },
+      },
+      required: ["resourceUri", "name", "expectedBytes"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "app_confirm_large_file",
+    title: "Confirm and Snapshot Large Local File",
+    description:
+      "App-only: after explicit user confirmation of a probed workspace candidate, verify the bound resourceUri and exact file identity (O_NOFOLLOW + 64-bit bigint fstatSync(fd) + post-open lstat identity check), stream a bounded immutable content-addressed snapshot (<=50 MiB) from that single descriptor, and return opaque blobKey/streamKey handles.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        confirmToken: { type: "string" },
+        resourceUri: { type: "string" },
+      },
+      required: ["confirmToken", "resourceUri"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
     name: "app_session_tabs",
     title: "Manage Multi-File Session Tabs",
     description:
@@ -390,9 +447,12 @@ const TOOLS = [
 ];
 
 // Bounded LRU in-memory lookup maps for app-only chunked/paged fetches
-const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, ext }
+const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, ext, immutableSnapshot?, expectedSize? }
 const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, slides? }
-const pdfFilesByKey = new Map(); // cacheKey -> filePath (PDF or oversized PNG slide)
+const pdfFilesByKey = new Map(); // cacheKey -> string | { filePath, expectedSize?, maxBytes?, immutableSnapshot? }
+const pendingLargeConfirms = new Map(); // confirmToken -> { realPath, allowedRoots, expectedSize, expectedMtimeMs, expectedIno, expectedDev, ext, baseName, createdAt }
+const MAX_PENDING_CONFIRMS = 16;
+const CONFIRM_TTL_MS = 5 * 60 * 1000;
 // Bounded multi-file session tab registry persisted to state.json (metadata only in RAM; bytes in cache/mcp_blobs)
 const SERVER_EPOCH = crypto.randomBytes(6).toString("hex");
 let globalFenceSeq = 1;
@@ -417,8 +477,10 @@ function persistTabs() {
   tabRev++;
   try {
     saveSessionTabs(sessionTabs);
-  } catch {
-    // ignore disk persist failure
+    return true;
+  } catch (err) {
+    process.stderr.write(`[rich-preview] persistTabs failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return false;
   }
 }
 
@@ -529,20 +591,143 @@ function decodeBoundedBase64(base64, maxBytes = MAX_MCP_INPUT_BYTES) {
 function writeBufferToHashBlob(filename, buf) {
   const rawExt = path.extname(String(filename || "")).toLowerCase();
   const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
-  const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 24);
-  const cacheKey = `${hash}:${ext}`;
+  const fullHash = crypto.createHash("sha256").update(buf).digest("hex");
+  const hash = fullHash.slice(0, 24);
   const { cacheDir } = getDataPaths();
   const blobsDir = path.join(cacheDir, "mcp_blobs");
   fs.mkdirSync(blobsDir, { recursive: true });
-  const filePath = path.join(blobsDir, `${hash}${ext}`);
-  if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, buf);
+  const tmpPath = path.join(blobsDir, `.tmp_buf_${process.pid}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, "wx", 0o600);
+    let off = 0;
+    while (off < buf.length) {
+      off += fs.writeSync(fd, buf, off, buf.length - off);
+    }
+    fs.closeSync(fd);
+    fd = null;
+    const finalPath = publishTempContentAddressedFile(tmpPath, blobsDir, hash, ext, buf.length, fullHash);
     pruneMcpBlobs();
+    const cacheKey = `${hash}:${ext}`;
+    const entry = {
+      filePath: finalPath,
+      filename: path.basename(filename || `file${ext}`),
+      ext,
+      immutableSnapshot: true,
+      expectedSize: buf.length,
+    };
+    lruSet(blobFilesByKey, cacheKey, entry);
+    // Strictly content-addressed render cache only: NEVER mutates sessionTabs.blobPath or fenceToken!
+    return { cacheKey, ...entry };
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
   }
-  const entry = { filePath, filename: path.basename(filename || `file${ext}`), ext };
+}
+
+function finalizeTempBlob(tmpPath, blobsDir, hash, ext, filename, expectedSize, fullHash = null) {
+  const finalPath = publishTempContentAddressedFile(tmpPath, blobsDir, hash, ext, expectedSize, fullHash);
+  pruneMcpBlobs();
+  const cacheKey = `${hash}:${ext}`;
+  const entry = {
+    filePath: finalPath,
+    filename: path.basename(filename || `file${ext}`),
+    ext,
+    immutableSnapshot: true,
+    expectedSize,
+  };
   lruSet(blobFilesByKey, cacheKey, entry);
-  // Strictly content-addressed render cache only: NEVER mutates sessionTabs.blobPath or fenceToken!
-  return { cacheKey, ...entry };
+  return { cacheKey, hash, ...entry };
+}
+
+function writeChunksToHashBlob(filename, chunks, totalExpectedBytes) {
+  const rawExt = path.extname(String(filename || "")).toLowerCase();
+  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
+  const { cacheDir } = getDataPaths();
+  const blobsDir = path.join(cacheDir, "mcp_blobs");
+  fs.mkdirSync(blobsDir, { recursive: true });
+  const tmpPath = path.join(blobsDir, `.tmp_${process.pid}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`);
+  const hasher = crypto.createHash("sha256");
+  let written = 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, "wx", 0o600);
+    for (const chunk of chunks) {
+      if (!chunk || chunk.length === 0) continue;
+      written += chunk.length;
+      if (written > MAX_LARGE_FILE_BYTES) {
+        throw new Error("分块累计体积超过上限。");
+      }
+      hasher.update(chunk);
+      let off = 0;
+      while (off < chunk.length) {
+        off += fs.writeSync(fd, chunk, off, chunk.length - off);
+      }
+    }
+    if (Number.isInteger(totalExpectedBytes) && written !== totalExpectedBytes) {
+      throw new Error("分块写入字节数不一致。");
+    }
+    fs.closeSync(fd);
+    fd = null;
+    const fullHash = hasher.digest("hex");
+    const hash = fullHash.slice(0, 24);
+    return finalizeTempBlob(tmpPath, blobsDir, hash, ext, filename, written, fullHash);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function getSafeReadOnlyOpenFlags() {
+  let flags = fs.constants.O_RDONLY;
+  if (process.platform !== "win32") {
+    if (typeof fs.constants.O_NOFOLLOW === "number") flags |= fs.constants.O_NOFOLLOW;
+    if (typeof fs.constants.O_NONBLOCK === "number") flags |= fs.constants.O_NONBLOCK;
+  }
+  return flags;
+}
+
+function snapshotFdToHashBlob(srcFd, filename, expectedSize, expectedIdentity = null) {
+  const { filePath, hash, ext, totalRead } = snapshotFdToContentAddressedFile(
+    srcFd,
+    filename,
+    expectedSize,
+    expectedIdentity,
+    { maxBytes: MAX_LARGE_FILE_BYTES }
+  );
+  pruneMcpBlobs();
+  const cacheKey = `${hash}:${ext}`;
+  const entry = {
+    filePath,
+    filename: path.basename(filename || `file${ext}`),
+    ext,
+    immutableSnapshot: true,
+    expectedSize: totalRead,
+  };
+  lruSet(blobFilesByKey, cacheKey, entry);
+  return { cacheKey, hash, ...entry };
 }
 
 function ensureHashFile(filename, base64, existingCacheKey, resourceUri = null) {
@@ -554,6 +739,13 @@ function ensureHashFile(filename, base64, existingCacheKey, resourceUri = null) 
   if (existingCacheKey) {
     const found = lruGet(blobFilesByKey, existingCacheKey);
     if (found && fs.existsSync(found.filePath)) {
+      const lst = fs.lstatSync(found.filePath);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_LARGE_FILE_BYTES) {
+        throw new Error("缓存快照文件无效或超过 50 MiB 上限。");
+      }
+      if (Number.isInteger(found.expectedSize) && lst.size !== found.expectedSize) {
+        throw new Error("缓存快照文件大小发生变化，请重新加载。");
+      }
       return { cacheKey: existingCacheKey, ...found };
     }
   }
@@ -573,6 +765,582 @@ function ensureHashFile(filename, base64, existingCacheKey, resourceUri = null) 
     }
   }
   throw new Error("Missing file bytes.");
+}
+
+function isFilesystemRootDir(dirPath) {
+  const resolved = path.resolve(dirPath);
+  return resolved === path.parse(resolved).root;
+}
+
+function formatShortDisplayHint(realPath) {
+  const base = path.basename(realPath);
+  const parent = path.basename(path.dirname(realPath));
+  return parent ? `…/${parent}/${base}` : base;
+}
+
+function pruneExpiredConfirms(now = Date.now()) {
+  for (const [k, v] of pendingLargeConfirms.entries()) {
+    if (now - v.createdAt > CONFIRM_TTL_MS) pendingLargeConfirms.delete(k);
+  }
+}
+
+const HOST_RESOURCE_URI_RE = /^antigravity-file:\/\/[^\s\u0000-\u001f]+$/i;
+
+function copyVerifiedFileToUploads(filePath, filename, { expectedSize = null, maxBytes = MAX_LARGE_FILE_BYTES } = {}) {
+  if (!filePath || typeof filePath !== "string") {
+    throw new Error("指定的内容缓存已过期，请重新尝试打开侧边栏。");
+  }
+  if (isInsideRemoteCacheDir(filePath)) {
+    throw new Error("安全策略拒绝推送 SSH 缓存文件。");
+  }
+  let lst;
+  try {
+    lst = fs.lstatSync(filePath, { bigint: true });
+  } catch {
+    throw new Error("指定的内容缓存已过期，请重新尝试打开侧边栏。");
+  }
+  const maxBig = BigInt(maxBytes);
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBig) {
+    throw new Error("文件类型无效或体积超过 50 MiB 限制，请直接在侧边栏中选择本地文件打开。");
+  }
+  if (expectedSize !== null && lst.size !== BigInt(expectedSize)) {
+    throw new Error("内容快照已变化，请重新加载后再推往侧边栏。");
+  }
+  const openFlags = getSafeReadOnlyOpenFlags();
+  let fd;
+  try {
+    fd = fs.openSync(filePath, openFlags);
+  } catch {
+    throw new Error("无法打开缓存快照文件，请重新加载后再推往侧边栏。");
+  }
+  try {
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.size > maxBig) {
+      throw new Error("文件类型无效或体积超过 50 MiB 限制，请直接在侧边栏中选择本地文件打开。");
+    }
+    if (expectedSize !== null && fst.size !== BigInt(expectedSize)) {
+      throw new Error("内容快照在复制期间发生变化，请重新加载后再推往侧边栏。");
+    }
+    if (fst.dev !== lst.dev || fst.ino !== lst.ino) {
+      throw new Error("内容快照身份在复制期间发生变化，请重新加载后再推往侧边栏。");
+    }
+    // Re-check post-open lstat (closes Windows non-O_NOFOLLOW reparse-point swap gap)
+    let postLst;
+    try {
+      postLst = fs.lstatSync(filePath, { bigint: true });
+    } catch {
+      throw new Error("内容快照路径在复制期间失效，请重新加载后再推往侧边栏。");
+    }
+    if (postLst.isSymbolicLink() || !postLst.isFile() || postLst.dev !== fst.dev || postLst.ino !== fst.ino) {
+      throw new Error("内容快照身份在复制期间被替换，请重新加载后再推往侧边栏。");
+    }
+    return saveUploadedFileFromFd(filename, fd, Number(fst.size), maxBytes, (copiedFd) => {
+      const postFst = fs.fstatSync(copiedFd, { bigint: true });
+      if (
+        !postFst.isFile() ||
+        postFst.size !== fst.size ||
+        postFst.dev !== fst.dev ||
+        postFst.ino !== fst.ino ||
+        postFst.mtimeNs !== fst.mtimeNs ||
+        postFst.ctimeNs !== fst.ctimeNs
+      ) {
+        throw new Error("内容快照在复制到侧边栏期间被原地修改，请重新加载后再试。");
+      }
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function probeAuthorizedLargeLocalFile({ resourceUri, name, expectedBytes, maxVisitedOverride = null }) {
+  const uri = String(resourceUri || "").trim();
+  if (!HOST_RESOURCE_URI_RE.test(uri)) {
+    return { ok: true, found: false, ambiguous: false, scanIncomplete: false, reason: "invalid_uri" };
+  }
+  const baseName = path.basename(String(name || "").trim());
+  if (!baseName || baseName === "." || baseName === "..") {
+    return { ok: true, found: false, ambiguous: false, scanIncomplete: false, reason: "invalid_name" };
+  }
+  const ext = path.extname(baseName).toLowerCase();
+  if (!CLAIMED_EXTENSIONS.includes(ext)) {
+    return { ok: true, found: false, ambiguous: false, scanIncomplete: false, reason: "unsupported_ext" };
+  }
+  if (isBlockedExecutable(baseName) || isSensitivePath(baseName)) {
+    return { ok: true, found: false, ambiguous: false, scanIncomplete: false, reason: "blocked_name" };
+  }
+  const sizeNum = Number(expectedBytes);
+  if (!Number.isSafeInteger(sizeNum) || sizeNum <= HOST_RESOURCE_READ_MIN_LARGE_BYTES || sizeNum > MAX_LARGE_FILE_BYTES) {
+    return { ok: true, found: false, ambiguous: false, scanIncomplete: false, reason: "out_of_range" };
+  }
+  const sizeBig = BigInt(sizeNum);
+  const maxLargeBig = BigInt(MAX_LARGE_FILE_BYTES);
+
+  const st = readState();
+  let scanIncomplete = false;
+  const allowedRootSet = new Map();
+  const addAllowedRoot = (rawDir, { trackRootError = false } = {}) => {
+    // Explicit policy exclusions (empty, remote SSH URI, filesystem root, SSH cache, sensitive dir)
+    if (!rawDir || typeof rawDir !== "string") return null;
+    if (/^ssh:\/\//i.test(rawDir)) return null;
+    const norm = normalizeFilePath(rawDir);
+    if (!norm) {
+      if (trackRootError) scanIncomplete = true;
+      return null;
+    }
+    if (isFilesystemRootDir(norm) || isInsideRemoteCacheDir(norm) || isSensitivePath(norm)) return null;
+    try {
+      const real = safeRealpath(norm);
+      if (!real) {
+        if (trackRootError) scanIncomplete = true;
+        return null;
+      }
+      if (isFilesystemRootDir(real) || isInsideRemoteCacheDir(real) || isSensitivePath(real)) return null;
+      if (!fs.statSync(real).isDirectory()) {
+        if (trackRootError) scanIncomplete = true;
+        return null;
+      }
+      const k = process.platform === "win32" ? real.toLowerCase() : real;
+      if (!allowedRootSet.has(k)) allowedRootSet.set(k, real);
+      return real;
+    } catch (err) {
+      if (trackRootError && err?.code !== "ENOENT") {
+        scanIncomplete = true;
+      }
+      return null;
+    }
+  };
+
+  const scanRoots = [];
+  for (const r of Array.isArray(st.workspaceRoots) ? st.workspaceRoots : []) {
+    const real = addAllowedRoot(r, { trackRootError: true });
+    if (real && !scanRoots.includes(real)) {
+      scanRoots.push(real);
+    }
+  }
+
+  const directCandidates = [];
+  const registerDirectFile = (rawPath) => {
+    if (!rawPath || typeof rawPath !== "string" || /^ssh:\/\//i.test(rawPath)) return;
+    const norm = normalizeFilePath(rawPath);
+    if (!norm || isInsideRemoteCacheDir(norm) || isSensitivePath(norm)) return;
+    addAllowedRoot(path.dirname(norm));
+    directCandidates.push(norm);
+  };
+  if (st.activeFile && !st.activeFileRemote) {
+    registerDirectFile(st.activeFile);
+  }
+  for (const rf of Array.isArray(st.recentFiles) ? st.recentFiles : []) {
+    if (!rf || rf.isRemote || rf.remote || !rf.path) continue;
+    registerDirectFile(rf.path);
+  }
+
+  const allowedRoots = Array.from(allowedRootSet.values());
+  if (allowedRoots.length === 0) {
+    return {
+      ok: true,
+      found: false,
+      ambiguous: false,
+      scanIncomplete,
+      reason: scanIncomplete ? "scan_incomplete" : "no_authorized_roots",
+    };
+  }
+
+  const targetCmp = process.platform === "win32" ? baseName.toLowerCase() : baseName;
+  const matches = new Map(); // canonical realPath key -> { realPath, sizeBig, sizeNum, mtimeNs, ctimeNs, mtimeMs, ino, dev }
+
+  const inspectCandidate = async (candPath, { fromDirectHistory = false } = {}) => {
+    if (matches.size >= 2) return;
+    const candBase = path.basename(candPath);
+    const candCmp = process.platform === "win32" ? candBase.toLowerCase() : candBase;
+    if (candCmp !== targetCmp) return;
+    if (isInsideRemoteCacheDir(candPath) || isSensitivePath(candPath) || isBlockedExecutable(candPath)) return;
+    let lst;
+    try {
+      lst = await fs.promises.lstat(candPath, { bigint: true });
+    } catch (err) {
+      // Narrow ENOENT exception strictly to the initial lstat(parentDir):
+      // once parentDir exists, ANY error during verification/opendir/read/close fails closed as scanIncomplete!
+      if (fromDirectHistory && err?.code === "ENOENT") {
+        const parentDir = path.dirname(candPath);
+        let pLst;
+        try {
+          pLst = await fs.promises.lstat(parentDir, { bigint: true });
+        } catch (parentErr) {
+          if (parentErr?.code !== "ENOENT") {
+            scanIncomplete = true;
+          }
+          return;
+        }
+        if (pLst.isSymbolicLink() || !pLst.isDirectory()) {
+          scanIncomplete = true;
+          return;
+        }
+        try {
+          const pReal = safeRealpath(parentDir);
+          if (!pReal || isInsideRemoteCacheDir(pReal) || isSensitivePath(pReal)) {
+            scanIncomplete = true;
+            return;
+          }
+          const pHandle = await fs.promises.opendir(pReal);
+          try {
+            await pHandle.read();
+          } finally {
+            await pHandle.close();
+          }
+          try {
+            await fs.promises.lstat(candPath, { bigint: true });
+            scanIncomplete = true; // appeared during check -> race
+          } catch (reErr) {
+            if (reErr?.code !== "ENOENT") scanIncomplete = true;
+          }
+        } catch {
+          // Any failure (including ENOENT) AFTER parentDir was confirmed to exist signals a mid-check change!
+          scanIncomplete = true;
+        }
+        return;
+      }
+      scanIncomplete = true;
+      return;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) return;
+    try {
+      const checked = assertReadablePreviewFile(candPath, { allowOutsideRoots: false, allowedRoots });
+      if (isInsideRemoteCacheDir(checked.realPath)) return;
+      const fst = await fs.promises.stat(checked.realPath, { bigint: true });
+      // Compare ALL observed metadata between initial lstat and post-authorization stat BEFORE size filtering:
+      // any observed drift (dev, ino, size, mtimeNs, ctimeNs) fails closed with scanIncomplete = true!
+      if (
+        fst.dev !== lst.dev ||
+        fst.ino !== lst.ino ||
+        fst.size !== lst.size ||
+        fst.mtimeNs !== lst.mtimeNs ||
+        fst.ctimeNs !== lst.ctimeNs
+      ) {
+        scanIncomplete = true;
+        return;
+      }
+      if (!fst.isFile() || fst.size !== sizeBig || fst.size > maxLargeBig) return;
+      const dedupeKey = process.platform === "win32" ? checked.realPath.toLowerCase() : checked.realPath;
+      if (!matches.has(dedupeKey)) {
+        matches.set(dedupeKey, {
+          realPath: checked.realPath,
+          sizeBig: fst.size,
+          sizeNum: Number(fst.size),
+          mtimeNs: fst.mtimeNs,
+          ctimeNs: fst.ctimeNs,
+          mtimeMs: Number(fst.mtimeMs),
+          ino: fst.ino,
+          dev: fst.dev,
+        });
+      }
+    } catch {
+      // Any post-lstat failure (mid-scan race, auth error, stat error) ALWAYS fails closed!
+      scanIncomplete = true;
+    }
+  };
+
+  for (const cand of directCandidates) {
+    await inspectCandidate(cand, { fromDirectHistory: true });
+    if (matches.size >= 2) break;
+  }
+
+  // Non-blocking entry-by-entry BFS using fs.promises.opendir() (O(1) per-dir memory, strictly bounded!)
+  const MAX_DEPTH = 6;
+  const envBudget = Number(process.env.RICH_PREVIEW_MAX_SCAN_ENTRIES || 0);
+  const MAX_VISITED =
+    Number.isInteger(maxVisitedOverride) && maxVisitedOverride > 0
+      ? maxVisitedOverride
+      : Number.isInteger(envBudget) && envBudget > 0 && envBudget <= 8000
+        ? envBudget
+        : 8000;
+  let visited = 0;
+  const seenDirs = new Set();
+  const queue = scanRoots.map((dir) => ({ dir, depth: 0 }));
+  let qHead = 0;
+
+  while (qHead < queue.length && matches.size < 2) {
+    if (visited >= MAX_VISITED) {
+      scanIncomplete = true;
+      break;
+    }
+    const { dir, depth } = queue[qHead++];
+    // Best-effort race mitigation (Node.js fs lacks POSIX openat/fstatat dir-FD-relative syscalls):
+    // record (dev, ino) before opendir() and re-verify before & after enumerating entries, failing closed on detected drift.
+    let dirReal;
+    let dirDev;
+    let dirIno;
+    const verifyDirConsistency = async () => {
+      const dLst = await fs.promises.lstat(dir, { bigint: true });
+      if (dLst.isSymbolicLink() || !dLst.isDirectory() || dLst.dev !== dirDev || dLst.ino !== dirIno) {
+        return false;
+      }
+      const dReal = safeRealpath(dir);
+      if (
+        !dReal ||
+        dReal !== dirReal ||
+        isInsideRemoteCacheDir(dReal) ||
+        isSensitivePath(dReal) ||
+        !allowedRoots.some((root) => isPathInsideDir(dReal, root))
+      ) {
+        return false;
+      }
+      const dRealLst = await fs.promises.lstat(dReal, { bigint: true });
+      return (
+        !dRealLst.isSymbolicLink() &&
+        dRealLst.isDirectory() &&
+        dRealLst.dev === dirDev &&
+        dRealLst.ino === dirIno
+      );
+    };
+    try {
+      const dirLst = await fs.promises.lstat(dir, { bigint: true });
+      if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+        scanIncomplete = true;
+        continue;
+      }
+      dirReal = safeRealpath(dir);
+      if (
+        !dirReal ||
+        isInsideRemoteCacheDir(dirReal) ||
+        isSensitivePath(dirReal) ||
+        !allowedRoots.some((root) => isPathInsideDir(dirReal, root))
+      ) {
+        scanIncomplete = true;
+        continue;
+      }
+      const realDirLst = await fs.promises.lstat(dirReal, { bigint: true });
+      if (realDirLst.isSymbolicLink() || !realDirLst.isDirectory() || realDirLst.dev !== dirLst.dev || realDirLst.ino !== dirLst.ino) {
+        scanIncomplete = true;
+        continue;
+      }
+      dirDev = realDirLst.dev;
+      dirIno = realDirLst.ino;
+    } catch {
+      scanIncomplete = true;
+      continue;
+    }
+    const dirKey = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
+    if (seenDirs.has(dirKey)) continue;
+    seenDirs.add(dirKey);
+
+    let dirHandle;
+    try {
+      dirHandle = await fs.promises.opendir(dirReal);
+    } catch {
+      scanIncomplete = true;
+      continue;
+    }
+    try {
+      // Conservative change detection: verify directory path/identity stayed consistent right after opendir()
+      if (!(await verifyDirConsistency())) {
+        scanIncomplete = true;
+        continue;
+      }
+      while (matches.size < 2) {
+        if (visited >= MAX_VISITED) {
+          // Peek if another unread entry remains in this directory
+          const extraEnt = await dirHandle.read();
+          if (extraEnt) scanIncomplete = true;
+          break;
+        }
+        const ent = await dirHandle.read();
+        if (!ent) break;
+        visited++;
+        const full = path.join(dirReal, ent.name);
+        let isSym = ent.isSymbolicLink();
+        let isDir = ent.isDirectory();
+        let isFile = ent.isFile();
+        if (!isSym && !isDir && !isFile) {
+          // DT_UNKNOWN (e.g. XFS/NFS): classify strictly via lstat before deciding directory vs file
+          try {
+            const unknownLst = await fs.promises.lstat(full, { bigint: true });
+            isSym = unknownLst.isSymbolicLink();
+            isDir = !isSym && unknownLst.isDirectory();
+            isFile = !isSym && unknownLst.isFile();
+          } catch {
+            scanIncomplete = true;
+            continue;
+          }
+        }
+        if (isSym) continue;
+        if (isDir) {
+          if (ent.name.startsWith(".") || LARGE_SCAN_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
+          if (isInsideRemoteCacheDir(full) || isSensitivePath(full)) continue;
+          if (depth >= MAX_DEPTH) {
+            scanIncomplete = true;
+            continue;
+          }
+          queue.push({ dir: full, depth: depth + 1 });
+        } else if (isFile) {
+          await inspectCandidate(full, { fromDirectHistory: false });
+        }
+      }
+      // Conservative change detection: verify directory path/identity stayed consistent after enumerating entries
+      if (!(await verifyDirConsistency())) {
+        scanIncomplete = true;
+      }
+    } catch {
+      scanIncomplete = true;
+    } finally {
+      try {
+        await dirHandle.close();
+      } catch {
+        scanIncomplete = true;
+      }
+    }
+  }
+  if (qHead < queue.length && matches.size < 2) {
+    scanIncomplete = true;
+  }
+
+  if (matches.size >= 2) {
+    return { ok: true, found: false, ambiguous: true, scanIncomplete, matchCount: matches.size, reason: "ambiguous" };
+  }
+  if (matches.size === 0) {
+    return {
+      ok: true,
+      found: false,
+      ambiguous: false,
+      scanIncomplete,
+      reason: scanIncomplete ? "scan_incomplete" : "not_found",
+    };
+  }
+  if (scanIncomplete) {
+    return { ok: true, found: false, ambiguous: false, scanIncomplete: true, reason: "scan_incomplete" };
+  }
+
+  // Unique match confirmed across complete scan: issue a single-use confirmation token bound to resourceUri (DO NOT read file yet!)
+  const match = matches.values().next().value;
+  const now = Date.now();
+  pruneExpiredConfirms(now);
+  while (pendingLargeConfirms.size >= MAX_PENDING_CONFIRMS) {
+    const oldest = pendingLargeConfirms.keys().next().value;
+    if (!oldest) break;
+    pendingLargeConfirms.delete(oldest);
+  }
+  const confirmToken = `cfm_${crypto.randomBytes(16).toString("hex")}`;
+  pendingLargeConfirms.set(confirmToken, {
+    resourceUri: uri,
+    realPath: match.realPath,
+    allowedRoots,
+    expectedSize: match.sizeBig,
+    expectedMtimeNs: match.mtimeNs,
+    expectedCtimeNs: match.ctimeNs,
+    expectedIno: match.ino,
+    expectedDev: match.dev,
+    ext,
+    baseName: path.basename(match.realPath),
+    createdAt: now,
+  });
+
+  const mtimeIso = new Date(match.mtimeMs).toISOString().replace("T", " ").slice(0, 19);
+  return {
+    ok: true,
+    found: true,
+    ambiguous: false,
+    scanIncomplete: false,
+    confirmToken,
+    displayHint: formatShortDisplayHint(match.realPath),
+    totalBytes: match.sizeNum,
+    mtimeIso,
+    ext,
+  };
+}
+
+function confirmAndSnapshotLargeLocalFile(confirmToken, resourceUri) {
+  const token = String(confirmToken || "").trim();
+  const uri = String(resourceUri || "").trim();
+  const now = Date.now();
+  pruneExpiredConfirms(now);
+  const spec = pendingLargeConfirms.get(token);
+  if (!spec) {
+    throw new Error("大文件确认令牌无效或已过期，请点击重试或手动选择本地文件。");
+  }
+  // Single-use token: consume immediately before any verification or open
+  pendingLargeConfirms.delete(token);
+  if (!uri || uri !== spec.resourceUri) {
+    throw new Error("大文件确认令牌与目标资源 URI 不匹配，请重试或手动选择本地文件。");
+  }
+
+  let lst;
+  try {
+    lst = fs.lstatSync(spec.realPath, { bigint: true });
+  } catch {
+    throw new Error("目标大文件已不存在，请重新确认或手动选择本地文件。");
+  }
+  const maxLargeBig = BigInt(MAX_LARGE_FILE_BYTES);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error("目标大文件类型无效（不支持符号链接或非常规文件）。");
+  }
+  if (lst.size !== spec.expectedSize || lst.size > maxLargeBig) {
+    throw new Error("目标大文件体积在确认期间发生变化，请重试。");
+  }
+  if (lst.dev !== spec.expectedDev || lst.ino !== spec.expectedIno) {
+    throw new Error("目标大文件身份在确认期间被替换，已中止读取。");
+  }
+  const checked = assertReadablePreviewFile(spec.realPath, {
+    allowOutsideRoots: false,
+    allowedRoots: spec.allowedRoots,
+  });
+  if (checked.realPath !== spec.realPath || isInsideRemoteCacheDir(checked.realPath)) {
+    throw new Error("目标大文件路径校验失败，请重新确认。");
+  }
+
+  const openFlags = getSafeReadOnlyOpenFlags();
+  let fd;
+  try {
+    fd = fs.openSync(spec.realPath, openFlags);
+  } catch {
+    throw new Error("无法打开目标大文件，请检查权限或手动选择本地文件。");
+  }
+  try {
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.size !== spec.expectedSize || fst.size > maxLargeBig) {
+      throw new Error("目标大文件体积在确认期间发生变化，请重试。");
+    }
+    if (fst.mtimeNs !== spec.expectedMtimeNs || fst.ctimeNs !== spec.expectedCtimeNs) {
+      throw new Error("目标大文件在确认期间已被修改，请重试。");
+    }
+    if (fst.ino !== spec.expectedIno || fst.dev !== spec.expectedDev) {
+      throw new Error("目标大文件身份在确认期间被替换，已中止读取。");
+    }
+    // Post-open lstat verification closes Windows non-O_NOFOLLOW reparse-point swap window
+    let postLst;
+    try {
+      postLst = fs.lstatSync(spec.realPath, { bigint: true });
+    } catch {
+      throw new Error("目标大文件路径在打开后失效，已中止读取。");
+    }
+    if (postLst.isSymbolicLink() || !postLst.isFile() || postLst.dev !== fst.dev || postLst.ino !== fst.ino) {
+      throw new Error("目标大文件身份在打开期间被替换，已中止读取。");
+    }
+    // Stream exact verified bytes from THIS single FD into an immutable content-addressed private snapshot,
+    // and re-verify fstatSync(fd) (size, dev, ino, mtimeNs, ctimeNs) AFTER copy & BEFORE publishing!
+    const snapshot = snapshotFdToHashBlob(fd, spec.baseName, Number(fst.size), {
+      size: fst.size,
+      dev: fst.dev,
+      ino: fst.ino,
+      mtimeNs: fst.mtimeNs,
+      ctimeNs: fst.ctimeNs,
+    });
+    const streamKey = `${snapshot.cacheKey}:stream`;
+    lruSet(pdfFilesByKey, streamKey, {
+      filePath: snapshot.filePath,
+      immutableSnapshot: true,
+      expectedSize: snapshot.expectedSize,
+      maxBytes: MAX_LARGE_FILE_BYTES,
+    });
+    return {
+      ok: true,
+      blobKey: snapshot.cacheKey,
+      streamKey,
+      totalBytes: snapshot.expectedSize,
+      chunkSize: 524288,
+      ext: snapshot.ext,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function sendMessage(msg) {
@@ -1007,35 +1775,79 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "app_get_pdf_chunk") {
-    const pdfPath = lruGet(pdfFilesByKey, args.cacheKey);
-    if (!pdfPath || !fs.existsSync(pdfPath)) {
+    const rawEntry = lruGet(pdfFilesByKey, args.cacheKey);
+    const pdfPath = typeof rawEntry === "string" ? rawEntry : rawEntry?.filePath;
+    const expectedSize =
+      rawEntry && typeof rawEntry === "object" && Number.isInteger(rawEntry.expectedSize)
+        ? rawEntry.expectedSize
+        : null;
+    const maxCap =
+      rawEntry && typeof rawEntry === "object" && Number.isFinite(rawEntry.maxBytes)
+        ? rawEntry.maxBytes
+        : MAX_STREAM_READ_BYTES;
+    if (!pdfPath) {
       return errResult("缓存文件不存在或已过期，请重新加载。");
     }
-    const st = fs.statSync(pdfPath);
     const offset = Number(args.offset ?? 0);
     const reqLenRaw = Number(args.length ?? 524288);
     if (!Number.isInteger(offset) || offset < 0 || !Number.isFinite(reqLenRaw) || reqLenRaw <= 0) {
       return errResult("无效的分块读取参数。");
     }
-    const reqLen = Math.max(1, Math.min(600000, Math.floor(reqLenRaw)));
-    const actualLen = Math.max(0, Math.min(reqLen, st.size - offset));
-    const buf = Buffer.alloc(actualLen);
-    let bytesRead = 0;
-    if (actualLen > 0) {
-      const fd = fs.openSync(pdfPath, "r");
-      try {
-        bytesRead = fs.readSync(fd, buf, 0, actualLen, offset);
-      } finally {
-        fs.closeSync(fd);
-      }
+    let lst;
+    try {
+      lst = fs.lstatSync(pdfPath, { bigint: true });
+    } catch {
+      return errResult("缓存文件不存在或已过期，请重新加载。");
     }
-    return okStructured(`Chunk ${offset}+${bytesRead}`, {
-      ok: true,
-      offset,
-      length: bytesRead,
-      totalBytes: st.size,
-      base64: buf.subarray(0, bytesRead).toString("base64"),
-    });
+    const maxCapBig = BigInt(maxCap);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxCapBig) {
+      return errResult("缓存文件类型无效或体积超过分块读取上限。");
+    }
+    if (expectedSize !== null && lst.size !== BigInt(expectedSize)) {
+      return errResult("缓存快照体积发生变化，请重新加载。");
+    }
+    const openFlags = getSafeReadOnlyOpenFlags();
+    let fd;
+    try {
+      fd = fs.openSync(pdfPath, openFlags);
+    } catch {
+      return errResult("无法打开目标缓存文件，请重新加载。");
+    }
+    try {
+      const fst = fs.fstatSync(fd, { bigint: true });
+      if (!fst.isFile() || fst.size > maxCapBig) {
+        return errResult("缓存文件体积超过分块读取上限。");
+      }
+      if (expectedSize !== null && fst.size !== BigInt(expectedSize)) {
+        return errResult("缓存快照体积在读取期间发生变化，请重新加载。");
+      }
+      if (fst.ino !== lst.ino || fst.dev !== lst.dev) {
+        return errResult("缓存文件身份在读取期间发生变化，请重新加载。");
+      }
+      let postLst;
+      try {
+        postLst = fs.lstatSync(pdfPath, { bigint: true });
+      } catch {
+        return errResult("缓存文件路径在读取期间失效，请重新加载。");
+      }
+      if (postLst.isSymbolicLink() || !postLst.isFile() || postLst.ino !== fst.ino || postLst.dev !== fst.dev) {
+        return errResult("缓存文件身份在读取期间发生变化，请重新加载。");
+      }
+      const totalSize = Number(fst.size);
+      const reqLen = Math.max(1, Math.min(600000, Math.floor(reqLenRaw)));
+      const actualLen = Math.max(0, Math.min(reqLen, totalSize - offset));
+      const buf = Buffer.alloc(actualLen);
+      const bytesRead = actualLen > 0 ? fs.readSync(fd, buf, 0, actualLen, offset) : 0;
+      return okStructured(`Chunk ${offset}+${bytesRead}`, {
+        ok: true,
+        offset,
+        length: bytesRead,
+        totalBytes: totalSize,
+        base64: buf.subarray(0, bytesRead).toString("base64"),
+      });
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   if (name === "app_render_excel_bytes") {
@@ -1062,38 +1874,68 @@ async function handleToolCall(name, args = {}) {
     });
   }
 
+  if (name === "app_probe_large_file") {
+    const probed = await probeAuthorizedLargeLocalFile({
+      resourceUri: args.resourceUri,
+      name: args.name,
+      expectedBytes: args.expectedBytes,
+    });
+    return okStructured(
+      probed.found
+        ? `Found unique authorized candidate ${probed.displayHint} (${probed.totalBytes} bytes); awaiting user confirmation.`
+        : probed.ambiguous
+          ? `Multiple matching local files found (${probed.matchCount}); refusing to auto-match.`
+          : `No confirmed unique authorized local file (${probed.reason || "not_found"}).`,
+      probed
+    );
+  }
+
+  if (name === "app_confirm_large_file") {
+    try {
+      const confirmed = confirmAndSnapshotLargeLocalFile(args.confirmToken, args.resourceUri);
+      return okStructured(
+        `Confirmed and snapshotted local large file (${confirmed.totalBytes} bytes).`,
+        confirmed
+      );
+    } catch (err) {
+      return errResult(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   if (name === "app_open_in_sidecar") {
     const filename = path.basename(String(args.filename || "preview.html"));
     if (isBlockedExecutable(filename) || isSensitivePath(filename)) {
       return errResult("安全策略拒绝向侧边栏推送可执行程序或敏感凭证文件。");
     }
-    let buf = null;
-    if (typeof args.base64 === "string" && args.base64.length > 0) {
-      buf = decodeBoundedBase64(args.base64, MAX_MCP_INPUT_BYTES);
-    } else if (typeof args.blobKey === "string" && args.blobKey) {
-      const found = lruGet(blobFilesByKey, args.blobKey);
-      if (!found || !fs.existsSync(found.filePath)) {
-        return errResult("指定的内容缓存已过期，请重新尝试打开侧边栏。");
-      }
-      const stBlob = fs.statSync(found.filePath);
-      if (stBlob.size > MAX_MCP_INPUT_BYTES) {
-        return errResult("文件体积超过限制，请直接在侧边栏中选择本地文件打开。");
-      }
-      buf = await fs.promises.readFile(found.filePath);
-    } else if (args.resourceUri) {
-      const tab = sessionTabs.find((t) => t.resourceUri === String(args.resourceUri));
-      if (tab?.blobPath && fs.existsSync(tab.blobPath)) {
-        const stBlob = fs.statSync(tab.blobPath);
-        if (stBlob.size > MAX_MCP_INPUT_BYTES) {
-          return errResult("文件体积超过限制，请直接在侧边栏中选择本地文件打开。");
+    let saved = null;
+    try {
+      if (typeof args.base64 === "string" && args.base64.length > 0) {
+        const buf = decodeBoundedBase64(args.base64, MAX_MCP_INPUT_BYTES);
+        saved = saveUploadedFile(filename, buf);
+      } else if (typeof args.blobKey === "string" && args.blobKey) {
+        const found = lruGet(blobFilesByKey, args.blobKey);
+        if (!found?.filePath) {
+          return errResult("指定的内容缓存已过期，请重新尝试打开侧边栏。");
         }
-        buf = await fs.promises.readFile(tab.blobPath);
+        saved = copyVerifiedFileToUploads(found.filePath, filename, {
+          expectedSize: Number.isInteger(found.expectedSize) ? found.expectedSize : null,
+          maxBytes: MAX_LARGE_FILE_BYTES,
+        });
+      } else if (args.resourceUri) {
+        const tab = sessionTabs.find((t) => t.resourceUri === String(args.resourceUri));
+        if (tab?.blobPath) {
+          saved = copyVerifiedFileToUploads(tab.blobPath, filename, {
+            expectedSize: null,
+            maxBytes: MAX_LARGE_FILE_BYTES,
+          });
+        }
       }
+    } catch (err) {
+      return errResult(err instanceof Error ? err.message : String(err));
     }
-    if (!buf) {
+    if (!saved) {
       return errResult("缺少可推送到侧边栏的文件内容。");
     }
-    const saved = saveUploadedFile(filename, buf);
     const st = setActiveFile(saved, { mode: "auto", throwOnError: true });
     return okStructured(`Pushed to Sidecar panel (seq=${st.seq}).`, {
       ok: true,
@@ -1199,7 +2041,7 @@ async function handleToolCall(name, args = {}) {
       if (!tab) return okStructured("Tab closed.", { ok: true, stale: true, complete: false, serverEpoch: SERVER_EPOCH, tabRev, blobKey: null, tabs: serializeSessionTabs() });
       const idx = Number(args.chunkIndex);
       const total = Number(args.totalChunks);
-      if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || total < 1 || total > 32 || idx >= total) {
+      if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || total < 1 || total > MAX_CHUNK_UPLOAD_COUNT || idx >= total) {
         return errResult("无效的分块上传参数。");
       }
       const chunkBuf = decodeBoundedBase64(args.base64, 700 * 1024);
@@ -1229,9 +2071,10 @@ async function handleToolCall(name, args = {}) {
             tabs: serializeSessionTabs(),
           });
         }
-        if (pendingTabUploads.size >= 8) {
+        while (pendingTabUploads.size >= MAX_PENDING_UPLOADS) {
           const oldestKey = pendingTabUploads.keys().next().value;
-          if (oldestKey) pendingTabUploads.delete(oldestKey);
+          if (!oldestKey) break;
+          pendingTabUploads.delete(oldestKey);
         }
         // Advance globally unique fenceToken at chunk-0 acceptance so older streams are fenced out immediately
         tab.fenceToken = nextFenceToken();
@@ -1279,9 +2122,24 @@ async function handleToolCall(name, args = {}) {
         });
       }
 
-      if (up.totalBytes + chunkBuf.length > MAX_MCP_INPUT_BYTES) {
+      if (up.totalBytes + chunkBuf.length > MAX_LARGE_FILE_BYTES) {
         pendingTabUploads.delete(uploadId);
         return errResult("分块累计体积超过上限。");
+      }
+      // Enforce aggregate RAM ceiling across concurrent pending uploads
+      let aggBytes = chunkBuf.length;
+      for (const v of pendingTabUploads.values()) aggBytes += v.totalBytes;
+      if (aggBytes > MAX_TOTAL_PENDING_UPLOAD_BYTES) {
+        for (const [k, v] of pendingTabUploads.entries()) {
+          if (k === uploadId) continue;
+          aggBytes -= v.totalBytes;
+          pendingTabUploads.delete(k);
+          if (aggBytes <= MAX_TOTAL_PENDING_UPLOAD_BYTES) break;
+        }
+        if (aggBytes > MAX_TOTAL_PENDING_UPLOAD_BYTES) {
+          pendingTabUploads.delete(uploadId);
+          return errResult("分块缓存内存队列已满，请稍后重试。");
+        }
       }
       up.received++;
       up.chunks[idx] = chunkBuf;
@@ -1294,8 +2152,9 @@ async function handleToolCall(name, args = {}) {
         if (tab.fenceToken !== up.fenceToken) {
           stale = true;
         } else {
-          const fullBuf = Buffer.concat(up.chunks);
-          const entry = writeBufferToHashBlob(tab.name, fullBuf);
+          // Stream chunks directly to temp file + incremental SHA-256 (avoids 2x peak RAM from Buffer.concat!)
+          const entry = writeChunksToHashBlob(tab.name, up.chunks, up.totalBytes);
+          up.chunks.length = 0;
           tab.blobPath = entry.filePath;
           tab.isText = up.isText;
           tab.fenceToken = nextFenceToken();

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -9,11 +11,16 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  HOST_RESOURCE_READ_LIMIT_BYTES,
   MAX_MCP_APP_BYTES,
+  MAX_MCP_INLINE_BYTES,
   formatByteCount,
   formatOverLimitMessage,
   formatResourceReadFailure,
+  isHostOversizeFailure,
   normalizeResourceError,
+  parseHostOversizeBytes,
+  shouldProbeHostLargeFile,
 } from "../mcp/app/resource-error.mjs";
 import {
   assertReadablePreviewFile,
@@ -21,7 +28,15 @@ import {
   isSensitivePath,
 } from "../sidecars/file_preview/lib/path-auth.mjs";
 import { renderHtmlFile, rewriteHtmlSrcdocHead } from "../sidecars/file_preview/lib/html-renderer.mjs";
-import { withSyncFileLock, withAsyncFileLock } from "../sidecars/file_preview/lib/shared-state.mjs";
+import {
+  getDataPaths,
+  pruneMcpBlobs,
+  publishTempContentAddressedFile,
+  saveUploadedFileFromFd,
+  snapshotFdToContentAddressedFile,
+  withSyncFileLock,
+  withAsyncFileLock,
+} from "../sidecars/file_preview/lib/shared-state.mjs";
 import {
   detectDelimiter,
   parseDelimitedFast,
@@ -352,7 +367,15 @@ process.env.RICH_PREVIEW_DATA_DIR = dataDir;
 
 const pluginJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
 
-console.log(`\nRunning Rich File Preview v${pluginJson.version} regression suite...\n`);
+console.log(`\nRunning Rich File Preview v${pluginJson.version} regression suite...`);
+for (const rel of ["mcp/dist/file-viewer.html", "mcp/dist/server.mjs", "sidecars/file_preview/dist/main.mjs"]) {
+  const fp = path.join(REPO_ROOT, rel);
+  if (fs.existsSync(fp)) {
+    const h = crypto.createHash("sha256").update(fs.readFileSync(fp)).digest("hex");
+    console.log(`  [SHA256] ${rel}: ${h}`);
+  }
+}
+console.log("");
 
 try {
   // 1. Manifest, packaging & static security assertions
@@ -449,7 +472,8 @@ try {
     assert.ok(srcNoComments.includes("injectInteractiveOpaqueShim"), "Opaque storage/history shim missing");
     assert.ok(srcNoComments.includes("formatResourceReadFailure"), "MCP App viewer must preserve and surface real host resource-read errors");
     assert.ok(srcNoComments.includes("normalizeResourceError"), "MCP App viewer must preserve structured host rejection objects");
-    assert.equal(MAX_MCP_APP_BYTES, 12 * 1024 * 1024, "MCP App chunk upload limit must align with 12 MiB server cap");
+    assert.equal(MAX_MCP_INLINE_BYTES, 12 * 1024 * 1024, "MCP App inline base64 limit must stay at 12 MiB");
+    assert.equal(MAX_MCP_APP_BYTES, 50 * 1024 * 1024, "MCP App large-file & chunk upload limit must align with 50 MiB server cap");
     assert.ok(!srcNoComments.includes("ALLOWED_URI_REGEXP"), "MCP App viewer must NOT pass narrow ALLOWED_URI_REGEXP that strips inline SVG geometry attributes");
     assert.ok(srcNoComments.includes('addHook("uponSanitizeAttribute"'), "MCP App viewer must enforce URI/SVG restrictions via uponSanitizeAttribute hook");
     assert.ok(srcNoComments.includes('removeHook("uponSanitizeAttribute"'), "MCP App viewer must remove DOMPurify hook in finally");
@@ -553,6 +577,7 @@ try {
       "Could not read C:\\docs.v2 archive\\payload too large.xlsx",
       "Could not read /reports/size limit.xlsx",
       "Could not read antigravity-file://reports/expired.xlsx",
+      "Could not read antigravity-file://reports/doc.xlsx:expired/child",
       "Could not read antigravity-file://reports/doc.xlsx?ref=report.txt:expired",
       "Could not read https://example.com/doc.xlsx?ref=report.txt:expired",
       "Could not read https://example.com/doc.xlsx#sec.txt:expired",
@@ -587,16 +612,66 @@ try {
       assert.ok(out.includes("宿主文件句柄已失效"), `Expected expired-handle for: ${posExpired}`);
     }
 
+    // 4c. Real Antigravity host 10 MiB error parser & probe gate (structured 404 or non-10MiB limit MUST NOT trigger probe!)
+    const realHostErr = new Error(
+      "MCP error -32603: antigravity-file://650b8a2b-1445-4048-bcf9-24ef4da2dbdd/Submodule_database_benchmark_v2.1_rebuilt_BLUE_REVIEW.xlsx is 11433187 bytes, exceeds limit of 10485760"
+    );
+    assert.deepEqual(
+      parseHostOversizeBytes(realHostErr, "Submodule_database_benchmark_v2.1_rebuilt_BLUE_REVIEW.xlsx"),
+      { actualBytes: 11433187, limitBytes: 10485760 }
+    );
+    assert.deepEqual(
+      shouldProbeHostLargeFile({ name: "Submodule_database_benchmark_v2.1_rebuilt_BLUE_REVIEW.xlsx" }, realHostErr),
+      { actualBytes: 11433187, limitBytes: HOST_RESOURCE_READ_LIMIT_BYTES }
+    );
+    assert.equal(
+      shouldProbeHostLargeFile(
+        f,
+        normalizeResourceError({ status: 404, message: "is 11433187 bytes, exceeds limit of 10485760" })
+      ),
+      null,
+      "Structured 404 carrying oversize text MUST NOT trigger workspace probe"
+    );
+    assert.equal(
+      shouldProbeHostLargeFile(f, new Error("is 11433187 bytes, exceeds limit of 5242880")),
+      null,
+      "Non-10MiB limit MUST NOT trigger workspace probe"
+    );
+    // Exact 10 MiB / 50 MiB / 50 MiB+1 boundary alignment between shouldProbeHostLargeFile and MAX_MCP_APP_BYTES
+    assert.equal(
+      shouldProbeHostLargeFile(f, new Error(`is ${HOST_RESOURCE_READ_LIMIT_BYTES} bytes, exceeds limit of ${HOST_RESOURCE_READ_LIMIT_BYTES}`)),
+      null,
+      "Exact 10 MiB (not > 10 MiB) MUST NOT trigger workspace probe"
+    );
+    assert.deepEqual(
+      shouldProbeHostLargeFile(f, new Error(`is ${MAX_MCP_APP_BYTES} bytes, exceeds limit of ${HOST_RESOURCE_READ_LIMIT_BYTES}`)),
+      { actualBytes: MAX_MCP_APP_BYTES, limitBytes: HOST_RESOURCE_READ_LIMIT_BYTES },
+      "Exact 50 MiB MUST parse cleanly for probe"
+    );
+    assert.deepEqual(
+      shouldProbeHostLargeFile(f, new Error(`is ${MAX_MCP_APP_BYTES + 1} bytes, exceeds limit of ${HOST_RESOURCE_READ_LIMIT_BYTES}`)),
+      { actualBytes: MAX_MCP_APP_BYTES + 1, limitBytes: HOST_RESOURCE_READ_LIMIT_BYTES },
+      "50 MiB + 1 B parses actualBytes so viewer skips probe and shows over-50MiB message"
+    );
+    assert.equal(isHostOversizeFailure({ name: "Submodule_database_benchmark_v2.1_rebuilt_BLUE_REVIEW.xlsx" }, realHostErr), true);
+    assert.equal(
+      parseHostOversizeBytes(
+        new Error("Could not read /reports/11433187 bytes exceeds limit of 10485760.xlsx"),
+        "bench.xlsx"
+      ),
+      null
+    );
+
     // 5. >320 char prefix classifies BEFORE display truncation
     const longOversize = formatResourceReadFailure(f, new Error("X".repeat(350) + " Resource exceeds 10MB limit"), miss);
     assert.ok(longOversize.includes("超出宿主单次读取上限") && longOversize.includes("…"));
 
     // 6. Over-limit message uses MiB + approximate 2-decimal ceiling + fixed en-US literal byte counts (independent of prod helper)
     const overMsg = formatOverLimitMessage(MAX_MCP_APP_BYTES + 1);
-    assert.ok(overMsg.includes("约 12.01 MiB"), `Expected '约 12.01 MiB', got: ${overMsg}`);
-    assert.ok(overMsg.includes("精确 12,582,913 字节"), `Expected literal '精确 12,582,913 字节', got: ${overMsg}`);
-    assert.ok(overMsg.includes("12 MiB（12,582,912 字节）"), `Expected literal '12 MiB（12,582,912 字节）', got: ${overMsg}`);
-    assert.equal(formatByteCount(12582913), "12,582,913");
+    assert.ok(overMsg.includes("约 50.01 MiB"), `Expected '约 50.01 MiB', got: ${overMsg}`);
+    assert.ok(overMsg.includes("精确 52,428,801 字节"), `Expected literal '精确 52,428,801 字节', got: ${overMsg}`);
+    assert.ok(overMsg.includes("50 MiB（52,428,800 字节）"), `Expected literal '50 MiB（52,428,800 字节）', got: ${overMsg}`);
+    assert.equal(formatByteCount(52428801), "52,428,801");
   });
 
   await test("SSH remote parser, path security guards, config parser & remote HTML asset confinement", () => {
@@ -800,11 +875,404 @@ try {
     assert.ok(rendered.blockedAssets >= 2);
   });
 
-  await test("cross-process sync and async file locks acquire and release cleanly", async () => {
+  await test("cross-process sync and async file locks use OS-kernel crash-released mutexes with zero lost updates", async () => {
     const r1 = withSyncFileLock("unit_sync", () => 42);
     assert.equal(r1, 42);
     const r2 = await withAsyncFileLock("unit_async", async () => "ok");
     assert.equal(r2, "ok");
+
+    // Reentrancy & invalid-timeout validation guards
+    assert.throws(
+      () => withSyncFileLock("reentrant_guard", () => withSyncFileLock("reentrant_guard", () => 1)),
+      /Reentrant sync lock acquisition rejected/
+    );
+    assert.throws(() => withSyncFileLock("bad_timeout", () => 1, { timeoutMs: NaN }), RangeError);
+    assert.throws(() => withSyncFileLock("bad_timeout", () => 1, { timeoutMs: 0 }), RangeError);
+    await assert.rejects(() => withAsyncFileLock("bad_timeout", async () => 1, { timeoutMs: -5 }), RangeError);
+
+    const lockDataDir = getDataPaths().dataDir;
+    const sharedStateUrl = new URL("../sidecars/file_preview/lib/shared-state.mjs", import.meta.url).href;
+
+    // 1. Real 2-process live contention test with explicit stdin handshake & pre-registered exit promise (zero timing flake!):
+    // Child holds sync lock until parent signals release via stdin; parent MUST time out on BOTH sync & async,
+    // MUST NOT break live lock, MUST NOT execute callback, and MUST NOT overwrite child's committed state!
+    const stateOutPath = path.join(tmpBase, "lock_contend_out.txt");
+    const childCode = `
+      import fs from "node:fs";
+      import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      withSyncFileLock("contend_two_proc", () => {
+        process.stdout.write("LOCKED\\n");
+        const b = Buffer.alloc(1);
+        try { fs.readSync(0, b, 0, 1, null); } catch {}
+        fs.writeFileSync(${JSON.stringify(stateOutPath)}, "child_committed", "utf8");
+      }, { timeoutMs: 3000 });
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", childCode], {
+      env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const childExited = new Promise((resolve) => child.once("exit", resolve));
+    await new Promise((resolve, reject) => {
+      let out = "";
+      const t = setTimeout(() => reject(new Error("Lock holder child did not acquire lock in time")), 8000);
+      child.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+        if (out.includes("LOCKED")) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+      child.once("exit", (code) => {
+        if (!out.includes("LOCKED")) {
+          clearTimeout(t);
+          reject(new Error(`Lock holder exited early with code ${code}`));
+        }
+      });
+    });
+
+    let parentRan = false;
+    assert.throws(
+      () =>
+        withSyncFileLock(
+          "contend_two_proc",
+          () => {
+            parentRan = true;
+            fs.writeFileSync(stateOutPath, "parent_clobber", "utf8");
+          },
+          { timeoutMs: 150 }
+        ),
+      /Timed out waiting for sync file lock/,
+      "Contended withSyncFileLock MUST throw on timeout and MUST NOT break live holder's lock"
+    );
+    assert.equal(parentRan, false, "Timed-out waiter MUST NOT execute callback");
+
+    // Also verify withAsyncFileLock contends on the EXACT SAME OS-kernel lock as withSyncFileLock!
+    await assert.rejects(
+      () => withAsyncFileLock("contend_two_proc", async () => "bad", { timeoutMs: 120 }),
+      /Timed out waiting for cross-process lock/,
+      "withAsyncFileLock MUST serialize on the exact same OS-kernel lock as withSyncFileLock"
+    );
+
+    // Signal child to commit & release, then await pre-registered exit promise
+    child.stdin.end("G\n");
+    await childExited;
+    assert.equal(
+      fs.readFileSync(stateOutPath, "utf8"),
+      "child_committed",
+      "Child's committed state MUST remain intact without clobbering"
+    );
+
+    // 2. Real OS-kernel SIGKILL crash recovery for BOTH sync AND async holders:
+    const runWorker = (code) =>
+      new Promise((resolve, reject) => {
+        const p = spawn(process.execPath, ["--input-type=module", "-e", code], {
+          env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+          stdio: "pipe",
+        });
+        let err = "";
+        p.stderr.on("data", (d) => (err += d.toString("utf8")));
+        p.once("exit", (codeExit) => (codeExit === 0 ? resolve() : reject(new Error(`Worker exited ${codeExit}: ${err}`))));
+      });
+
+    // 2a. Sync holder killed with SIGKILL -> 2 concurrent waiters recover cleanly (counter 0 -> 1 -> 2)
+    const crashSyncCode = `
+      import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      withSyncFileLock("crash_sigkill_sync", () => {
+        process.stdout.write("HELD\\n");
+        const arr = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.wait(arr, 0, 0, 30000);
+      }, { timeoutMs: 3000 });
+    `;
+    const crashSyncHolder = spawn(process.execPath, ["--input-type=module", "-e", crashSyncCode], {
+      env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const syncCrashExit = new Promise((resolve) => crashSyncHolder.once("exit", (code, signal) => resolve({ code, signal })));
+    await new Promise((resolve, reject) => {
+      let out = "";
+      const t = setTimeout(() => reject(new Error("Sync crash holder did not acquire lock")), 8000);
+      crashSyncHolder.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+        if (out.includes("HELD")) { clearTimeout(t); resolve(); }
+      });
+      crashSyncHolder.once("exit", (code) => {
+        if (!out.includes("HELD")) { clearTimeout(t); reject(new Error(`Sync crash holder exited early: ${code}`)); }
+      });
+    });
+    crashSyncHolder.kill("SIGKILL");
+    const syncExitInfo = await syncCrashExit;
+    assert.ok(
+      syncExitInfo.signal === "SIGKILL" || syncExitInfo.code !== 0,
+      `Expected forced SIGKILL termination of sync holder, got code=${syncExitInfo.code} signal=${syncExitInfo.signal}`
+    );
+
+    const counterPath = path.join(tmpBase, "crash_recover_counter.txt");
+    fs.writeFileSync(counterPath, "0", "utf8");
+    const syncWorkerCode = `
+      import fs from "node:fs";
+      import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      withSyncFileLock("crash_sigkill_sync", () => {
+        const cur = Number(fs.readFileSync(${JSON.stringify(counterPath)}, "utf8").trim());
+        const arr = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.wait(arr, 0, 0, 80);
+        fs.writeFileSync(${JSON.stringify(counterPath)}, String(cur + 1), "utf8");
+      }, { timeoutMs: 4000 });
+    `;
+    await Promise.all([runWorker(syncWorkerCode), runWorker(syncWorkerCode)]);
+    assert.equal(
+      fs.readFileSync(counterPath, "utf8").trim(),
+      "2",
+      "After SIGKILL crash of sync holder, two concurrent waiters MUST immediately recover and serialize (counter=2)"
+    );
+
+    // 2b. Bidirectional: Async holder blocks Sync waiter -> Async holder killed with SIGKILL -> Sync + Async waiters recover (0 -> 1 -> 2)
+    const crashAsyncCode = `
+      import { withAsyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      await withAsyncFileLock("crash_sigkill_async", async () => {
+        process.stdout.write("ASYNC_HELD\\n");
+        await new Promise((r) => setTimeout(r, 30000));
+      }, { timeoutMs: 3000 });
+    `;
+    const crashAsyncHolder = spawn(process.execPath, ["--input-type=module", "-e", crashAsyncCode], {
+      env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const asyncCrashExit = new Promise((resolve) => crashAsyncHolder.once("exit", (code, signal) => resolve({ code, signal })));
+    await new Promise((resolve, reject) => {
+      let out = "";
+      const t = setTimeout(() => reject(new Error("Async crash holder did not acquire lock")), 8000);
+      crashAsyncHolder.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+        if (out.includes("ASYNC_HELD")) { clearTimeout(t); resolve(); }
+      });
+      crashAsyncHolder.once("exit", (code) => {
+        if (!out.includes("ASYNC_HELD")) { clearTimeout(t); reject(new Error(`Async crash holder exited early: ${code}`)); }
+      });
+    });
+    assert.throws(
+      () => withSyncFileLock("crash_sigkill_async", () => "bad", { timeoutMs: 120 }),
+      /Timed out waiting for sync file lock/,
+      "withSyncFileLock MUST block while withAsyncFileLock holds the same OS-kernel lock"
+    );
+    crashAsyncHolder.kill("SIGKILL");
+    const asyncExitInfo = await asyncCrashExit;
+    assert.ok(
+      asyncExitInfo.signal === "SIGKILL" || asyncExitInfo.code !== 0,
+      `Expected forced SIGKILL termination of async holder, got code=${asyncExitInfo.code} signal=${asyncExitInfo.signal}`
+    );
+
+    const asyncCounterPath = path.join(tmpBase, "crash_async_recover_counter.txt");
+    fs.writeFileSync(asyncCounterPath, "0", "utf8");
+    const recoverSyncAfterAsync = `
+      import fs from "node:fs";
+      import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      withSyncFileLock("crash_sigkill_async", () => {
+        const cur = Number(fs.readFileSync(${JSON.stringify(asyncCounterPath)}, "utf8").trim());
+        const arr = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.wait(arr, 0, 0, 60);
+        fs.writeFileSync(${JSON.stringify(asyncCounterPath)}, String(cur + 1), "utf8");
+      }, { timeoutMs: 4000 });
+    `;
+    const recoverAsyncAfterAsync = `
+      import fs from "node:fs";
+      import { withAsyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      await withAsyncFileLock("crash_sigkill_async", async () => {
+        const cur = Number(fs.readFileSync(${JSON.stringify(asyncCounterPath)}, "utf8").trim());
+        await new Promise((r) => setTimeout(r, 60));
+        fs.writeFileSync(${JSON.stringify(asyncCounterPath)}, String(cur + 1), "utf8");
+      }, { timeoutMs: 4000 });
+    `;
+    await Promise.all([runWorker(recoverSyncAfterAsync), runWorker(recoverAsyncAfterAsync)]);
+    assert.equal(
+      fs.readFileSync(asyncCounterPath, "utf8").trim(),
+      "2",
+      "After SIGKILL crash of async holder, mixed sync+async waiters MUST recover and serialize (counter=2)"
+    );
+
+    // 3. Mixed 2-sync + 2-async 4-process rapid release/reacquire stress test: 4 x 5 = exact 20!
+    const stressPath = path.join(tmpBase, "rapid_handoff_counter.txt");
+    fs.writeFileSync(stressPath, "0", "utf8");
+    const stressSyncCode = `
+      import fs from "node:fs";
+      import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      for (let i = 0; i < 5; i++) {
+        withSyncFileLock("rapid_handoff_mixed", () => {
+          const cur = Number(fs.readFileSync(${JSON.stringify(stressPath)}, "utf8").trim());
+          const arr = new Int32Array(new SharedArrayBuffer(4));
+          Atomics.wait(arr, 0, 0, 12);
+          fs.writeFileSync(${JSON.stringify(stressPath)}, String(cur + 1), "utf8");
+        }, { timeoutMs: 12000 });
+      }
+    `;
+    const stressAsyncCode = `
+      import fs from "node:fs";
+      import { withAsyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      for (let i = 0; i < 5; i++) {
+        await withAsyncFileLock("rapid_handoff_mixed", async () => {
+          const cur = Number(fs.readFileSync(${JSON.stringify(stressPath)}, "utf8").trim());
+          await new Promise((r) => setTimeout(r, 12));
+          fs.writeFileSync(${JSON.stringify(stressPath)}, String(cur + 1), "utf8");
+        }, { timeoutMs: 12000 });
+      }
+    `;
+    await Promise.all([
+      runWorker(stressSyncCode),
+      runWorker(stressSyncCode),
+      runWorker(stressAsyncCode),
+      runWorker(stressAsyncCode),
+    ]);
+    assert.equal(
+      fs.readFileSync(stressPath, "utf8").trim(),
+      "20",
+      "2 sync + 2 async concurrent processes x 5 rapid handoffs MUST produce exact counter=20 (zero lost updates)"
+    );
+
+    // 4. Nested outer lock A + inner lock B TIMEOUT regression + stray peer socket drain test:
+    // Child holds nested_inner_b -> Parent holds nested_outer_a -> inner B times out -> while STILL inside outer A,
+    // verify ANOTHER process attempting nested_outer_a STILL times out (outer A was NEVER dropped!)!
+    const innerHolderCode = `
+      import fs from "node:fs";
+      import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+      withSyncFileLock("nested_inner_b", () => {
+        process.stdout.write("INNER_HELD\\n");
+        const b = Buffer.alloc(1);
+        try { fs.readSync(0, b, 0, 1, null); } catch {}
+      }, { timeoutMs: 3000 });
+    `;
+    const innerHolder = spawn(process.execPath, ["--input-type=module", "-e", innerHolderCode], {
+      env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const innerHolderExited = new Promise((resolve) => innerHolder.once("exit", resolve));
+    await new Promise((resolve, reject) => {
+      let out = "";
+      const t = setTimeout(() => reject(new Error("Inner lock holder did not acquire nested_inner_b")), 8000);
+      innerHolder.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+        if (out.includes("INNER_HELD")) { clearTimeout(t); resolve(); }
+      });
+      innerHolder.once("exit", (code) => {
+        if (!out.includes("INNER_HELD")) { clearTimeout(t); reject(new Error(`Inner holder exited early: ${code}`)); }
+      });
+    });
+    try {
+      const outerProbeCode = `
+        import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+        try {
+          withSyncFileLock("nested_outer_a", () => { process.exit(2); }, { timeoutMs: 120 });
+        } catch (err) {
+          if (/Timed out waiting for sync file lock/.test(String(err))) process.exit(0);
+          process.exit(3);
+        }
+      `;
+      let innerTimedOut = false;
+      withSyncFileLock("nested_outer_a", () => {
+        assert.throws(
+          () => withSyncFileLock("nested_inner_b", () => "bad", { timeoutMs: 120 }),
+          /Timed out waiting for sync file lock/,
+          "Inner nested_inner_b MUST time out while held by child"
+        );
+        innerTimedOut = true;
+        // Synchronously probe nested_outer_a from a separate OS process while we STILL hold outer A!
+        const probeRes = spawnSync(process.execPath, ["--input-type=module", "-e", outerProbeCode], {
+          env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+          timeout: 8000,
+        });
+        assert.equal(probeRes.status, 0, "External process MUST remain excluded from nested_outer_a after inner B timeout");
+      }, { timeoutMs: 2000 });
+      assert.equal(innerTimedOut, true);
+    } finally {
+      innerHolder.stdin.end("G\n");
+      await innerHolderExited;
+    }
+
+    // 4b. Deterministic stray peer socket connection test:
+    // Child holds stray_peer_lock via stdin handshake -> parent actively connects to the live OS pipe/socket,
+    // observes connect + proactive server-side destroy/close BEFORE release is even signaled -> then signals release
+    // and confirms prompt completion (<500ms)!
+    if (process.platform === "win32" || process.platform === "linux") {
+      const peerScopeHash = crypto
+        .createHash("sha256")
+        .update(`${path.resolve(getDataPaths().locksDir).toLowerCase()}|stray_peer_lock`)
+        .digest("hex")
+        .slice(0, 32);
+      const peerSockTarget =
+        process.platform === "win32"
+          ? `\\\\.\\pipe\\antigravity-rich-preview-${peerScopeHash}`
+          : `\0antigravity-rich-preview-${peerScopeHash}`;
+      const peerHolderCode = `
+        import fs from "node:fs";
+        import { withSyncFileLock } from ${JSON.stringify(sharedStateUrl)};
+        withSyncFileLock("stray_peer_lock", () => {
+          process.stdout.write("PEER_LOCK_HELD\\n");
+          const b = Buffer.alloc(1);
+          try { fs.readSync(0, b, 0, 1, null); } catch {}
+        }, { timeoutMs: 3000 });
+        process.stdout.write("PEER_LOCK_RELEASED\\n");
+      `;
+      const peerHolder = spawn(process.execPath, ["--input-type=module", "-e", peerHolderCode], {
+        env: { ...process.env, RICH_PREVIEW_DATA_DIR: lockDataDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const peerHolderExited = new Promise((resolve) => peerHolder.once("exit", (code) => resolve(code)));
+      let holderOut = "";
+      let resolveHeld;
+      let resolveReleased;
+      const heldP = new Promise((r) => (resolveHeld = r));
+      const releasedP = new Promise((r) => (resolveReleased = r));
+      peerHolder.stdout.on("data", (d) => {
+        holderOut += d.toString("utf8");
+        if (holderOut.includes("PEER_LOCK_HELD")) resolveHeld();
+        if (holderOut.includes("PEER_LOCK_RELEASED")) resolveReleased();
+      });
+      try {
+        await Promise.race([
+          heldP,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("Peer lock holder did not acquire lock")), 8000)),
+        ]);
+        // Actively connect to the live kernel pipe/socket while holder still holds the lock, WITHOUT client self-close!
+        const peerResult = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error("Stray peer was not proactively closed by lock server")), 4000);
+          let connected = false;
+          const sock = net.connect(peerSockTarget, () => {
+            connected = true;
+          });
+          sock.on("error", () => {
+            // ECONNRESET after server destroys socket is expected
+          });
+          sock.once("close", () => {
+            clearTimeout(t);
+            resolve({ connected });
+          });
+        });
+        assert.equal(peerResult.connected, true, "Stray peer MUST establish real connection to live lock socket before release");
+        const tRel = Date.now();
+        peerHolder.stdin.end("G\n");
+        await Promise.race([
+          releasedP,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("Lock release stalled after stray peer")), 4000)),
+        ]);
+        assert.ok(Date.now() - tRel < 1000, "Release MUST complete promptly after stray peer connection");
+        assert.equal(await peerHolderExited, 0);
+      } finally {
+        try { peerHolder.stdin.end(); } catch {}
+        try { peerHolder.kill("SIGKILL"); } catch {}
+      }
+    }
+
+    // 5. Reacquisition succeeds cleanly and zero reclaim/tmp markers exist on ALL platforms
+    // (on darwin, flock intentionally keeps the stable .lock inode file; on win32/linux, zero lockfiles exist!)
+    assert.equal(withSyncFileLock("crash_sigkill_sync", () => "reacquired"), "reacquired");
+    const badMarkers = fs
+      .readdirSync(getDataPaths().locksDir)
+      .filter((f) => f.includes("reclaim") || f.startsWith(".tmp_lock_"));
+    assert.deepEqual(badMarkers, [], "OS-kernel locks MUST NEVER create reclaim or tmp lock markers");
+    if (process.platform === "win32" || process.platform === "linux") {
+      const socketLeftovers = fs
+        .readdirSync(getDataPaths().locksDir)
+        .filter((f) => f.includes("contend_two_proc") || f.includes("crash_sigkill_") || f.includes("rapid_handoff_"));
+      assert.deepEqual(socketLeftovers, [], "Windows/Linux kernel socket locks MUST leave zero lockfiles on disk");
+    }
   });
 
   await test("csv-fast auto-detects delimiters, parses 20k rows rapidly, and supports global search + numeric sort", () => {
@@ -1954,7 +2422,7 @@ try {
       });
     });
 
-    await test("MCP app_session_tabs supports exact 12 MiB chunked write+readback round-trip and rejects 12 MiB + 1 byte", async () => {
+    await test("MCP app_session_tabs supports 12 MiB chunked write+readback round-trip and enforces 50 MiB chunk upload cap", async () => {
       const MAX_BYTES = 12 * 1024 * 1024;
       const CHUNK_BYTES = 420 * 1024; // Exact client chunk size in viewer.mjs (30 chunks for 12 MiB)
       const exactBuf = Buffer.allocUnsafe(MAX_BYTES);
@@ -2027,44 +2495,876 @@ try {
       assert.equal(offset, MAX_BYTES);
       assert.equal(Buffer.compare(readBack, exactBuf), 0, "12 MiB readback bytes must match uploaded bytes bit-for-bit");
 
-      // Now verify 12 MiB + 1 byte is rejected by real MCP server!
-      const overBuf = Buffer.alloc(MAX_BYTES + 1, 0x5a);
-      const uriOver = "antigravity-file://over12mib.xlsx";
-      const regOver = await mcp.rpc("tools/call", {
+      // Verify EXACT 50 MiB (100 x 512 KiB chunks) succeeds via streaming writeChunksToHashBlob,
+      // AND 50 MiB + 1 byte is rejected!
+      const MAX_CHUNK_CAP = 50 * 1024 * 1024;
+      const CHUNK_512K = 512 * 1024; // 100 chunks = exact 50 MiB (52,428,800 bytes)
+      const chunk512B64 = Buffer.alloc(CHUNK_512K, 0x5a).toString("base64");
+      const uri50 = "antigravity-file://exact50mib.xlsx";
+      const reg50 = await mcp.rpc("tools/call", {
         name: "app_session_tabs",
-        arguments: { action: "register", resourceUri: uriOver, name: "over12mib.xlsx" },
+        arguments: { action: "register", resourceUri: uri50, name: "exact50mib.xlsx" },
       });
-      const fenceOver = regOver.result.structuredContent.contentGen;
-      const overChunks = Math.ceil(overBuf.length / CHUNK_BYTES);
-      assert.equal(overChunks, 30);
-      let rejectedOnLast = false;
-      for (let i = 0; i < overChunks; i++) {
-        const slice = overBuf.subarray(i * CHUNK_BYTES, Math.min(overBuf.length, (i + 1) * CHUNK_BYTES));
+      const fence50 = reg50.result.structuredContent.contentGen;
+      let res50Final = null;
+      for (let i = 0; i < 100; i++) {
         const res = await mcp.rpc("tools/call", {
           name: "app_session_tabs",
           arguments: {
             action: "attach_chunk",
-            uploadId: "up_over_12mib",
+            uploadId: "up_exact_50mib",
+            resourceUri: uri50,
+            ...(i === 0 ? { expectedContentGen: fence50 } : {}),
+            isText: false,
+            chunkIndex: i,
+            totalChunks: 100,
+            base64: chunk512B64,
+          },
+        });
+        assert.ok(!res.result.isError, `Exact 50 MiB chunk ${i}/100 should succeed`);
+        res50Final = res.result.structuredContent;
+      }
+      assert.equal(res50Final.complete, true, "Exact 50 MiB upload must complete cleanly");
+      assert.ok(typeof res50Final.blobKey === "string" && res50Final.blobKey.length > 0);
+      const got50 = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: uri50 },
+      });
+      assert.equal(got50.result.structuredContent.totalBytes, MAX_CHUNK_CAP);
+
+      // Now verify 50 MiB + 1 byte is rejected!
+      const uriOver = "antigravity-file://over50mib.xlsx";
+      const regOver = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: uriOver, name: "over50mib.xlsx" },
+      });
+      const fenceOver = regOver.result.structuredContent.contentGen;
+      let rejectedOverCap = false;
+      for (let i = 0; i < 101; i++) {
+        const res = await mcp.rpc("tools/call", {
+          name: "app_session_tabs",
+          arguments: {
+            action: "attach_chunk",
+            uploadId: "up_over_50mib",
             resourceUri: uriOver,
             ...(i === 0 ? { expectedContentGen: fenceOver } : {}),
             isText: false,
             chunkIndex: i,
-            totalChunks: overChunks,
-            base64: slice.toString("base64"),
+            totalChunks: 101,
+            base64: i < 100 ? chunk512B64 : Buffer.from([0x01]).toString("base64"),
           },
         });
-        if (i < overChunks - 1) {
+        if (i < 100) {
           assert.ok(!res.result.isError, `Pre-limit chunk ${i} should succeed`);
         } else {
-          assert.equal(res.result.isError, true, "12 MiB + 1 byte final chunk MUST be rejected");
-          assert.ok(
-            res.result.content[0].text.includes("超过上限"),
-            `Expected limit error, got: ${res.result.content[0].text}`
-          );
-          rejectedOnLast = true;
+          assert.equal(res.result.isError, true, "50 MiB + 1 byte chunk MUST be rejected");
+          assert.ok(res.result.content[0].text.includes("超过上限"));
+          rejectedOverCap = true;
         }
       }
-      assert.equal(rejectedOnLast, true);
+      assert.equal(rejectedOverCap, true);
+    });
+
+    await test("MCP app_probe_large_file + app_confirm_large_file enforces explicit confirmation, immutable FD snapshots, TOCTOU rejection, ambiguity & scan budget", async () => {
+      const wsDir = path.join(tmpBase, "large_ws");
+      const outsideDir = path.join(tmpBase, "outside_unregistered");
+      fs.mkdirSync(path.join(wsDir, "sub_a"), { recursive: true });
+      fs.mkdirSync(path.join(wsDir, "sub_b"), { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+
+      const header = "gene,zone,score\n";
+      const row = "MYH7,Zone10,0.987654321\n";
+      const targetBytes = 10.5 * 1024 * 1024;
+      const repeats = Math.ceil((targetBytes - header.length) / row.length);
+      const csvBuf = Buffer.from(header + row.repeat(repeats), "utf8");
+      const exactLen = csvBuf.length;
+      assert.ok(exactLen > 10 * 1024 * 1024 && exactLen < 50 * 1024 * 1024);
+
+      const bigInWs = path.join(wsDir, "sub_a", "big_bench.csv");
+      fs.writeFileSync(bigInWs, csvBuf);
+      const bigOutside = path.join(outsideDir, "outside_only.csv");
+      fs.writeFileSync(bigOutside, csvBuf);
+
+      const listed = await mcp.rpc("tools/call", {
+        name: "list_previewable_files",
+        arguments: { root: wsDir },
+      });
+      assert.ok(!listed.result.isError);
+
+      // 1. Invalid resourceUri MUST be rejected cleanly
+      const pBadUri = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: "file:///C:/evil.csv", name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      assert.equal(pBadUri.result.structuredContent.found, false);
+      assert.equal(pBadUri.result.structuredContent.reason, "invalid_uri");
+
+      // 2. Probe returns ONLY a single-use confirmToken & short displayHint (NO blobKey/streamKey, NO full disk path!)
+      const hostUri = "antigravity-file://x/big_bench.csv";
+      const pOk = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      assert.ok(!pOk.result.isError);
+      const scP = pOk.result.structuredContent;
+      assert.equal(scP.found, true);
+      assert.equal(scP.ambiguous, false);
+      assert.equal(scP.scanIncomplete, false);
+      assert.ok(typeof scP.confirmToken === "string" && scP.confirmToken.startsWith("cfm_"));
+      assert.equal(scP.blobKey, undefined, "Probe MUST NOT grant readable blobKey before user confirmation");
+      assert.ok(!JSON.stringify(scP).includes(wsDir), "Probe MUST NOT disclose full disk path");
+
+      // 2b. Confirm with wrong resourceUri MUST reject AND consume single-use token!
+      const pWrongUri = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      const cWrongUri = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: {
+          confirmToken: pWrongUri.result.structuredContent.confirmToken,
+          resourceUri: "antigravity-file://different/big_bench.csv",
+        },
+      });
+      assert.equal(cWrongUri.result.isError, true, "Confirm MUST reject mismatched resourceUri");
+      const cWrongUriReplay = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: {
+          confirmToken: pWrongUri.result.structuredContent.confirmToken,
+          resourceUri: hostUri,
+        },
+      });
+      assert.equal(cWrongUriReplay.result.isError, true, "Token MUST remain consumed after resourceUri mismatch");
+
+      // 3. Confirm snapshots from single verified FD into immutable private blobKey & consumes token (single-use!)
+      const cOk = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: { confirmToken: scP.confirmToken, resourceUri: hostUri },
+      });
+      assert.ok(!cOk.result.isError);
+      const scC = cOk.result.structuredContent;
+      assert.equal(scC.totalBytes, exactLen);
+      assert.ok(scC.blobKey && scC.streamKey);
+      // Reusing same confirmToken MUST fail!
+      const cReuse = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: { confirmToken: scP.confirmToken, resourceUri: hostUri },
+      });
+      assert.equal(cReuse.result.isError, true, "Single-use confirmToken MUST be rejected on replay");
+
+      // 3b. Real Sidecar E2E handoff: app_open_in_sidecar streams snapshot into uploadsDir (NOT mcp_blobs!) & real Sidecar /api/preview returns 200 OK!
+      const pushRes = await mcp.rpc("tools/call", {
+        name: "app_open_in_sidecar",
+        arguments: { filename: "big_bench.csv", blobKey: scC.blobKey },
+      });
+      assert.ok(!pushRes.result.isError, `app_open_in_sidecar failed: ${pushRes.result.content?.[0]?.text}`);
+      const pushedPath = pushRes.result.structuredContent.path;
+      const expectedUploadsDir = path.resolve(dataDir, "uploads");
+      assert.ok(
+        path.resolve(pushedPath).toLowerCase().startsWith(expectedUploadsDir.toLowerCase()),
+        `app_open_in_sidecar MUST write to uploadsDir, got ${pushedPath}`
+      );
+      assert.ok(!pushedPath.includes("mcp_blobs"), "app_open_in_sidecar MUST NEVER expose mcp_blobs path");
+      assert.equal(fs.statSync(pushedPath).size, exactLen);
+
+      const liveSidecar = await startSidecarStandalone({ RICH_PREVIEW_DATA_DIR: dataDir });
+      try {
+        const scHeaders = {
+          "Content-Type": "application/json",
+          "X-Rich-Preview-Token": liveSidecar.token,
+        };
+        const stRes = await httpRequest(liveSidecar.port, {
+          method: "GET",
+          reqPath: "/api/state",
+          headers: scHeaders,
+        });
+        assert.equal(stRes.status, 200);
+        assert.equal(path.resolve(stRes.json.activeFile).toLowerCase(), path.resolve(pushedPath).toLowerCase());
+
+        const pvRes = await httpRequest(liveSidecar.port, {
+          method: "POST",
+          reqPath: "/api/preview",
+          headers: scHeaders,
+          body: { path: pushedPath, page: 0, pageSize: 5, hasHeader: true },
+        });
+        assert.equal(pvRes.status, 200, `Sidecar /api/preview failed with ${pvRes.status}: ${pvRes.text}`);
+        assert.equal(pvRes.json.ok, true);
+        assert.equal(pvRes.json.data.rows[0].cells[0].w, "MYH7");
+      } finally {
+        liveSidecar.close();
+      }
+
+      // 4. Post-confirm TOCTOU test: mutate/replace original file on disk AFTER confirm -> snapshot stays 100% immutable!
+      const ch0Before = await mcp.rpc("tools/call", {
+        name: "app_get_pdf_chunk",
+        arguments: { cacheKey: scC.streamKey, offset: 0, length: 64 },
+      });
+      assert.ok(Buffer.from(ch0Before.result.structuredContent.base64, "base64").toString("utf8").startsWith("gene,zone,score"));
+
+      const mutatedBuf = Buffer.from("EVIL,ZONE,0.000000000000\n".repeat(Math.ceil(exactLen / 25)).slice(0, exactLen), "utf8");
+      fs.writeFileSync(bigInWs, mutatedBuf);
+
+      // Both next chunk read AND spreadsheet render MUST still read the immutable original snapshot (MYH7, NOT EVIL)!
+      const ch1After = await mcp.rpc("tools/call", {
+        name: "app_get_pdf_chunk",
+        arguments: { cacheKey: scC.streamKey, offset: 0, length: 64 },
+      });
+      assert.ok(Buffer.from(ch1After.result.structuredContent.base64, "base64").toString("utf8").startsWith("gene,zone,score"));
+      const rendered = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "big_bench.csv", cacheKey: scC.blobKey, page: 0, pageSize: 5, hasHeader: true },
+      });
+      assert.ok(!rendered.result.isError);
+      assert.equal(rendered.result.structuredContent.rows[0].cells[0].w, "MYH7");
+
+      // 5. Pre-confirm TOCTOU test A (in-place mtime change) & B (identical-size rename-over new NTFS/POSIX inode!)
+      fs.writeFileSync(bigInWs, csvBuf);
+      const origStat = fs.statSync(bigInWs);
+      const p2 = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      assert.equal(p2.result.structuredContent.found, true);
+      await new Promise((r) => setTimeout(r, 25));
+      fs.writeFileSync(bigInWs, mutatedBuf);
+      const cMutated = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: { confirmToken: p2.result.structuredContent.confirmToken, resourceUri: hostUri },
+      });
+      assert.equal(cMutated.result.isError, true, "Confirm MUST reject if file modified between probe and confirm");
+
+      // Test B: identical size AND identical mtime via utimesSync, but brand-new inode via renameSync!
+      fs.writeFileSync(bigInWs, csvBuf);
+      const origTimes = fs.statSync(bigInWs);
+      const pIno = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      assert.equal(pIno.result.structuredContent.found, true);
+      const swapTmp = path.join(wsDir, "sub_a", "_swap_same_size.tmp");
+      fs.writeFileSync(swapTmp, mutatedBuf);
+      fs.utimesSync(swapTmp, origTimes.atime, origTimes.mtime);
+      fs.renameSync(swapTmp, bigInWs);
+      const cInoSwap = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: { confirmToken: pIno.result.structuredContent.confirmToken, resourceUri: hostUri },
+      });
+      assert.equal(cInoSwap.result.isError, true, "Confirm MUST reject same-size same-mtime file replaced with new (dev, ino)");
+
+      // Test C: same-length IN-PLACE overwrite (same size, same (dev, ino), even if mtime is forged back to original -> ctimeNs change rejects!)
+      fs.writeFileSync(bigInWs, csvBuf);
+      const origInPlace = fs.statSync(bigInWs);
+      const pInPlace = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      assert.equal(pInPlace.result.structuredContent.found, true);
+      await new Promise((r) => setTimeout(r, 15));
+      const rwFd = fs.openSync(bigInWs, "r+");
+      try {
+        fs.writeSync(rwFd, Buffer.from("EVIL"), 0, 4, 0);
+      } finally {
+        fs.closeSync(rwFd);
+      }
+      // Forge mtime back to original; exact mtimeNs/ctimeNs check MUST still catch in-place modification!
+      fs.utimesSync(bigInWs, origInPlace.atime, origInPlace.mtime);
+      const cInPlace = await mcp.rpc("tools/call", {
+        name: "app_confirm_large_file",
+        arguments: { confirmToken: pInPlace.result.structuredContent.confirmToken, resourceUri: hostUri },
+      });
+      assert.equal(cInPlace.result.isError, true, "Confirm MUST reject same-length in-place overwrite via exact mtimeNs/ctimeNs");
+
+      // Test D (Deterministic mid-copy mutation tests): inject same-length in-place overwrite AFTER copy loop & BEFORE publish
+      // for BOTH snapshotFdToContentAddressedFile() AND saveUploadedFileFromFd() -> assert rejection, temp cleanup, & zero publish!
+      const midCopyDir = path.join(tmpBase, "mid_copy_test");
+      const midBlobsDir = path.join(midCopyDir, "blobs");
+      fs.mkdirSync(midBlobsDir, { recursive: true });
+      const midSrc = path.join(midCopyDir, "mid_src.csv");
+      fs.writeFileSync(midSrc, "AAAA,1111\nBBBB,2222\n", "utf8");
+      const midSize = fs.statSync(midSrc).size;
+      const midFd1 = fs.openSync(midSrc, fs.constants.O_RDONLY);
+      try {
+        const initFst1 = fs.fstatSync(midFd1, { bigint: true });
+        assert.throws(
+          () =>
+            snapshotFdToContentAddressedFile(
+              midFd1,
+              "mid_src.csv",
+              midSize,
+              {
+                size: initFst1.size,
+                dev: initFst1.dev,
+                ino: initFst1.ino,
+                mtimeNs: initFst1.mtimeNs,
+                ctimeNs: initFst1.ctimeNs,
+              },
+              {
+                blobsDir: midBlobsDir,
+                onBeforePostVerify: () => {
+                  // Same-length in-place overwrite AFTER full copy loop & BEFORE post-copy fstatSync!
+                  const wfd = fs.openSync(midSrc, "r+");
+                  try {
+                    fs.writeSync(wfd, Buffer.from("ZZZZ"), 0, 4, 0);
+                    // Force timestamp bump deterministically even on coarse timer ticks
+                    const bump = new Date(Date.now() + 2000);
+                    fs.futimesSync(wfd, bump, bump);
+                  } finally {
+                    fs.closeSync(wfd);
+                  }
+                },
+              }
+            ),
+          /原地修改/,
+          "snapshotFdToContentAddressedFile MUST reject same-length in-place overwrite detected by post-copy fstatSync"
+        );
+      } finally {
+        fs.closeSync(midFd1);
+      }
+      assert.deepEqual(
+        fs.readdirSync(midBlobsDir),
+        [],
+        "Failed mid-copy snapshot MUST clean up .snap_* temp file and MUST NOT publish final blob"
+      );
+
+      // Test D2 (ctimeNs-ONLY mid-copy detection): overwrite same length AND restore exact original mtimeNs so ONLY ctimeNs differs!
+      const exactSec = new Date(Math.floor(Date.now() / 1000) * 1000);
+      fs.utimesSync(midSrc, exactSec, exactSec);
+      await new Promise((r) => setTimeout(r, 25));
+      const midFdCtime = fs.openSync(midSrc, fs.constants.O_RDONLY);
+      let ctimeOnlyVerified = false;
+      try {
+        const initFstC = fs.fstatSync(midFdCtime, { bigint: true });
+        assert.throws(
+          () =>
+            snapshotFdToContentAddressedFile(
+              midFdCtime,
+              "mid_src.csv",
+              midSize,
+              {
+                size: initFstC.size,
+                dev: initFstC.dev,
+                ino: initFstC.ino,
+                mtimeNs: initFstC.mtimeNs,
+                ctimeNs: initFstC.ctimeNs,
+              },
+              {
+                blobsDir: midBlobsDir,
+                onBeforePostVerify: () => {
+                  const wfd = fs.openSync(midSrc, "r+");
+                  try {
+                    fs.writeSync(wfd, Buffer.from("QQQQ"), 0, 4, 0);
+                    // Restore exact original mtime so mtimeNs is unchanged and ONLY ctimeNs changes!
+                    fs.futimesSync(wfd, exactSec, exactSec);
+                    const checkFst = fs.fstatSync(wfd, { bigint: true });
+                    assert.equal(checkFst.mtimeNs, initFstC.mtimeNs, "mtimeNs must remain strictly identical in ctime-only test");
+                    assert.notEqual(checkFst.ctimeNs, initFstC.ctimeNs, "ctimeNs must differ after in-place write + utimes");
+                    ctimeOnlyVerified = true;
+                  } finally {
+                    fs.closeSync(wfd);
+                  }
+                },
+              }
+            ),
+          /原地修改/,
+          "snapshotFdToContentAddressedFile MUST reject mid-copy modification when ONLY ctimeNs changed (mtimeNs forged back)"
+        );
+      } finally {
+        fs.closeSync(midFdCtime);
+      }
+      assert.equal(ctimeOnlyVerified, true);
+      assert.deepEqual(fs.readdirSync(midBlobsDir), [], "Failed ctime-only snapshot MUST leave zero temp or published files");
+
+      // Test D3 (Corrupt partial blob recovery + .tmp_snap_ prune protection):
+      // Plant a corrupt/truncated file at the exact content-addressed finalPath -> snapshotFdToContentAddressedFile MUST NOT
+      // blindly trust existsSync(finalPath); it must replace the corrupt target atomically with verified full bytes!
+      const validBytes = fs.readFileSync(midSrc);
+      const validHash = crypto.createHash("sha256").update(validBytes).digest("hex").slice(0, 24);
+      const corruptFinalPath = path.join(midBlobsDir, `${validHash}.csv`);
+      fs.writeFileSync(corruptFinalPath, "CORRUPT_PARTIAL", "utf8");
+      const midFdRecover = fs.openSync(midSrc, fs.constants.O_RDONLY);
+      try {
+        const initFstR = fs.fstatSync(midFdRecover, { bigint: true });
+        const recovered = snapshotFdToContentAddressedFile(
+          midFdRecover,
+          "mid_src.csv",
+          validBytes.length,
+          {
+            size: initFstR.size,
+            dev: initFstR.dev,
+            ino: initFstR.ino,
+            mtimeNs: initFstR.mtimeNs,
+            ctimeNs: initFstR.ctimeNs,
+          },
+          { blobsDir: midBlobsDir }
+        );
+        assert.equal(recovered.filePath, corruptFinalPath);
+        assert.equal(
+          Buffer.compare(fs.readFileSync(recovered.filePath), validBytes),
+          0,
+          "Corrupt pre-existing target blob MUST be replaced with verified snapshot bytes"
+        );
+      } finally {
+        fs.closeSync(midFdRecover);
+      }
+      // Verify publishTempContentAddressedFile fails closed WITHOUT deleting existing target when atomic renameSync fails!
+      const blockedHash = "deadbeefcafebabe00112233";
+      const blockedTarget = path.join(midBlobsDir, `${blockedHash}.csv`);
+      fs.mkdirSync(blockedTarget, { recursive: true }); // directory at finalPath causes renameSync(file -> dir) to fail!
+      const blockedTmp = path.join(midBlobsDir, `.tmp_blocked_${Date.now()}`);
+      fs.writeFileSync(blockedTmp, "TEMP_BYTES", "utf8");
+      try {
+        assert.throws(
+          () => publishTempContentAddressedFile(blockedTmp, midBlobsDir, blockedHash, ".csv", 10),
+          "publishTempContentAddressedFile MUST throw when atomic renameSync fails"
+        );
+        assert.equal(fs.existsSync(blockedTmp), false, "Failed publish MUST clean up tmpPath");
+        assert.equal(fs.existsSync(blockedTarget), true, "Failed publish MUST NOT non-atomically unlink existing target");
+      } finally {
+        fs.rmSync(blockedTarget, { recursive: true, force: true });
+      }
+
+      // Verify post-rename-failure verified-winner reuse (full 256-bit SHA-256 check!):
+      // Simulate a concurrent winner atomically creating valid finalPath right as our renameSync fails with EEXIST!
+      const winnerBytes = Buffer.from("CONCURRENT_WINNER_EXACT_BYTES_256BIT_VERIFIED\n", "utf8");
+      const winnerFullHash = crypto.createHash("sha256").update(winnerBytes).digest("hex");
+      const winnerShortHash = winnerFullHash.slice(0, 24);
+      const winnerFinalPath = path.join(midBlobsDir, `${winnerShortHash}.csv`);
+      const winnerTmpPath = path.join(midBlobsDir, `.tmp_loser_${Date.now()}`);
+      fs.writeFileSync(winnerTmpPath, winnerBytes);
+      let renameAttempted = false;
+      const reusedPath = publishTempContentAddressedFile(
+        winnerTmpPath,
+        midBlobsDir,
+        winnerShortHash,
+        ".csv",
+        winnerBytes.length,
+        winnerFullHash,
+        {
+          renameFn: (_src, dst) => {
+            renameAttempted = true;
+            // Concurrent winner commits valid bytes at dst, causing our rename to fail with EEXIST/EPERM
+            fs.writeFileSync(dst, winnerBytes);
+            const e = new Error("EEXIST: simulated concurrent rename collision");
+            e.code = "EEXIST";
+            throw e;
+          },
+        }
+      );
+      assert.equal(renameAttempted, true, "Simulated rename collision must invoke renameFn");
+      assert.equal(reusedPath, winnerFinalPath, "Failed rename with valid concurrent winner MUST reuse verified winner path");
+      assert.equal(fs.existsSync(winnerTmpPath), false, "Winner reuse MUST clean up loser tmpPath");
+      assert.equal(Buffer.compare(fs.readFileSync(winnerFinalPath), winnerBytes), 0);
+
+      // Negative full-256-bit SHA-256 test: SAME 24-hex (96-bit) prefix + DIFFERENT 40-hex suffix MUST be rejected!
+      const forgedSuffixHash =
+        winnerShortHash + (winnerFullHash.slice(24).startsWith("0") ? "f" : "0") + winnerFullHash.slice(25);
+      assert.equal(forgedSuffixHash.length, 64);
+      assert.equal(forgedSuffixHash.slice(0, 24), winnerShortHash);
+      assert.notEqual(forgedSuffixHash, winnerFullHash);
+      const mismatchTmp = path.join(midBlobsDir, `.tmp_mismatch_${process.pid}_${Date.now()}`);
+      fs.writeFileSync(mismatchTmp, winnerBytes);
+      assert.throws(
+        () =>
+          publishTempContentAddressedFile(
+            mismatchTmp,
+            midBlobsDir,
+            winnerShortHash,
+            ".csv",
+            winnerBytes.length,
+            forgedSuffixHash,
+            {
+              renameFn: () => {
+                const e = new Error("EEXIST: simulated rename collision against same-prefix different-256bit target");
+                e.code = "EEXIST";
+                throw e;
+              },
+            }
+          ),
+        /EEXIST/,
+        "publishTempContentAddressedFile MUST reject destination with matching 96-bit prefix but different 256-bit suffix"
+      );
+      assert.equal(fs.existsSync(mismatchTmp), false, "Rejected mismatch MUST clean up tmpPath");
+
+      // Verify pruneMcpBlobs() actively evicts normal blobs above MAX_BLOBS (40):
+      // 1. Fresh .tmp_snap_<livePid>_* -> PRESERVED
+      // 2. Aged (>2h) .tmp_snap_<livePid>_* held by LIVE writer -> PRESERVED (age alone is NOT abandonment!)
+      // 3. Aged (>2h) .tmp_snap_99999999_* owned by DEAD PID -> REAPED!
+      const realBlobsDir = path.join(getDataPaths().cacheDir, "mcp_blobs");
+      fs.mkdirSync(realBlobsDir, { recursive: true });
+      const ancientTime = new Date(Date.now() - 2 * 3600 * 1000);
+      const inFlightSnapTmp = path.join(realBlobsDir, `.tmp_snap_${process.pid}_${Date.now()}_fresh`);
+      fs.writeFileSync(inFlightSnapTmp, "IN_PROGRESS", "utf8");
+      const agedLiveWriterTmp = path.join(realBlobsDir, `.tmp_snap_${process.pid}_${Date.now()}_aged_live`);
+      fs.writeFileSync(agedLiveWriterTmp, "PAUSED_LIVE_WRITER", "utf8");
+      fs.utimesSync(agedLiveWriterTmp, ancientTime, ancientTime);
+      const deadOrphanTmp = path.join(realBlobsDir, `.tmp_snap_99999999_${Date.now()}_dead_orphan`);
+      fs.writeFileSync(deadOrphanTmp, "CRASH_LEFTOVER", "utf8");
+      fs.utimesSync(deadOrphanTmp, ancientTime, ancientTime);
+      const oldControlFiles = [];
+      const oldTime = new Date(Date.now() - 86400 * 1000);
+      for (let i = 0; i < 45; i++) {
+        const cf = path.join(realBlobsDir, `zz_prune_ctrl_${String(i).padStart(2, "0")}.bin`);
+        fs.writeFileSync(cf, "x", "utf8");
+        fs.utimesSync(cf, oldTime, oldTime);
+        oldControlFiles.push(cf);
+      }
+      try {
+        pruneMcpBlobs();
+        const evictedCount = oldControlFiles.filter((f) => !fs.existsSync(f)).length;
+        assert.ok(evictedCount >= 5, `Expected pruneMcpBlobs to evict >=5 control files over MAX_BLOBS=40, got ${evictedCount}`);
+        assert.equal(fs.existsSync(inFlightSnapTmp), true, "pruneMcpBlobs MUST preserve fresh live .tmp_snap_* while actively evicting");
+        assert.equal(fs.existsSync(agedLiveWriterTmp), true, "pruneMcpBlobs MUST preserve aged (>2h) temp file owned by LIVE PID");
+        assert.equal(fs.existsSync(deadOrphanTmp), false, "pruneMcpBlobs MUST reap aged (>1h) orphan temp file whose owner PID is dead");
+      } finally {
+        try { if (fs.existsSync(inFlightSnapTmp)) fs.unlinkSync(inFlightSnapTmp); } catch {}
+        try { if (fs.existsSync(agedLiveWriterTmp)) fs.unlinkSync(agedLiveWriterTmp); } catch {}
+        try { if (fs.existsSync(deadOrphanTmp)) fs.unlinkSync(deadOrphanTmp); } catch {}
+        for (const cf of oldControlFiles) {
+          try { if (fs.existsSync(cf)) fs.unlinkSync(cf); } catch {}
+        }
+      }
+
+      // Same deterministic mid-copy test for saveUploadedFileFromFd (Sidecar upload handoff path)
+      const { uploadsDir: testUploadsDir } = getDataPaths();
+      const midUploadName = `midcopy_guard_${Date.now()}.csv`;
+      const midFd2 = fs.openSync(midSrc, fs.constants.O_RDONLY);
+      try {
+        const initFst2 = fs.fstatSync(midFd2, { bigint: true });
+        assert.throws(
+          () =>
+            saveUploadedFileFromFd(midUploadName, midFd2, midSize, 50 * 1024 * 1024, (copiedFd) => {
+              const wfd = fs.openSync(midSrc, "r+");
+              try {
+                fs.writeSync(wfd, Buffer.from("YYYY"), 0, 4, 0);
+                const bump = new Date(Date.now() + 4000);
+                fs.futimesSync(wfd, bump, bump);
+              } finally {
+                fs.closeSync(wfd);
+              }
+              const postFst = fs.fstatSync(copiedFd, { bigint: true });
+              if (
+                !postFst.isFile() ||
+                postFst.size !== initFst2.size ||
+                postFst.dev !== initFst2.dev ||
+                postFst.ino !== initFst2.ino ||
+                postFst.mtimeNs !== initFst2.mtimeNs ||
+                postFst.ctimeNs !== initFst2.ctimeNs
+              ) {
+                throw new Error("内容快照在复制到侧边栏期间被原地修改，请重新加载后再试。");
+              }
+            }),
+          /原地修改/,
+          "saveUploadedFileFromFd MUST reject mid-copy modification via verifyAfterCopy before rename"
+        );
+      } finally {
+        fs.closeSync(midFd2);
+      }
+      const leftoverUploads = fs
+        .readdirSync(testUploadsDir)
+        .filter((f) => f.startsWith(".tmp_") || f.includes(midUploadName));
+      assert.deepEqual(
+        leftoverUploads,
+        [],
+        "Failed mid-copy Sidecar upload MUST clean up .tmp_* and MUST NOT publish target upload file"
+      );
+
+      // Restore original csvBuf for remaining checks
+      fs.writeFileSync(bigInWs, csvBuf);
+
+      // 6. Off-by-1 size, <=10 MiB, sensitive, outside-root, and duplicate ambiguity checks
+      const rWrongSize = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen + 1 },
+      });
+      assert.equal(rWrongSize.result.structuredContent.found, false);
+
+      const rSmall = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: 10 * 1024 * 1024 },
+      });
+      assert.equal(rSmall.result.structuredContent.reason, "out_of_range");
+
+      const rEnv = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: "antigravity-file://x/.env", name: ".env", expectedBytes: exactLen },
+      });
+      assert.equal(rEnv.result.structuredContent.found, false);
+
+      const rOut = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: "antigravity-file://x/outside_only.csv", name: "outside_only.csv", expectedBytes: exactLen },
+      });
+      assert.equal(rOut.result.structuredContent.found, false);
+
+      fs.writeFileSync(path.join(wsDir, "sub_b", "big_bench.csv"), csvBuf);
+      const rAmb = await mcp.rpc("tools/call", {
+        name: "app_probe_large_file",
+        arguments: { resourceUri: hostUri, name: "big_bench.csv", expectedBytes: exactLen },
+      });
+      assert.equal(rAmb.result.structuredContent.found, false);
+      assert.equal(rAmb.result.structuredContent.ambiguous, true);
+      assert.equal(rAmb.result.structuredContent.matchCount, 2);
+
+      // 7. Scan budget / opendir truncation AND depth > MAX_DEPTH -> single match with unscanned dirs MUST return scan_incomplete!
+      const budgetWs = path.join(tmpBase, "budget_ws");
+      const budgetData = path.join(tmpBase, "budget_data");
+      fs.mkdirSync(budgetWs, { recursive: true });
+      fs.mkdirSync(budgetData, { recursive: true });
+      fs.writeFileSync(path.join(budgetWs, "00_match.csv"), csvBuf);
+      for (let i = 1; i <= 25; i++) {
+        fs.writeFileSync(path.join(budgetWs, `filler_${String(i).padStart(2, "0")}.txt`), "x");
+      }
+      const budgetMcp = startMcpClient({
+        RICH_PREVIEW_DATA_DIR: budgetData,
+        RICH_PREVIEW_MAX_SCAN_ENTRIES: "5",
+      });
+      try {
+        await budgetMcp.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+        await budgetMcp.rpc("tools/call", { name: "list_previewable_files", arguments: { root: budgetWs } });
+        const rBudget = await budgetMcp.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://x/00_match.csv", name: "00_match.csv", expectedBytes: exactLen },
+        });
+        assert.equal(rBudget.result.structuredContent.found, false, "Truncated scan MUST NOT declare unique match");
+        assert.equal(rBudget.result.structuredContent.scanIncomplete, true);
+        assert.equal(rBudget.result.structuredContent.reason, "scan_incomplete");
+      } finally {
+        budgetMcp.close();
+      }
+
+      // 8. Depth limit > MAX_DEPTH (7 nested subdirs) alongside 1 match MUST also return scan_incomplete!
+      const deepWs = path.join(tmpBase, "deep_ws");
+      const deepData = path.join(tmpBase, "deep_data");
+      fs.mkdirSync(path.join(deepWs, "d1", "d2", "d3", "d4", "d5", "d6", "d7"), { recursive: true });
+      fs.mkdirSync(deepData, { recursive: true });
+      fs.writeFileSync(path.join(deepWs, "deep_match.csv"), csvBuf);
+      const deepMcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: deepData });
+      try {
+        await deepMcp.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+        await deepMcp.rpc("tools/call", { name: "list_previewable_files", arguments: { root: deepWs } });
+        const rDeep = await deepMcp.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://x/deep_match.csv", name: "deep_match.csv", expectedBytes: exactLen },
+        });
+        assert.equal(rDeep.result.structuredContent.found, false, "Scan skipping depth > MAX_DEPTH MUST NOT declare unique match");
+        assert.equal(rDeep.result.structuredContent.scanIncomplete, true);
+        assert.equal(rDeep.result.structuredContent.reason, "scan_incomplete");
+      } finally {
+        deepMcp.close();
+      }
+
+      // 9. Unreadable sibling directory (opendir fails) alongside 1 match MUST return scan_incomplete!
+      const aclWs = path.join(tmpBase, "acl_ws");
+      const aclLocked = path.join(aclWs, "locked_dir");
+      const aclData = path.join(tmpBase, "acl_data");
+      fs.mkdirSync(aclLocked, { recursive: true });
+      fs.mkdirSync(aclData, { recursive: true });
+      fs.writeFileSync(path.join(aclWs, "acl_match.csv"), csvBuf);
+      let lockedOk = false;
+      try {
+        if (process.platform === "win32") {
+          const user = process.env.USERNAME || os.userInfo().username;
+          const ic = spawnSync("icacls", [aclLocked, "/deny", `${user}:(OI)(CI)(RX)`], { stdio: "ignore" });
+          assert.equal(ic.status, 0, "icacls /deny should succeed in test environment");
+        } else {
+          fs.chmodSync(aclLocked, 0o000);
+        }
+        try {
+          const h = await fs.promises.opendir(aclLocked);
+          await h.close();
+        } catch {
+          lockedOk = true;
+        }
+        if (!lockedOk && typeof process.getuid === "function" && process.getuid() === 0) {
+          console.log("    [SKIP-ROOT] Skipping POSIX chmod-000 opendir check under uid=0");
+        } else {
+          assert.equal(lockedOk, true, "Test environment must deny opendir on locked sibling directory");
+          const aclMcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: aclData });
+          try {
+            await aclMcp.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+            await aclMcp.rpc("tools/call", { name: "list_previewable_files", arguments: { root: aclWs } });
+            const rAcl = await aclMcp.rpc("tools/call", {
+              name: "app_probe_large_file",
+              arguments: { resourceUri: "antigravity-file://x/acl_match.csv", name: "acl_match.csv", expectedBytes: exactLen },
+            });
+            assert.equal(rAcl.result.structuredContent.found, false, "Scan hitting unreadable dir MUST NOT declare unique match");
+            assert.equal(rAcl.result.structuredContent.scanIncomplete, true);
+            assert.equal(rAcl.result.structuredContent.reason, "scan_incomplete");
+          } finally {
+            aclMcp.close();
+          }
+        }
+      } finally {
+        if (process.platform === "win32") {
+          const user = process.env.USERNAME || os.userInfo().username;
+          const rest = spawnSync("icacls", [aclLocked, "/remove:d", user], { stdio: "ignore" });
+          assert.equal(rest.status, 0, "icacls /remove:d restore must succeed");
+        } else {
+          fs.chmodSync(aclLocked, 0o755);
+        }
+      }
+
+      // 10. Non-directory workspaceRoot (unconditional, runs even under POSIX root!) +
+      //     Unreadable same-name candidate & non-traversable parent dir on historical ENOENT -> fail closed as scan_incomplete!
+      const candWs = path.join(tmpBase, "cand_ws");
+      const candLockedDir = path.join(tmpBase, "cand_locked_hist");
+      const candData = path.join(tmpBase, "cand_data");
+      const nonDirRootFile = path.join(tmpBase, "not_a_dir.txt");
+      fs.mkdirSync(candWs, { recursive: true });
+      fs.mkdirSync(candLockedDir, { recursive: true });
+      fs.mkdirSync(candData, { recursive: true });
+      fs.writeFileSync(nonDirRootFile, "file-not-dir", "utf8");
+      const wsSameFile = path.join(candWs, "same_name.csv");
+      const lockedSameFile = path.join(candLockedDir, "same_name.csv");
+      const lockedUnrelatedFile = path.join(candLockedDir, "unrelated_other.csv");
+      fs.writeFileSync(wsSameFile, csvBuf);
+      fs.writeFileSync(lockedSameFile, csvBuf);
+      fs.writeFileSync(lockedUnrelatedFile, csvBuf);
+
+      const stateFile = path.join(candData, "state.json");
+      const candMcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: candData });
+      try {
+        await candMcp.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+
+        // 10a. Registered workspaceRoot that is NOT a directory -> ALWAYS runs (outside ACL guard!) & MUST fail closed as scan_incomplete!
+        fs.writeFileSync(
+          stateFile,
+          JSON.stringify({
+            seq: 1,
+            workspaceRoots: [candWs, nonDirRootFile],
+            recentFiles: [],
+          }),
+          "utf8"
+        );
+        const rNonDirRoot = await candMcp.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://x/same_name.csv", name: "same_name.csv", expectedBytes: exactLen },
+        });
+        assert.equal(rNonDirRoot.result.structuredContent.found, false, "Non-directory workspaceRoot MUST prevent unique match");
+        assert.equal(rNonDirRoot.result.structuredContent.scanIncomplete, true);
+        assert.equal(rNonDirRoot.result.structuredContent.reason, "scan_incomplete");
+
+        // 10b. ACL-enforced checks: unreadable same-name candidate + non-traversable parent dir on historical ENOENT
+        let candStatDenied = false;
+        try {
+          if (process.platform === "win32") {
+            const user = process.env.USERNAME || os.userInfo().username;
+            const ic = spawnSync("icacls", [candLockedDir, "/deny", `${user}:(OI)(CI)(F)`], { stdio: "ignore" });
+            assert.equal(ic.status, 0, "icacls /deny on candLockedDir should succeed");
+          } else {
+            fs.chmodSync(candLockedDir, 0o000);
+          }
+          try {
+            await fs.promises.lstat(lockedSameFile, { bigint: true });
+          } catch {
+            candStatDenied = true;
+          }
+          if (!candStatDenied && typeof process.getuid === "function" && process.getuid() === 0) {
+            console.log("    [SKIP-ROOT] Skipping POSIX chmod-000 candidate lstat check under uid=0");
+          } else {
+            assert.equal(candStatDenied, true, "Test environment should deny lstat inside locked history directory");
+
+            // Same-name unreadable candidate in recentFiles -> MUST set scanIncomplete=true & refuse confirmToken!
+            fs.writeFileSync(
+              stateFile,
+              JSON.stringify({
+                seq: 2,
+                workspaceRoots: [candWs],
+                recentFiles: [{ path: lockedSameFile, name: "same_name.csv", ext: ".csv", openedAt: new Date().toISOString() }],
+              }),
+              "utf8"
+            );
+            const rCandDenied = await candMcp.rpc("tools/call", {
+              name: "app_probe_large_file",
+              arguments: { resourceUri: "antigravity-file://x/same_name.csv", name: "same_name.csv", expectedBytes: exactLen },
+            });
+            assert.equal(rCandDenied.result.structuredContent.found, false, "Unreadable same-name candidate MUST prevent unique match");
+            assert.equal(rCandDenied.result.structuredContent.scanIncomplete, true);
+            assert.equal(rCandDenied.result.structuredContent.reason, "scan_incomplete");
+            assert.equal(rCandDenied.result.structuredContent.confirmToken, undefined);
+
+            // Non-matching filename in locked dir + stale deleted ENOENT same-name history -> cleanly ignored, unique match succeeds!
+            fs.writeFileSync(
+              stateFile,
+              JSON.stringify({
+                seq: 3,
+                workspaceRoots: [candWs],
+                recentFiles: [
+                  { path: lockedUnrelatedFile, name: "unrelated_other.csv", ext: ".csv", openedAt: new Date().toISOString() },
+                  { path: path.join(tmpBase, "deleted_long_ago", "same_name.csv"), name: "same_name.csv", ext: ".csv", openedAt: new Date().toISOString() },
+                ],
+              }),
+              "utf8"
+            );
+            const rCandOk = await candMcp.rpc("tools/call", {
+              name: "app_probe_large_file",
+              arguments: { resourceUri: "antigravity-file://x/same_name.csv", name: "same_name.csv", expectedBytes: exactLen },
+            });
+            assert.equal(rCandOk.result.structuredContent.found, true, "Non-matching locked file and ENOENT history should not block unique match");
+            assert.equal(rCandOk.result.structuredContent.scanIncomplete, false);
+            assert.ok(rCandOk.result.structuredContent.confirmToken?.startsWith("cfm_"));
+          }
+        } finally {
+          if (process.platform === "win32") {
+            const user = process.env.USERNAME || os.userInfo().username;
+            const rest = spawnSync("icacls", [candLockedDir, "/remove:d", user], { stdio: "ignore" });
+            assert.equal(rest.status, 0, "icacls /remove:d restore on candLockedDir must succeed");
+          } else {
+            fs.chmodSync(candLockedDir, 0o755);
+          }
+        }
+
+        // 10c. Parent dir metadata readable (lstat succeeds) but directory listing/traversal denied (opendir fails) on missing same-name history entry -> MUST fail closed as scan_incomplete!
+        const nonListDir = path.join(tmpBase, "parent_no_list");
+        fs.mkdirSync(nonListDir, { recursive: true });
+        try {
+          if (process.platform === "win32") {
+            const user = process.env.USERNAME || os.userInfo().username;
+            const ic = spawnSync("icacls", [nonListDir, "/deny", `${user}:(RD)`], { stdio: "ignore" });
+            assert.equal(ic.status, 0, "icacls /deny (RD) on nonListDir should succeed");
+          } else {
+            fs.chmodSync(nonListDir, 0o111); // execute-only: lstat works, opendir fails!
+          }
+          let opendirDenied = false;
+          try {
+            const h = await fs.promises.opendir(nonListDir);
+            await h.close();
+          } catch {
+            opendirDenied = true;
+          }
+          if (!opendirDenied && typeof process.getuid === "function" && process.getuid() === 0) {
+            console.log("    [SKIP-ROOT] Skipping POSIX chmod-111 non-listable parent check under uid=0");
+          } else {
+            assert.equal(opendirDenied, true, "nonListDir must deny opendir while allowing parent lstat");
+            fs.writeFileSync(
+              stateFile,
+              JSON.stringify({
+                seq: 4,
+                workspaceRoots: [candWs],
+                recentFiles: [{ path: path.join(nonListDir, "same_name.csv"), name: "same_name.csv", ext: ".csv", openedAt: new Date().toISOString() }],
+              }),
+              "utf8"
+            );
+            const rParentNoList = await candMcp.rpc("tools/call", {
+              name: "app_probe_large_file",
+              arguments: { resourceUri: "antigravity-file://x/same_name.csv", name: "same_name.csv", expectedBytes: exactLen },
+            });
+            assert.equal(rParentNoList.result.structuredContent.found, false, "Non-listable parent dir on historical ENOENT MUST prevent unique match");
+            assert.equal(rParentNoList.result.structuredContent.scanIncomplete, true);
+            assert.equal(rParentNoList.result.structuredContent.reason, "scan_incomplete");
+          }
+        } finally {
+          if (process.platform === "win32") {
+            const user = process.env.USERNAME || os.userInfo().username;
+            const rest = spawnSync("icacls", [nonListDir, "/remove:d", user], { stdio: "ignore" });
+            assert.equal(rest.status, 0, "icacls /remove:d restore on nonListDir must succeed");
+          } else {
+            fs.chmodSync(nonListDir, 0o755);
+          }
+        }
+      } finally {
+        candMcp.close();
+      }
     });
   } finally {
     mcp.close();

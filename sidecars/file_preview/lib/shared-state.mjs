@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { Worker } from "node:worker_threads";
 
 const MAX_RECENT = 30;
 const MAX_CACHE_ENTRIES = 60;
@@ -96,75 +97,401 @@ export function normalizeFilePath(input) {
   return path.resolve(p);
 }
 
-// Synchronous short cross-process lock for state.json read-modify-write
-function sleepSync(ms) {
-  const arr = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(arr, 0, 0, ms);
-}
-
-export function withSyncFileLock(lockName, fn, options = {}) {
-  const { locksDir } = getDataPaths();
-  fs.mkdirSync(locksDir, { recursive: true });
-  const lockPath = path.join(locksDir, `${lockName}.lock`);
-  const timeoutMs = options.timeoutMs ?? 5000;
-  const staleMs = options.staleMs ?? 15000;
-  const deadline = Date.now() + timeoutMs;
-
-  let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err && err.code === "EEXIST") {
-        try {
-          const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > staleMs) {
-            fs.unlinkSync(lockPath);
-            continue;
-          }
-        } catch {
-          continue;
-        }
-        sleepSync(20);
-        continue;
-      }
-      break;
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    if (acquired) {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === "EPERM";
+    // Only ESRCH positively proves the PID does not exist; EPERM or uncertain errors MUST be treated as alive (not proven dead)!
+    return err?.code !== "ESRCH";
+  }
+}
+
+// Cross-process lock scope helper shared identically by both withSyncFileLock and withAsyncFileLock
+// so sync and async callers contending on the same lockName serialize on the exact same OS kernel primitive.
+// Exactly ONE crash-released backend per supported OS (fail closed if unavailable; zero uncoordinated fallback).
+function getKernelLockTarget(locksDir, lockName) {
+  const scopeHash = crypto
+    .createHash("sha256")
+    .update(`${path.resolve(locksDir).toLowerCase()}|${lockName}`)
+    .digest("hex")
+    .slice(0, 32);
+  if (process.platform === "win32") {
+    return { kind: "socket", scopeKey: scopeHash, target: `\\\\.\\pipe\\antigravity-rich-preview-${scopeHash}` };
+  }
+  if (process.platform === "linux") {
+    return { kind: "socket", scopeKey: scopeHash, target: `\0antigravity-rich-preview-${scopeHash}` };
+  }
+  if (process.platform === "darwin") {
+    // Stable inode file held via /usr/bin/perl flock(LOCK_EX | LOCK_NB); parent death closes helper stdin so helper exits and kernel releases flock.
+    return { kind: "darwin_flock", scopeKey: scopeHash, target: path.join(locksDir, `${lockName}.lock`) };
+  }
+  return { kind: "unsupported", scopeKey: scopeHash, target: path.join(locksDir, `${lockName}.lock`) };
+}
+
+// Lazy, unref'd in-process Worker that owns OS-kernel crash-released locks for synchronous callers:
+// - Windows: Named Pipe (exclusive: true -> FILE_FLAG_FIRST_PIPE_INSTANCE), auto-destroyed by kernel on crash/TerminateProcess
+// - Linux: Abstract Namespace Unix Socket (exclusive: true), auto-freed by kernel on crash/SIGKILL
+// - macOS: /usr/bin/perl flock(LOCK_EX | LOCK_NB), released when helper exits upon parent death/stdin EOF
+// Zero persistent reclaim markers, zero stale-lock unlink races, zero uncoordinated fallback!
+const SYNC_KERNEL_LOCK_WORKER_CODE = `
+const { parentPort } = require("node:worker_threads");
+const net = require("node:net");
+const { spawn } = require("node:child_process");
+
+const STATUS_ACQUIRED = 1;
+const STATUS_TIMEOUT = 2;
+const STATUS_ERROR = 3;
+const STATUS_UNAVAILABLE = 4;
+
+const heldLocks = new Map();
+
+function tryAcquireSocket(socketPath) {
+  return new Promise((resolve, reject) => {
+    const sockets = new Set();
+    const server = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.once("close", () => sockets.delete(sock));
+      sock.destroy();
+    });
+    if (typeof server.unref === "function") server.unref();
+    const onError = (err) => {
+      try { server.close(); } catch {}
+      if (err && (err.code === "EADDRINUSE" || err.code === "EACCES")) {
+        resolve(null);
+      } else {
+        reject(err);
+      }
+    };
+    server.once("error", onError);
+    server.listen({ path: socketPath, exclusive: true }, () => {
+      server.removeListener("error", onError);
+      resolve({
+        release: () =>
+          new Promise((done) => {
+            for (const s of sockets) {
+              try { s.destroy(); } catch {}
+            }
+            sockets.clear();
+            try { server.close(() => done()); } catch { done(); }
+          }),
+      });
+    });
+  });
+}
+
+function tryAcquireDarwinFlock(lockPath, maxWaitMs = 5000) {
+  return new Promise((resolve) => {
+    const script =
+      'use Fcntl qw(:flock); open(my $fh, ">>", $ARGV[0]) or exit(2); flock($fh, LOCK_EX | LOCK_NB) or exit(1); $|=1; print "OK", chr(10); scalar <STDIN>;';
+    let child;
+    try {
+      child = spawn("/usr/bin/perl", ["-e", script, lockPath], { stdio: ["pipe", "pipe", "ignore"] });
+    } catch {
+      resolve({ status: "unavailable" });
+      return;
+    }
+    let settled = false;
+    let cancelled = false;
+    let helperExited = false;
+    const exitPromise = new Promise((done) => {
+      child.once("exit", () => {
+        helperExited = true;
+        done();
+      });
+    });
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      resolve(res);
+    };
+    const watchdog = setTimeout(async () => {
+      if (settled) return;
+      cancelled = true;
+      try { child.kill("SIGKILL"); } catch {}
+      await exitPromise;
+      finish({ status: "busy" });
+    }, Math.max(50, maxWaitMs));
+    let out = "";
+    child.stdout.on("data", (d) => {
+      if (cancelled || settled) return;
+      out += d.toString("utf8");
+      if (out.includes("OK")) {
+        finish({
+          status: "acquired",
+          isAlive: () => !helperExited,
+          release: async () => {
+            const wasAlive = !helperExited;
+            if (!helperExited) {
+              const killTimer = setTimeout(() => {
+                try { child.kill("SIGKILL"); } catch {}
+              }, 1500);
+              try {
+                child.stdin.end();
+              } catch {
+                try { child.kill("SIGTERM"); } catch {}
+              }
+              await exitPromise;
+              clearTimeout(killTimer);
+            }
+            if (!wasAlive) {
+              throw new Error("macOS flock helper exited prematurely while lock was held");
+            }
+          },
+        });
+      }
+    });
+    child.once("error", () => {
+      if (cancelled) return;
+      finish({ status: "unavailable" });
+    });
+    child.once("exit", (code) => {
+      if (cancelled) return;
+      finish(code === 1 ? { status: "busy" } : { status: "unavailable" });
+    });
+  });
+}
+
+parentPort.on("message", async (msg) => {
+  // ctrl[0]: status (0=pending, 1=acquired, 2=timeout, 3=error, 4=unavailable)
+  // ctrl[1]: handshake (0=live, 1=abandoned by caller, 2=committed by worker)
+  const ctrl = new Int32Array(msg.sab);
+  try {
+    if (msg.action === "acquire") {
+      // Strictly monotonic hrtime.bigint() shared across main thread & worker (immune to wall-clock adjustments!)
+      const deadlineNs = typeof msg.deadlineNs === "bigint"
+        ? msg.deadlineNs
+        : (process.hrtime.bigint() + BigInt(Math.max(1, Math.ceil(Number(msg.timeoutMs) || 5000))) * 1_000_000n);
+      const remainingMs = () => Number((deadlineNs - process.hrtime.bigint()) / 1_000_000n);
+      const commitOrRelease = async (handle) => {
+        if (!handle) {
+          Atomics.store(ctrl, 0, STATUS_TIMEOUT);
+          Atomics.notify(ctrl, 0);
+          return;
+        }
+        const deadHelper = typeof handle.isAlive === "function" && !handle.isAlive();
+        if (deadHelper || process.hrtime.bigint() > deadlineNs || Atomics.compareExchange(ctrl, 1, 0, 2) !== 0) {
+          // Caller's monotonic deadline passed, helper died, or caller abandoned wait -> release immediately!
+          try { await handle.release(); } catch {}
+          Atomics.store(ctrl, 0, deadHelper ? STATUS_ERROR : STATUS_TIMEOUT);
+          Atomics.notify(ctrl, 0);
+          return;
+        }
+        heldLocks.set(msg.id, handle);
+        Atomics.store(ctrl, 0, STATUS_ACQUIRED);
+        Atomics.notify(ctrl, 0);
+      };
+      if (msg.kind === "socket") {
+        let handle = null;
+        while (process.hrtime.bigint() <= deadlineNs && Atomics.load(ctrl, 1) === 0) {
+          handle = await tryAcquireSocket(msg.target);
+          if (handle) {
+            if (process.hrtime.bigint() > deadlineNs || Atomics.load(ctrl, 1) !== 0) {
+              await handle.release();
+              handle = null;
+              break;
+            }
+            break;
+          }
+          const rem = remainingMs();
+          if (rem <= 0) break;
+          await new Promise((r) => setTimeout(r, Math.min(15, Math.max(1, rem))));
+        }
+        await commitOrRelease(handle);
+        return;
+      }
+      if (msg.kind === "darwin_flock") {
+        let handle = null;
+        let unavailable = false;
+        while (process.hrtime.bigint() <= deadlineNs && Atomics.load(ctrl, 1) === 0) {
+          const rem = remainingMs();
+          if (rem <= 0) break;
+          const attempt = await tryAcquireDarwinFlock(msg.target, rem);
+          if (attempt.status === "acquired") {
+            handle = { release: attempt.release, isAlive: attempt.isAlive };
+            if (!handle.isAlive() || process.hrtime.bigint() > deadlineNs || Atomics.load(ctrl, 1) !== 0) {
+              try { await handle.release(); } catch {}
+              handle = null;
+              break;
+            }
+            break;
+          }
+          if (attempt.status === "unavailable") {
+            unavailable = true;
+            break;
+          }
+          const rem2 = remainingMs();
+          if (rem2 <= 0) break;
+          await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, rem2))));
+        }
+        if (unavailable) {
+          Atomics.store(ctrl, 0, STATUS_UNAVAILABLE);
+          Atomics.notify(ctrl, 0);
+        } else {
+          await commitOrRelease(handle);
+        }
+        return;
+      }
+      Atomics.store(ctrl, 0, STATUS_UNAVAILABLE);
+      Atomics.notify(ctrl, 0);
+      return;
+    }
+
+    if (msg.action === "release") {
+      const handle = heldLocks.get(msg.id);
+      heldLocks.delete(msg.id);
+      if (handle) {
+        await handle.release();
+      }
+      Atomics.store(ctrl, 0, STATUS_ACQUIRED);
+      Atomics.notify(ctrl, 0);
+      return;
+    }
+  } catch {
+    Atomics.store(ctrl, 0, STATUS_ERROR);
+    Atomics.notify(ctrl, 0);
+  }
+});
+`;
+
+const SYNC_LOCK_STATUS_ACQUIRED = 1;
+const SYNC_LOCK_STATUS_TIMEOUT = 2;
+const SYNC_LOCK_STATUS_UNAVAILABLE = 4;
+
+let syncLockWorker = null;
+let syncLockNextId = 1;
+let activeSyncWaitCtrl = null;
+const activeSyncLocks = new Set();
+
+function getSyncLockWorker() {
+  if (syncLockWorker) return syncLockWorker;
+  // Pass execArgv: [] so worker evaluates cleanly as CJS even when parent runs under --input-type=module or custom flags!
+  const worker = new Worker(SYNC_KERNEL_LOCK_WORKER_CODE, { eval: true, execArgv: [] });
+  worker.unref();
+  const onWorkerDown = () => {
+    if (syncLockWorker === worker) {
+      syncLockWorker = null;
+    }
+    if (activeSyncWaitCtrl) {
+      Atomics.store(activeSyncWaitCtrl, 0, 3);
+      Atomics.notify(activeSyncWaitCtrl, 0);
+    }
+  };
+  worker.on("exit", onWorkerDown);
+  worker.on("error", onWorkerDown);
+  syncLockWorker = worker;
+  return worker;
+}
+
+function callSyncLockWorker(msg, waitCeilingMs, { allowTerminateOnHang = false } = {}) {
+  const worker = getSyncLockWorker();
+  const sab = new SharedArrayBuffer(8);
+  const ctrl = new Int32Array(sab);
+  activeSyncWaitCtrl = ctrl;
+  try {
+    worker.postMessage({ ...msg, sab });
+    const waitRes = Atomics.wait(ctrl, 0, 0, waitCeilingMs);
+    if (waitRes === "timed-out") {
+      // Atomically mark request abandoned so if the worker finishes late it MUST release the lock instead of retaining it!
+      const prevHandshake = Atomics.compareExchange(ctrl, 1, 0, 1);
+      if (prevHandshake === 2) {
+        // Worker had already committed the lock just as wait returned -> caller owns lockId and must release it!
+        return SYNC_LOCK_STATUS_ACQUIRED;
+      }
+      // NEVER terminate the shared worker while an outer lock on this thread is still live!
+      if (allowTerminateOnHang && activeSyncLocks.size === 0) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        if (syncLockWorker === worker) syncLockWorker = null;
+      }
+      return 3;
+    }
+    return Atomics.load(ctrl, 0);
+  } finally {
+    if (activeSyncWaitCtrl === ctrl) activeSyncWaitCtrl = null;
+  }
+}
+
+export function withSyncFileLock(lockName, fn, options = {}) {
+  const { locksDir } = getDataPaths();
+  fs.mkdirSync(locksDir, { recursive: true });
+  const rawTimeout = options.timeoutMs ?? 5000;
+  if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+    throw new RangeError(`Invalid sync lock timeoutMs: ${rawTimeout}`);
+  }
+  const timeoutMs = Math.ceil(rawTimeout);
+  const deadlineNs = process.hrtime.bigint() + BigInt(timeoutMs) * 1_000_000n;
+  const kernelTarget = getKernelLockTarget(locksDir, lockName);
+
+  if (activeSyncLocks.has(kernelTarget.scopeKey)) {
+    throw new Error(`Reentrant sync lock acquisition rejected: ${lockName}`);
+  }
+  if (kernelTarget.kind !== "socket" && kernelTarget.kind !== "darwin_flock") {
+    throw new Error(`No crash-released OS kernel lock backend available on platform "${process.platform}" for sync lock: ${lockName}`);
+  }
+
+  const lockId = syncLockNextId++;
+  const ownerWorker = getSyncLockWorker();
+  const status = callSyncLockWorker(
+    { id: lockId, action: "acquire", kind: kernelTarget.kind, target: kernelTarget.target, timeoutMs, deadlineNs },
+    timeoutMs + 5000,
+    { allowTerminateOnHang: activeSyncLocks.size === 0 }
+  );
+  if (status === SYNC_LOCK_STATUS_TIMEOUT) {
+    throw new Error(`Timed out waiting for sync file lock: ${lockName}`);
+  }
+  if (status === SYNC_LOCK_STATUS_UNAVAILABLE) {
+    throw new Error(`OS kernel lock backend unavailable on platform "${process.platform}" for sync lock: ${lockName}`);
+  }
+  if (status !== SYNC_LOCK_STATUS_ACQUIRED) {
+    throw new Error(`OS kernel lock worker failed for sync lock: ${lockName}`);
+  }
+
+  // Enforce caller-established monotonic deadline strictly BEFORE admitting callback
+  if (process.hrtime.bigint() > deadlineNs) {
+    if (syncLockWorker === ownerWorker && ownerWorker !== null) {
+      callSyncLockWorker({ id: lockId, action: "release" }, 5000, { allowTerminateOnHang: activeSyncLocks.size === 0 });
+    }
+    throw new Error(`Timed out waiting for sync file lock: ${lockName}`);
+  }
+
+  activeSyncLocks.add(kernelTarget.scopeKey);
+  let callbackThrew = false;
+  try {
+    return fn();
+  } catch (err) {
+    callbackThrew = true;
+    throw err;
+  } finally {
+    activeSyncLocks.delete(kernelTarget.scopeKey);
+    if (syncLockWorker === ownerWorker && ownerWorker !== null) {
+      const relStatus = callSyncLockWorker(
+        { id: lockId, action: "release" },
+        5000,
+        { allowTerminateOnHang: activeSyncLocks.size === 0 }
+      );
+      if (relStatus !== SYNC_LOCK_STATUS_ACQUIRED && !callbackThrew) {
+        throw new Error(`Failed to release OS kernel sync lock: ${lockName}`);
+      }
+    } else if (!callbackThrew) {
+      throw new Error(`OS kernel lock worker exited while holding sync lock: ${lockName}`);
+    }
   }
 }
 
 async function tryAcquireKernelSocketLock(socketPath) {
   return new Promise((resolve, reject) => {
-    const server = net.createServer();
+    const sockets = new Set();
+    const server = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.once("close", () => sockets.delete(sock));
+      sock.destroy();
+    });
     server.unref?.();
     const onError = (err) => {
       try {
@@ -179,16 +506,29 @@ async function tryAcquireKernelSocketLock(socketPath) {
     server.once("error", onError);
     server.listen({ path: socketPath, exclusive: true }, () => {
       server.removeListener("error", onError);
-      resolve(server);
+      resolve({
+        release: () =>
+          new Promise((done) => {
+            for (const s of sockets) {
+              try { s.destroy(); } catch {}
+            }
+            sockets.clear();
+            try {
+              server.close(() => done());
+            } catch {
+              done();
+            }
+          }),
+      });
     });
   });
 }
 
-function tryAcquireDarwinKernelFlock(lockPath) {
+function tryAcquireDarwinKernelFlock(lockPath, maxWaitMs = 5000) {
   return new Promise((resolve) => {
-    // Use macOS built-in Perl Fcntl flock(LOCK_EX|LOCK_NB): OS kernel holds the lock on the fd and auto-releases on SIGKILL!
+    // Use macOS built-in Perl Fcntl flock(LOCK_EX|LOCK_NB) with attempt watchdog and confirmed exit on release.
     const script =
-      'use Fcntl qw(:flock); open(my $fh, ">>", $ARGV[0]) or exit(2); flock($fh, LOCK_EX | LOCK_NB) or exit(1); $|=1; print "OK\\n"; scalar <STDIN>;';
+      'use Fcntl qw(:flock); open(my $fh, ">>", $ARGV[0]) or exit(2); flock($fh, LOCK_EX | LOCK_NB) or exit(1); $|=1; print "OK", chr(10); scalar <STDIN>;';
     let child;
     try {
       child = spawn("/usr/bin/perl", ["-e", script, lockPath], { stdio: ["pipe", "pipe", "ignore"] });
@@ -197,42 +537,62 @@ function tryAcquireDarwinKernelFlock(lockPath) {
       return;
     }
     let settled = false;
+    let cancelled = false;
+    let helperExited = false;
+    const exitPromise = new Promise((done) => {
+      child.once("exit", () => {
+        helperExited = true;
+        done();
+      });
+    });
     const finish = (res) => {
       if (settled) return;
       settled = true;
+      clearTimeout(watchdog);
       resolve(res);
     };
+    const watchdog = setTimeout(async () => {
+      if (settled) return;
+      cancelled = true;
+      try { child.kill("SIGKILL"); } catch {}
+      await exitPromise;
+      finish({ status: "busy" });
+    }, Math.max(50, maxWaitMs));
     let out = "";
     child.stdout.on("data", (d) => {
+      if (cancelled || settled) return;
       out += d.toString("utf8");
       if (out.includes("OK")) {
         finish({
           status: "acquired",
-          release: () =>
-            new Promise((r) => {
-              const t = setTimeout(() => {
-                try {
-                  child.kill("SIGKILL");
-                } catch {}
-                r();
+          isAlive: () => !helperExited,
+          release: async () => {
+            const wasAlive = !helperExited;
+            if (!helperExited) {
+              const killTimer = setTimeout(() => {
+                try { child.kill("SIGKILL"); } catch {}
               }, 1500);
-              child.once("exit", () => {
-                clearTimeout(t);
-                r();
-              });
               try {
                 child.stdin.end();
               } catch {
-                try {
-                  child.kill("SIGTERM");
-                } catch {}
+                try { child.kill("SIGTERM"); } catch {}
               }
-            }),
+              await exitPromise;
+              clearTimeout(killTimer);
+            }
+            if (!wasAlive) {
+              throw new Error("macOS flock helper exited prematurely while lock was held");
+            }
+          },
         });
       }
     });
-    child.once("error", () => finish({ status: "unavailable" }));
+    child.once("error", () => {
+      if (cancelled) return;
+      finish({ status: "unavailable" });
+    });
     child.once("exit", (code) => {
+      if (cancelled) return;
       finish(code === 1 ? { status: "busy" } : { status: "unavailable" });
     });
   });
@@ -241,111 +601,77 @@ function tryAcquireDarwinKernelFlock(lockPath) {
 export async function withAsyncFileLock(lockName, fn, options = {}) {
   const { locksDir } = getDataPaths();
   fs.mkdirSync(locksDir, { recursive: true });
-  const timeoutMs = options.timeoutMs ?? 90000;
-  const deadline = Date.now() + timeoutMs;
+  const rawTimeout = options.timeoutMs ?? 90000;
+  if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+    throw new RangeError(`Invalid async lock timeoutMs: ${rawTimeout}`);
+  }
+  const deadlineNs = process.hrtime.bigint() + BigInt(Math.ceil(rawTimeout)) * 1_000_000n;
+  const remainingMs = () => Number((deadlineNs - process.hrtime.bigint()) / 1_000_000n);
 
-  // Primary OS-kernel-enforced mutex on Windows (named pipe) & Linux (abstract namespace socket):
-  // The kernel strictly forbids two holders AND automatically releases the lock on process crash/SIGKILL!
-  const scopeHash = crypto
-    .createHash("sha256")
-    .update(`${path.resolve(locksDir).toLowerCase()}|${lockName}`)
-    .digest("hex")
-    .slice(0, 24);
-  const kernelLockPath =
-    process.platform === "win32"
-      ? `\\\\.\\pipe\\antigravity-rich-preview-${scopeHash}`
-      : process.platform === "linux"
-      ? `\0antigravity-rich-preview-${scopeHash}`
-      : null;
+  // Single crash-released OS-kernel backend per supported platform, shared identically with withSyncFileLock.
+  // Fails closed if unavailable (zero uncoordinated lockfile fallback).
+  const kernelTarget = getKernelLockTarget(locksDir, lockName);
 
-  if (kernelLockPath) {
-    let server = null;
-    while (Date.now() < deadline) {
-      server = await tryAcquireKernelSocketLock(kernelLockPath);
-      if (server) break;
-      await new Promise((r) => setTimeout(r, 120));
+  if (kernelTarget.kind === "socket") {
+    let handle = null;
+    while (process.hrtime.bigint() <= deadlineNs) {
+      handle = await tryAcquireKernelSocketLock(kernelTarget.target);
+      if (handle) {
+        if (process.hrtime.bigint() > deadlineNs) {
+          await handle.release();
+          handle = null;
+          break;
+        }
+        break;
+      }
+      const rem = remainingMs();
+      if (rem <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(120, Math.max(1, rem))));
     }
-    if (!server) {
+    if (!handle) {
       throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
     }
     try {
       return await fn();
     } finally {
-      await new Promise((resolve) => {
-        try {
-          server.close(() => resolve());
-        } catch {
-          resolve();
-        }
-      });
+      await handle.release();
     }
   }
 
-  // macOS (darwin): OS-kernel flock(LOCK_EX | LOCK_NB) auto-released by kernel on crash/SIGKILL!
-  const lockPath = path.join(locksDir, `${lockName}.lock`);
-  if (process.platform === "darwin") {
+  // macOS (darwin): OS-kernel flock(LOCK_EX | LOCK_NB); helper exits on parent death (stdin EOF) releasing flock.
+  const lockPath = kernelTarget.target;
+  if (kernelTarget.kind === "darwin_flock") {
     let releaseFlock = null;
-    let flockSupported = true;
-    while (Date.now() < deadline) {
-      const attempt = await tryAcquireDarwinKernelFlock(lockPath);
+    while (process.hrtime.bigint() <= deadlineNs) {
+      const rem = remainingMs();
+      if (rem <= 0) break;
+      const attempt = await tryAcquireDarwinKernelFlock(lockPath, rem);
       if (attempt.status === "acquired") {
+        if (!attempt.isAlive() || process.hrtime.bigint() > deadlineNs) {
+          try { await attempt.release(); } catch {}
+          break;
+        }
         releaseFlock = attempt.release;
         break;
       }
       if (attempt.status === "unavailable") {
-        flockSupported = false;
-        break;
+        throw new Error(`OS kernel flock backend unavailable on darwin for cross-process lock: ${lockName}`);
       }
-      await new Promise((r) => setTimeout(r, 120));
+      const rem2 = remainingMs();
+      if (rem2 <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(120, Math.max(1, rem2))));
     }
-    if (flockSupported) {
-      if (!releaseFlock) {
-        throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
-      }
-      try {
-        return await fn();
-      } finally {
-        await releaseFlock();
-      }
+    if (!releaseFlock) {
+      throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
+    }
+    try {
+      return await fn();
+    } finally {
+      await releaseFlock();
     }
   }
 
-  // Generic fallback: non-preempting O_EXCL lockfile (never races to delete another holder's lock)
-  const lockToken = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
-  let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token: lockToken }), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err && err.code === "EEXIST") {
-        await new Promise((r) => setTimeout(r, 120));
-        continue;
-      }
-      throw err;
-    }
-  }
-  if (!acquired) {
-    throw new Error(`Timed out waiting for cross-process lock: ${lockName}`);
-  }
-  try {
-    return await fn();
-  } finally {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-      if (parsed?.token === lockToken) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  throw new Error(`No crash-released OS kernel lock backend available on platform "${process.platform}" for cross-process lock: ${lockName}`);
 }
 
 export function normalizeSettings(raw = {}) {
@@ -673,9 +999,255 @@ export function saveUploadedFile(filename, buffer) {
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
   const stamp = crypto.randomBytes(4).toString("hex");
   const dest = path.join(uploadsDir, `${Date.now()}_${stamp}_${safeBase}`);
-  fs.writeFileSync(dest, buffer);
+  fs.writeFileSync(dest, buffer, { mode: 0o600 });
   pruneDirectory(uploadsDir, MAX_UPLOADS, MAX_UPLOADS_BYTES);
   return dest;
+}
+
+export function saveUploadedFileFromFd(
+  filename,
+  srcFd,
+  expectedSize,
+  maxBytes = 50 * 1024 * 1024,
+  verifyAfterCopy = null
+) {
+  if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > maxBytes) {
+    throw new Error(`Uploaded file size out of range (max ${maxBytes} bytes).`);
+  }
+  const { uploadsDir } = getDataPaths();
+  const safeBase = path
+    .basename(filename || "uploaded-file")
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
+  const stamp = crypto.randomBytes(4).toString("hex");
+  const tmpPath = path.join(uploadsDir, `.tmp_${process.pid}_${Date.now()}_${stamp}`);
+  const dest = path.join(uploadsDir, `${Date.now()}_${stamp}_${safeBase}`);
+  const ioBuf = Buffer.allocUnsafe(512 * 1024);
+  let dstFd = null;
+  let totalRead = 0;
+  try {
+    dstFd = fs.openSync(tmpPath, "wx", 0o600);
+    while (totalRead < expectedSize) {
+      const toRead = Math.min(ioBuf.length, expectedSize - totalRead);
+      const n = fs.readSync(srcFd, ioBuf, 0, toRead, totalRead);
+      if (n <= 0) {
+        throw new Error("源文件在复制到侧边栏期间被截断，请重试。");
+      }
+      totalRead += n;
+      if (totalRead > maxBytes) {
+        throw new Error("源文件体积超过 50 MiB 上限。");
+      }
+      let off = 0;
+      while (off < n) {
+        off += fs.writeSync(dstFd, ioBuf, off, n - off);
+      }
+    }
+    const probe = Buffer.allocUnsafe(1);
+    if (fs.readSync(srcFd, probe, 0, 1, totalRead) > 0) {
+      throw new Error("源文件在复制到侧边栏期间发生变更，请重试。");
+    }
+    if (typeof verifyAfterCopy === "function") {
+      verifyAfterCopy(srcFd, totalRead);
+    }
+    fs.closeSync(dstFd);
+    dstFd = null;
+    fs.renameSync(tmpPath, dest);
+    pruneDirectory(uploadsDir, MAX_UPLOADS, MAX_UPLOADS_BYTES);
+    return dest;
+  } catch (err) {
+    if (dstFd !== null) {
+      try {
+        fs.closeSync(dstFd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function getSharedSafeReadFlags() {
+  let flags = fs.constants.O_RDONLY;
+  if (process.platform !== "win32") {
+    if (typeof fs.constants.O_NOFOLLOW === "number") flags |= fs.constants.O_NOFOLLOW;
+    if (typeof fs.constants.O_NONBLOCK === "number") flags |= fs.constants.O_NONBLOCK;
+  }
+  return flags;
+}
+
+export function verifyContentAddressedFile(finalPath, expectedHash, expectedSize) {
+  const expected = String(expectedHash || "").toLowerCase();
+  if (!/^[0-9a-f]{24,64}$/.test(expected)) return false;
+  let lst;
+  try {
+    lst = fs.lstatSync(finalPath, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size !== BigInt(expectedSize)) {
+    return false;
+  }
+  let fd;
+  try {
+    fd = fs.openSync(finalPath, getSharedSafeReadFlags());
+  } catch {
+    return false;
+  }
+  try {
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.size !== BigInt(expectedSize) || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+      return false;
+    }
+    const hasher = crypto.createHash("sha256");
+    const ioBuf = Buffer.allocUnsafe(256 * 1024);
+    let pos = 0;
+    while (pos < expectedSize) {
+      const toRead = Math.min(ioBuf.length, expectedSize - pos);
+      const n = fs.readSync(fd, ioBuf, 0, toRead, pos);
+      if (n <= 0) return false;
+      hasher.update(ioBuf.subarray(0, n));
+      pos += n;
+    }
+    const probe = Buffer.allocUnsafe(1);
+    if (fs.readSync(fd, probe, 0, 1, pos) > 0) return false;
+    const digest = hasher.digest("hex");
+    // Verify full 256-bit SHA-256 when 64-hex expectedHash is provided (or exact prefix length for legacy 24-hex callers)
+    return expected.length === 64 ? digest === expected : digest.slice(0, expected.length) === expected;
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function publishTempContentAddressedFile(
+  tmpPath,
+  targetDir,
+  hash,
+  ext,
+  expectedSize,
+  expectedFullHash = null,
+  { renameFn = null } = {}
+) {
+  const shortHash = String(hash || "").slice(0, 24);
+  const verifyHash = expectedFullHash || hash;
+  const finalPath = path.join(targetDir, `${shortHash}${ext}`);
+  const doRename = typeof renameFn === "function" ? renameFn : fs.renameSync;
+  if (verifyContentAddressedFile(finalPath, verifyHash, expectedSize)) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    return finalPath;
+  }
+  try {
+    doRename(tmpPath, finalPath);
+    return finalPath;
+  } catch (err) {
+    if (verifyContentAddressedFile(finalPath, verifyHash, expectedSize)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      return finalPath;
+    }
+    // Fail closed without non-atomic unlink(finalPath)+rename: clean up our temp file and propagate error!
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function snapshotFdToContentAddressedFile(
+  srcFd,
+  filename,
+  expectedSize,
+  expectedIdentity = null,
+  { blobsDir = null, maxBytes = 50 * 1024 * 1024, onBeforePostVerify = null } = {}
+) {
+  if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > maxBytes) {
+    throw new Error("目标大文件体积超过 50 MiB 预览上限。");
+  }
+  const rawExt = path.extname(String(filename || "")).toLowerCase();
+  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
+  const targetDir = blobsDir || path.join(getDataPaths().cacheDir, "mcp_blobs");
+  fs.mkdirSync(targetDir, { recursive: true });
+  // Always use .tmp_ prefix so pruneDirectory() excludes in-progress snapshots cleanly!
+  const tmpPath = path.join(targetDir, `.tmp_snap_${process.pid}_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`);
+  const hasher = crypto.createHash("sha256");
+  const ioBuf = Buffer.allocUnsafe(512 * 1024);
+  let totalRead = 0;
+  let dstFd = null;
+  try {
+    dstFd = fs.openSync(tmpPath, "wx", 0o600);
+    while (totalRead < expectedSize) {
+      const toRead = Math.min(ioBuf.length, expectedSize - totalRead);
+      const n = fs.readSync(srcFd, ioBuf, 0, toRead, totalRead);
+      if (n <= 0) {
+        throw new Error("目标大文件在读取期间被截断，请重新打开。");
+      }
+      totalRead += n;
+      if (totalRead > maxBytes) {
+        throw new Error("目标大文件体积超过 50 MiB 预览上限。");
+      }
+      const view = ioBuf.subarray(0, n);
+      hasher.update(view);
+      let off = 0;
+      while (off < n) {
+        off += fs.writeSync(dstFd, view, off, n - off);
+      }
+    }
+    const probe = Buffer.allocUnsafe(1);
+    if (fs.readSync(srcFd, probe, 0, 1, totalRead) > 0) {
+      throw new Error("目标大文件在读取期间发生变更，请重新打开。");
+    }
+    if (typeof onBeforePostVerify === "function") {
+      onBeforePostVerify(srcFd, totalRead);
+    }
+    // Re-check fstat(srcFd) AFTER full copy & BEFORE publishing snapshot (catches same-length in-place overwrites!)
+    if (expectedIdentity) {
+      const postFst = fs.fstatSync(srcFd, { bigint: true });
+      if (
+        !postFst.isFile() ||
+        postFst.size !== expectedIdentity.size ||
+        postFst.dev !== expectedIdentity.dev ||
+        postFst.ino !== expectedIdentity.ino ||
+        postFst.mtimeNs !== expectedIdentity.mtimeNs ||
+        postFst.ctimeNs !== expectedIdentity.ctimeNs
+      ) {
+        throw new Error("目标大文件在创建快照期间发生原地修改，已中止并丢弃临时文件，请重新确认。");
+      }
+    }
+    fs.closeSync(dstFd);
+    dstFd = null;
+    const fullHash = hasher.digest("hex");
+    const hash = fullHash.slice(0, 24);
+    const finalPath = publishTempContentAddressedFile(tmpPath, targetDir, hash, ext, totalRead, fullHash);
+    return { filePath: finalPath, hash, fullHash, ext, totalRead };
+  } catch (err) {
+    if (dstFd !== null) {
+      try {
+        fs.closeSync(dstFd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 export function pruneMcpBlobs() {
@@ -709,20 +1281,45 @@ function getEntrySize(fullPath) {
   return 0;
 }
 
-function pruneDirectory(dirPath, maxEntries, maxBytes = Infinity, skipNames = new Set()) {
+const STALE_TEMP_MAX_AGE_MS = 60 * 60 * 1000; // Minimum age guard before reaping a dead-PID crash leftover
+
+function parseTempOwnerPid(name) {
+  const m = String(name || "").match(/^\.(?:tmp|snap)_(?:[a-z]+_)?(\d+)_/);
+  if (!m) return null;
+  const pid = Number(m[1]);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+function pruneDirectory(dirPath, maxEntries, maxBytes = Infinity, skipNames = new Set(), { staleTempMaxAgeMs = STALE_TEMP_MAX_AGE_MS } = {}) {
   try {
-    const entries = fs
-      .readdirSync(dirPath)
-      .filter((name) => !skipNames.has(name) && !name.startsWith(".tmp_"))
-      .map((name) => {
-        const full = path.join(dirPath, name);
+    const now = Date.now();
+    const entries = [];
+    for (const name of fs.readdirSync(dirPath)) {
+      if (skipNames.has(name)) continue;
+      const full = path.join(dirPath, name);
+      if (name.startsWith(".tmp_") || name.startsWith(".snap_")) {
+        // NEVER reap a temp file unless we have POSITIVE evidence its owner PID is dead (AND aged past PID-reuse guard)!
+        // Any temp file owned by a live PID (even if paused >1h) or without a parseable owner PID is preserved!
         try {
-          const st = fs.statSync(full);
-          return { full, mtimeMs: st.mtimeMs, size: getEntrySize(full) };
+          const ownerPid = parseTempOwnerPid(name);
+          if (ownerPid !== null && !isProcessAlive(ownerPid)) {
+            const st = fs.lstatSync(full);
+            if (now - st.mtimeMs > staleTempMaxAgeMs) {
+              fs.rmSync(full, { recursive: true, force: true });
+            }
+          }
         } catch {
-          return { full, mtimeMs: 0, size: 0 };
+          // ignore busy or already-removed temp entry
         }
-      });
+        continue;
+      }
+      try {
+        const st = fs.statSync(full);
+        entries.push({ full, mtimeMs: st.mtimeMs, size: getEntrySize(full) });
+      } catch {
+        entries.push({ full, mtimeMs: 0, size: 0 });
+      }
+    }
 
     entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
     let totalBytes = 0;

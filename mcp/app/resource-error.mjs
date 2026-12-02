@@ -1,4 +1,6 @@
-export const MAX_MCP_APP_BYTES = 12 * 1024 * 1024;
+export const HOST_RESOURCE_READ_LIMIT_BYTES = 10 * 1024 * 1024;
+export const MAX_MCP_INLINE_BYTES = 12 * 1024 * 1024;
+export const MAX_MCP_APP_BYTES = 50 * 1024 * 1024;
 
 export function extractErrorText(err) {
   if (err == null) return "";
@@ -85,7 +87,8 @@ function stripPathsAndUrisForClassification(rawText, fileName = "") {
   if (!rawText) return "";
   let s = rawText;
   // 1. Replace scheme:// URIs while preserving a trailing ":" separator, and preserving a no-space ":reason"
-  //    suffix ONLY on host file URIs (antigravity-file:// or file://) outside any query (?...) or fragment (#...).
+  //    suffix ONLY on host file URIs (antigravity-file:// or file://) outside any query (?...) or fragment (#...)
+  //    and containing NO path separators ("/" or "\") inside the suffix.
   s = s.replace(/\b(antigravity-file|https?|file):\/\/[^\s"'<>)\]]+/gi, (match, scheme) => {
     const schemeEnd = match.indexOf("://") + 3;
     const rest = match.slice(schemeEnd);
@@ -93,7 +96,7 @@ function stripPathsAndUrisForClassification(rawText, fileName = "") {
       return " <URI>: ";
     }
     if (!/[?#]/.test(rest) && /^(?:antigravity-file|file)$/i.test(scheme)) {
-      const sepMatch = rest.match(/^([^?#]*\.[A-Za-z0-9]{1,10})(:[^/\\?#].*)$/);
+      const sepMatch = rest.match(/^([^?#]*\.[A-Za-z0-9]{1,10})(:[^/\\?#]+)$/);
       if (sepMatch) {
         return ` <URI>${sepMatch[2]} `;
       }
@@ -121,14 +124,61 @@ const OVERSIZE_TEXT_RE =
 const EXPIRED_HANDLE_TEXT_RE =
   /(?:resource\s+(?:not\s+found|expired|revoked|closed)|file\s+(?:not\s+found|expired)|handle\s+(?:expired|invalid|not\s+found|revoked|closed)|expired\s+(?:<URI>|handle|token|uri|resource)|no\s+such\s+(?:file|resource)|<URI>(?:\s*:\s*|\s+)(?:is\s+)?(?:not\s+found|expired|invalid|unknown|revoked|closed)|(?:http|status(?:\s+code)?)\s*[:=]?\s*404\b|\bENOENT\b)/i;
 
-export function formatResourceReadFailure(file, hostErr, cacheErr) {
-  const name = file?.name || "该文件";
+export function parseHostOversizeBytes(hostErr, fileName = "") {
+  const raw = extractErrorText(hostErr);
+  if (!raw) return null;
+  const scrubbed = stripPathsAndUrisForClassification(raw, fileName);
+  // Matches Antigravity host error: "... is 11433187 bytes, exceeds limit of 10485760"
+  const m = scrubbed.match(
+    /\b(\d{7,10})\s*bytes?\b[^\n]{0,60}?\bexceed(?:s|ed)?\b[^\n]{0,40}?\b(?:limit|max(?:imum)?|cap)(?:\s+of)?\s*(\d{7,10})(?:\s*bytes?)?\b/i
+  );
+  if (!m) return null;
+  const actualBytes = Number(m[1]);
+  const limitBytes = Number(m[2]);
+  if (
+    Number.isSafeInteger(actualBytes) &&
+    Number.isSafeInteger(limitBytes) &&
+    limitBytes > 0 &&
+    actualBytes > limitBytes
+  ) {
+    return { actualBytes, limitBytes };
+  }
+  return null;
+}
+
+export function classifyHostFailure(file, hostErr) {
   const rawHostMsg = extractErrorText(hostErr);
+  const parsed = parseStructuredErrorCode(hostErr);
+  let kind = parsed.kind;
+  if (!kind && rawHostMsg) {
+    const scrubbed = stripPathsAndUrisForClassification(rawHostMsg, file?.name || "");
+    if (OVERSIZE_TEXT_RE.test(scrubbed)) {
+      kind = "oversize";
+    } else if (EXPIRED_HANDLE_TEXT_RE.test(scrubbed)) {
+      kind = "expired";
+    }
+  }
+  return { kind, parsed, rawHostMsg };
+}
+
+export function isHostOversizeFailure(file, hostErr) {
+  return classifyHostFailure(file, hostErr).kind === "oversize";
+}
+
+export function shouldProbeHostLargeFile(file, hostErr) {
+  if (!isHostOversizeFailure(file, hostErr)) return null;
+  const info = parseHostOversizeBytes(hostErr, file?.name || "");
+  if (!info || info.limitBytes !== HOST_RESOURCE_READ_LIMIT_BYTES) return null;
+  return info;
+}
+
+export function formatResourceReadFailure(file, hostErr, cacheErr, extra = {}) {
+  const name = file?.name || "该文件";
+  const { kind, parsed, rawHostMsg } = classifyHostFailure(file, hostErr);
   const rawCacheMsg = extractErrorText(cacheErr);
   const hostMsg = rawHostMsg.length > 320 ? `${rawHostMsg.slice(0, 320)}…` : rawHostMsg;
   const cacheMsg = rawCacheMsg.length > 200 ? `${rawCacheMsg.slice(0, 200)}…` : rawCacheMsg;
 
-  const parsed = parseStructuredErrorCode(hostErr);
   const statusFallback = Number.isFinite(parsed.statusCode)
     ? parsed.statusCode >= 100 && parsed.statusCode <= 599
       ? `HTTP ${parsed.statusCode}`
@@ -137,23 +187,28 @@ export function formatResourceReadFailure(file, hostErr, cacheErr) {
   const hostDisplay = hostMsg || parsed.matchedDisplay || parsed.errCodeStr || statusFallback;
 
   if (hostDisplay) {
-    // 1. Explicit structured status/error code ALWAYS takes precedence over free-text heuristics.
-    let kind = parsed.kind;
-    if (!kind && rawHostMsg) {
-      // 2. Scrub paths/URIs/filenames BEFORE text classification so filename phrases cannot cause false positives.
-      const scrubbed = stripPathsAndUrisForClassification(rawHostMsg, file?.name || "");
-      if (OVERSIZE_TEXT_RE.test(scrubbed)) {
-        kind = "oversize";
-      } else if (EXPIRED_HANDLE_TEXT_RE.test(scrubbed)) {
-        kind = "expired";
-      }
-    }
-
     if (kind === "oversize") {
+      let extraHint = "";
+      if (extra?.candidateHint) {
+        const sizeStr = Number.isFinite(extra.candidateBytes) ? `${formatByteCount(extra.candidateBytes)} 字节` : "";
+        const mtimeStr = extra.candidateMtime ? ` · 修改于 ${extra.candidateMtime}` : "";
+        extraHint =
+          `已授权工作区匹配到唯一候选文件：${extra.candidateHint}（${sizeStr}${mtimeStr}）。\n` +
+          `请核对文件名与目录后，点击下方「确认并直接渲染该工作区文件」一键加载；若非目标文件，请点击「选择本地文件直接渲染」。\n`;
+      } else if (extra?.ambiguousCount >= 2) {
+        extraHint = `说明：在已注册工作区中发现 ${extra.ambiguousCount} 个同名且同体积的文件，为避免误读未自动匹配。\n`;
+      } else if (extra?.scanIncomplete) {
+        extraHint = `说明：工作区目录过大或部分子目录不可读，无法确认候选文件唯一性，请手动选择本地文件。\n`;
+      } else if (extra?.overLocalCapBytes) {
+        extraHint = `说明：该文件约 ${(Math.ceil((extra.overLocalCapBytes / (1024 * 1024)) * 100) / 100).toFixed(2)} MiB，超出内置 50 MiB 预览上限。\n`;
+      }
       return (
         `无法通过 MCP App 直接读取「${name}」：文件体积可能超出宿主单次读取上限（通常为 10 MiB）。\n` +
-        `宿主返回：${hostDisplay}\n\n` +
-        `建议：请改用侧边栏「File Preview」面板打开该文件（支持最大 50 MiB 的本地与远端文件）。`
+        `宿主返回：${hostDisplay}\n` +
+        extraHint +
+        (extra?.candidateHint
+          ? ""
+          : `\n建议：请点击下方「选择本地文件直接渲染」（或拖拽文件到此处，支持最大 50 MiB），或改用侧边栏「File Preview」面板打开。`)
       );
     }
     if (kind === "expired") {
@@ -166,12 +221,12 @@ export function formatResourceReadFailure(file, hostErr, cacheErr) {
     return (
       `宿主读取「${name}」失败：${hostDisplay}\n` +
       (cacheMsg ? `（会话缓存无可用副本：${cacheMsg}）\n\n` : "\n") +
-      `建议：请重新点击该文件打开；若文件体积大于 10 MiB，请改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
+      `建议：请重新点击该文件打开；若文件体积大于 10 MiB，请点击下方「选择本地文件直接渲染」或改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
     );
   }
   return (
     `无法读取「${name}」：宿主未返回文件内容，且会话缓存无可用副本` +
     (cacheMsg ? `（${cacheMsg}）` : "") +
-    `。\n\n建议：请重新点击文件打开；若文件体积大于 10 MiB，请改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
+    `。\n\n建议：请重新点击文件打开；若文件体积大于 10 MiB，请点击下方「选择本地文件直接渲染」或改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
   );
 }
