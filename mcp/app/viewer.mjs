@@ -17,7 +17,7 @@ import * as pdfjsWorker from "../../sidecars/file_preview/node_modules/pdfjs-dis
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.3.0";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.1";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -834,39 +834,333 @@ function applyHtmlViewportMode() {
 // 1A. SAFE STATIC HTML VIEWER (Scriptless sandbox="" iframe + CSP + DOMPurify)
 // =========================================================================
 
+// Strict zero-network static HTML/SVG sanitizer for Safe Static mode:
+// Preserves all SVG geometry/typography attributes (viewBox, x, y, width, height, x1/y1/x2/y2, cx/cy/r, d, points,
+// font-size, text-anchor, etc.) while enforcing zero external/relative URIs via scoped `uponSanitizeAttribute` hook!
+const STATIC_SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+const STATIC_SAFE_FRAGMENT_RE = /^#[^\s\u0000-\u001f]*$/;
+const STATIC_STRICT_SVG_ID_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const STATIC_BLOCKED_URI_ATTRS = new Set([
+  "srcset",
+  "poster",
+  "action",
+  "formaction",
+  "data",
+  "cite",
+  "longdesc",
+  "ping",
+  "background",
+  "profile",
+  "codebase",
+  "manifest",
+  "usemap",
+  "archive",
+  "classid",
+  "icon",
+  "dynsrc",
+  "lowsrc",
+]);
+const STATIC_SVG_URL_REF_ATTRS = new Set([
+  "fill",
+  "stroke",
+  "filter",
+  "clip-path",
+  "mask",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+  "cursor",
+  "shape-outside",
+  "offset-path",
+]);
+const STATIC_FORBID_TAGS = [
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "base",
+  "meta",
+  "form",
+  "link",
+  "noscript",
+  "animate",
+  "set",
+  "animatemotion",
+  "animatetransform",
+  "mpath",
+  "discard",
+  "handler",
+  "listener",
+];
+const STATIC_FORBID_ATTR = [
+  "onerror",
+  "onload",
+  "onclick",
+  "onmouseover",
+  "onmouseenter",
+  "onfocus",
+  "onblur",
+  "onchange",
+  "onsubmit",
+  "formaction",
+  "srcdoc",
+  "ping",
+  "background",
+  "dynsrc",
+  "lowsrc",
+  "xml:base",
+];
+
+function decodeAllViewerCssEscapes(str) {
+  return String(str || "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/\\(.)/g, "$1");
+}
+
+function normalizeViewerCssControlEscapes(str) {
+  return String(str || "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?/g, (m, hex) => {
+      const cp = parseInt(hex, 16);
+      if (cp >= 0x20 && cp <= 0x7e && cp !== 0x22 && cp !== 0x27 && cp !== 0x5c) {
+        return String.fromCharCode(cp);
+      }
+      return m;
+    })
+    .replace(/\\([A-Za-z0-9@()/:.#_-])/g, "$1");
+}
+
+function scanViewerBalancedCssParenEnd(src, openIdx) {
+  let depth = 0;
+  let quote = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src.charCodeAt(i);
+    if (quote) {
+      if (ch === 92 && i + 1 < src.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = 0;
+      continue;
+    }
+    if (ch === 34 || ch === 39) {
+      quote = ch;
+    } else if (ch === 40) {
+      depth++;
+    } else if (ch === 41) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function stripViewerBalancedCssFunction(css, fnNameRe, replacement) {
+  let out = "";
+  let pos = 0;
+  fnNameRe.lastIndex = 0;
+  let m;
+  while ((m = fnNameRe.exec(css)) !== null) {
+    const fnStart = m.index + (m[1] ? m[1].length : 0);
+    const openIdx = m.index + m[0].length - 1;
+    out += css.slice(pos, fnStart);
+    const closeIdx = scanViewerBalancedCssParenEnd(css, openIdx);
+    out += replacement;
+    if (closeIdx < 0) {
+      pos = css.length;
+      break;
+    }
+    pos = closeIdx + 1;
+    fnNameRe.lastIndex = pos;
+  }
+  out += css.slice(pos);
+  return out;
+}
+
+function sanitizeViewerCssUrlFunctions(css, { allowRasterDataUri = true } = {}) {
+  const urlRe = /(^|[^A-Za-z0-9_-])url\s*\(/gi;
+  let out = "";
+  let pos = 0;
+  let m;
+  while ((m = urlRe.exec(css)) !== null) {
+    const fnStart = m.index + (m[1] ? m[1].length : 0);
+    const openIdx = m.index + m[0].length - 1;
+    out += css.slice(pos, fnStart);
+    const closeIdx = scanViewerBalancedCssParenEnd(css, openIdx);
+    if (closeIdx < 0) {
+      out += "none";
+      pos = css.length;
+      break;
+    }
+    const rawInner = css.slice(openIdx + 1, closeIdx).trim();
+    const unquoted =
+      rawInner.length >= 2 &&
+      ((rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+        (rawInner.startsWith("'") && rawInner.endsWith("'")))
+        ? rawInner.slice(1, -1).trim()
+        : rawInner;
+    const decoded = decodeAllViewerCssEscapes(unquoted).trim();
+    if (STATIC_STRICT_SVG_ID_REF_RE.test(unquoted) && STATIC_STRICT_SVG_ID_REF_RE.test(decoded)) {
+      out += `url(${decoded})`;
+    } else if (
+      allowRasterDataUri &&
+      STATIC_SAFE_RASTER_DATA_URI_RE.test(unquoted) &&
+      STATIC_SAFE_RASTER_DATA_URI_RE.test(decoded)
+    ) {
+      out += `url("${decoded.replace(/\s+/g, "")}")`;
+    } else {
+      out += "none";
+    }
+    pos = closeIdx + 1;
+    urlRe.lastIndex = pos;
+  }
+  out += css.slice(pos);
+  return out;
+}
+
+function sanitizeViewerSvgUrlRefAttr(rawVal) {
+  const norm = normalizeViewerCssControlEscapes(rawVal).trim();
+  const urlRe = /(^|[^A-Za-z0-9_-])url\s*\(/gi;
+  let out = "";
+  let pos = 0;
+  let m;
+  while ((m = urlRe.exec(norm)) !== null) {
+    const fnStart = m.index + (m[1] ? m[1].length : 0);
+    const openIdx = m.index + m[0].length - 1;
+    out += norm.slice(pos, fnStart);
+    const closeIdx = scanViewerBalancedCssParenEnd(norm, openIdx);
+    if (closeIdx < 0) return null;
+    const rawInner = norm.slice(openIdx + 1, closeIdx).trim();
+    const unquoted =
+      rawInner.length >= 2 &&
+      ((rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+        (rawInner.startsWith("'") && rawInner.endsWith("'")))
+        ? rawInner.slice(1, -1).trim()
+        : rawInner;
+    const decoded = decodeAllViewerCssEscapes(unquoted).trim();
+    if (!STATIC_STRICT_SVG_ID_REF_RE.test(unquoted) || !STATIC_STRICT_SVG_ID_REF_RE.test(decoded)) {
+      return null;
+    }
+    out += `url(${decoded})`;
+    pos = closeIdx + 1;
+    urlRe.lastIndex = pos;
+  }
+  out += norm.slice(pos);
+  return out;
+}
+
 function sanitizeCssForStatic(cssText) {
   if (!cssText) return "";
-  return String(cssText)
+  let s = normalizeViewerCssControlEscapes(cssText);
+  s = s
     .replace(/<\/style/gi, "<\\/style")
-    .replace(/@import\b[^;]+;?/gi, "")
-    .replace(/expression\s*\([^)]*\)/gi, "")
-    .replace(/behavior\s*:[^;]+;?/gi, "")
-    .replace(/-moz-binding\s*:[^;]+;?/gi, "")
-    .replace(/url\s*\(\s*['"]?\s*javascript:[^)]*\)/gi, "none");
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, "")
+    .replace(/@charset\b[^;{}]*(?:;|$)/gi, "")
+    .replace(/behavior\s*:[^;{}]*;?/gi, "")
+    .replace(/-moz-binding\s*:[^;{}]*;?/gi, "");
+  s = stripViewerBalancedCssFunction(s, /(^|[^A-Za-z0-9_-])expression\s*\(/gi, "none");
+  s = stripViewerBalancedCssFunction(s, /(^|[^A-Za-z0-9_-])(?:-webkit-)?image-set\s*\(/gi, "none");
+  s = sanitizeViewerCssUrlFunctions(s, { allowRasterDataUri: true });
+  return s.replace(/<\/style/gi, "<\\/style");
 }
 
 function buildSafeStaticHtmlDoc(rawHtml) {
+  const attrHook = (currentNode, data) => {
+    const rawName = String(data.attrName || "").toLowerCase();
+    const localName = rawName.includes(":") ? rawName.split(":").pop() : rawName;
+    const tagName = String(currentNode?.tagName || "").toLowerCase();
+    const val = String(data.attrValue || "").trim();
+
+    if (rawName === "xml:base" || localName === "base") {
+      data.keepAttr = false;
+      data.attrValue = "";
+      return;
+    }
+
+    if (localName === "href") {
+      if (tagName === "a" || tagName === "area") {
+        if (!STATIC_SAFE_FRAGMENT_RE.test(val)) {
+          data.keepAttr = false;
+          data.attrValue = "";
+          if (val) {
+            try {
+              currentNode.setAttribute("data-blocked-url", val);
+              currentNode.setAttribute("title", "安全静态模式已禁用外链跳转");
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return;
+      }
+      if (tagName === "image" || tagName === "feimage") {
+        if (!STATIC_SAFE_RASTER_DATA_URI_RE.test(val)) {
+          data.keepAttr = false;
+          data.attrValue = "";
+        }
+        return;
+      }
+      if (!STATIC_STRICT_SVG_ID_REF_RE.test(val)) {
+        data.keepAttr = false;
+        data.attrValue = "";
+      }
+      return;
+    }
+
+    if (localName === "src") {
+      if (tagName === "img" && STATIC_SAFE_RASTER_DATA_URI_RE.test(val)) {
+        return;
+      }
+      data.keepAttr = false;
+      data.attrValue = "";
+      return;
+    }
+
+    if (STATIC_BLOCKED_URI_ATTRS.has(localName)) {
+      data.keepAttr = false;
+      data.attrValue = "";
+      return;
+    }
+
+    if (rawName === "style") {
+      data.attrValue = sanitizeCssForStatic(val);
+      return;
+    }
+
+    if (STATIC_SVG_URL_REF_ATTRS.has(localName)) {
+      const norm = normalizeViewerCssControlEscapes(val);
+      if (/(?:^|[^A-Za-z0-9_-])url\s*\(/i.test(norm)) {
+        const safeRef = sanitizeViewerSvgUrlRefAttr(val);
+        if (safeRef === null) {
+          data.keepAttr = false;
+          data.attrValue = "";
+        } else {
+          data.attrValue = safeRef;
+        }
+      }
+    }
+  };
+
   // Single-pass inert sanitization via DOMPurify (WHOLE_DOCUMENT + RETURN_DOM — ZERO raw pre-sanitization DOMParser!)
-  const cleanRoot = DOMPurify.sanitize(String(rawHtml || ""), {
-    WHOLE_DOCUMENT: true,
-    RETURN_DOM: true,
-    ADD_TAGS: ["style"],
-    FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
-    FORBID_ATTR: [
-      "onerror",
-      "onload",
-      "onclick",
-      "onmouseover",
-      "onmouseenter",
-      "onfocus",
-      "onblur",
-      "onchange",
-      "onsubmit",
-      "formaction",
-      "srcdoc",
-    ],
-    ALLOWED_URI_REGEXP: /^(?:#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
-  });
+  let cleanRoot;
+  DOMPurify.addHook("uponSanitizeAttribute", attrHook);
+  try {
+    cleanRoot = DOMPurify.sanitize(String(rawHtml || ""), {
+      WHOLE_DOCUMENT: true,
+      RETURN_DOM: true,
+      ADD_TAGS: ["style"],
+      FORBID_TAGS: STATIC_FORBID_TAGS,
+      FORBID_ATTR: STATIC_FORBID_ATTR,
+    });
+  } finally {
+    DOMPurify.removeHook("uponSanitizeAttribute", attrHook);
+  }
 
   let combinedCss = "";
   cleanRoot.querySelectorAll("style").forEach((st) => {
@@ -878,15 +1172,13 @@ function buildSafeStaticHtmlDoc(rawHtml) {
   const XLINK_NS = "http://www.w3.org/1999/xlink";
   bodyEl.querySelectorAll("a, area").forEach((a) => {
     const href = (a.getAttribute("href") || a.getAttributeNS(XLINK_NS, "href") || a.getAttribute("xlink:href") || "").trim();
+    a.removeAttribute("target");
     if (!href) return;
-    if (href.startsWith("#")) {
-      a.removeAttribute("target");
-    } else {
+    if (!STATIC_SAFE_FRAGMENT_RE.test(href)) {
       // Zero-network safe-static guarantee: neutralize HTML href AND SVG xlink:href (only #fragment stays navigable)
       a.removeAttribute("href");
       a.removeAttribute("xlink:href");
       a.removeAttributeNS(XLINK_NS, "href");
-      a.removeAttribute("target");
       a.setAttribute("data-blocked-url", href);
       a.setAttribute("title", "安全静态模式已禁用外链跳转");
     }
@@ -899,7 +1191,7 @@ function buildSafeStaticHtmlDoc(rawHtml) {
   <meta charset="utf-8" />
   <base href="about:srcdoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri about:; form-action 'none';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri about:; form-action 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';" />
   <style>
     html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
     img, svg, video { max-width: 100%; }

@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.5.0" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.1" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -534,7 +534,7 @@ function syncSettingsUi() {
   els.btnSetLayoutSplit.classList.toggle("active", layout === "split");
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.5.0";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.1";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -1267,7 +1267,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.5.0")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.1")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -1521,41 +1521,337 @@ async function renderTabContent(tab, isRefresh = false, myGen = tab.loadGen) {
 // 1. HTML Viewer (Opaque-Origin Sandbox per Pane)
 // =========================================================================
 
-// Real browser HTML5 DOMParser + DOMPurify + inert <template> sanitizer for default scriptless remote SSH HTML:
-// Zero reliance on regex/comment scanning — removes all scripts/meta/base/forms/frames and neutralizes all external href & xlink:href!
+// Strict zero-network static HTML/SVG sanitizer for default scriptless remote SSH HTML:
+// Uses DOMPurify default non-URI attribute handling (preserving all SVG geometry/typography attrs such as
+// viewBox, x, y, width, height, x1/y1/x2/y2, cx/cy/r, d, points, font-size, text-anchor) combined with a scoped
+// `uponSanitizeAttribute` hook that strictly enforces zero external/relative URIs across HTML, SVG, and inline CSS!
+const STATIC_SAFE_RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+const STATIC_SAFE_FRAGMENT_RE = /^#[^\s\u0000-\u001f]*$/;
+const STATIC_STRICT_SVG_ID_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const STATIC_BLOCKED_URI_ATTRS = new Set([
+  "srcset",
+  "poster",
+  "action",
+  "formaction",
+  "data",
+  "cite",
+  "longdesc",
+  "ping",
+  "background",
+  "profile",
+  "codebase",
+  "manifest",
+  "usemap",
+  "archive",
+  "classid",
+  "icon",
+  "dynsrc",
+  "lowsrc",
+]);
+const STATIC_SVG_URL_REF_ATTRS = new Set([
+  "fill",
+  "stroke",
+  "filter",
+  "clip-path",
+  "mask",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+  "cursor",
+  "shape-outside",
+  "offset-path",
+]);
+const STATIC_FORBID_TAGS = [
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "base",
+  "meta",
+  "form",
+  "link",
+  "noscript",
+  "animate",
+  "set",
+  "animatemotion",
+  "animatetransform",
+  "mpath",
+  "discard",
+  "handler",
+  "listener",
+];
+const STATIC_FORBID_ATTR = [
+  "onerror",
+  "onload",
+  "onclick",
+  "onmouseover",
+  "onmouseenter",
+  "onfocus",
+  "onblur",
+  "onchange",
+  "onsubmit",
+  "formaction",
+  "srcdoc",
+  "ping",
+  "background",
+  "dynsrc",
+  "lowsrc",
+  "xml:base",
+];
+
+function decodeAllCssEscapes(str) {
+  return String(str || "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/\\(.)/g, "$1");
+}
+
+function normalizeCssControlEscapes(str) {
+  return String(str || "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?/g, (m, hex) => {
+      const cp = parseInt(hex, 16);
+      if (cp >= 0x20 && cp <= 0x7e && cp !== 0x22 && cp !== 0x27 && cp !== 0x5c) {
+        return String.fromCharCode(cp);
+      }
+      return m;
+    })
+    .replace(/\\([A-Za-z0-9@()/:.#_-])/g, "$1");
+}
+
+function scanBalancedCssParenEnd(src, openIdx) {
+  let depth = 0;
+  let quote = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src.charCodeAt(i);
+    if (quote) {
+      if (ch === 92 && i + 1 < src.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = 0;
+      continue;
+    }
+    if (ch === 34 || ch === 39) {
+      quote = ch;
+    } else if (ch === 40) {
+      depth++;
+    } else if (ch === 41) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function stripBalancedCssFunction(css, fnNameRe, replacement) {
+  let out = "";
+  let pos = 0;
+  fnNameRe.lastIndex = 0;
+  let m;
+  while ((m = fnNameRe.exec(css)) !== null) {
+    const matchStart = m.index;
+    const prefixLen = m[1] ? m[1].length : 0;
+    const fnStart = matchStart + prefixLen;
+    const openIdx = matchStart + m[0].length - 1;
+    out += css.slice(pos, fnStart);
+    const closeIdx = scanBalancedCssParenEnd(css, openIdx);
+    out += replacement;
+    if (closeIdx < 0) {
+      pos = css.length;
+      break;
+    }
+    pos = closeIdx + 1;
+    fnNameRe.lastIndex = pos;
+  }
+  out += css.slice(pos);
+  return out;
+}
+
+function sanitizeCssUrlFunctions(css, { allowRasterDataUri = true } = {}) {
+  const urlRe = /(^|[^A-Za-z0-9_-])url\s*\(/gi;
+  let out = "";
+  let pos = 0;
+  let m;
+  while ((m = urlRe.exec(css)) !== null) {
+    const fnStart = m.index + (m[1] ? m[1].length : 0);
+    const openIdx = m.index + m[0].length - 1;
+    out += css.slice(pos, fnStart);
+    const closeIdx = scanBalancedCssParenEnd(css, openIdx);
+    if (closeIdx < 0) {
+      out += "none";
+      pos = css.length;
+      break;
+    }
+    const rawInner = css.slice(openIdx + 1, closeIdx).trim();
+    const unquoted =
+      rawInner.length >= 2 &&
+      ((rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+        (rawInner.startsWith("'") && rawInner.endsWith("'")))
+        ? rawInner.slice(1, -1).trim()
+        : rawInner;
+    const decoded = decodeAllCssEscapes(unquoted).trim();
+    if (STATIC_STRICT_SVG_ID_REF_RE.test(unquoted) && STATIC_STRICT_SVG_ID_REF_RE.test(decoded)) {
+      out += `url(${decoded})`;
+    } else if (
+      allowRasterDataUri &&
+      STATIC_SAFE_RASTER_DATA_URI_RE.test(unquoted) &&
+      STATIC_SAFE_RASTER_DATA_URI_RE.test(decoded)
+    ) {
+      out += `url("${decoded.replace(/\s+/g, "")}")`;
+    } else {
+      out += "none";
+    }
+    pos = closeIdx + 1;
+    urlRe.lastIndex = pos;
+  }
+  out += css.slice(pos);
+  return out;
+}
+
+function sanitizeSvgUrlRefAttr(rawVal) {
+  const norm = normalizeCssControlEscapes(rawVal).trim();
+  const urlRe = /(^|[^A-Za-z0-9_-])url\s*\(/gi;
+  let out = "";
+  let pos = 0;
+  let m;
+  while ((m = urlRe.exec(norm)) !== null) {
+    const fnStart = m.index + (m[1] ? m[1].length : 0);
+    const openIdx = m.index + m[0].length - 1;
+    out += norm.slice(pos, fnStart);
+    const closeIdx = scanBalancedCssParenEnd(norm, openIdx);
+    if (closeIdx < 0) return null;
+    const rawInner = norm.slice(openIdx + 1, closeIdx).trim();
+    const unquoted =
+      rawInner.length >= 2 &&
+      ((rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+        (rawInner.startsWith("'") && rawInner.endsWith("'")))
+        ? rawInner.slice(1, -1).trim()
+        : rawInner;
+    const decoded = decodeAllCssEscapes(unquoted).trim();
+    if (!STATIC_STRICT_SVG_ID_REF_RE.test(unquoted) || !STATIC_STRICT_SVG_ID_REF_RE.test(decoded)) {
+      return null;
+    }
+    out += `url(${decoded})`;
+    pos = closeIdx + 1;
+    urlRe.lastIndex = pos;
+  }
+  out += norm.slice(pos);
+  return out;
+}
+
 function sanitizeRemoteStaticCss(cssText) {
   if (!cssText) return "";
-  return String(cssText)
+  let s = normalizeCssControlEscapes(cssText);
+  s = s
     .replace(/<\/style/gi, "<\\/style")
-    .replace(/@import\b[^;]+;?/gi, "")
-    .replace(/expression\s*\([^)]*\)/gi, "")
-    .replace(/behavior\s*:[^;]+;?/gi, "")
-    .replace(/-moz-binding\s*:[^;]+;?/gi, "")
-    .replace(/url\s*\(\s*['"]?\s*(?:https?:|\/\/|javascript:)[^)]*\)/gi, "none");
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, "")
+    .replace(/@charset\b[^;{}]*(?:;|$)/gi, "")
+    .replace(/behavior\s*:[^;{}]*;?/gi, "")
+    .replace(/-moz-binding\s*:[^;{}]*;?/gi, "");
+  s = stripBalancedCssFunction(s, /(^|[^A-Za-z0-9_-])expression\s*\(/gi, "none");
+  s = stripBalancedCssFunction(s, /(^|[^A-Za-z0-9_-])(?:-webkit-)?image-set\s*\(/gi, "none");
+  s = sanitizeCssUrlFunctions(s, { allowRasterDataUri: true });
+  return s.replace(/<\/style/gi, "<\\/style");
 }
 
 function buildSafeRemoteStaticHtmlDoc(rawHtml) {
+  const dp = window.DOMPurify;
+  const attrHook = (currentNode, data) => {
+    const rawName = String(data.attrName || "").toLowerCase();
+    const localName = rawName.includes(":") ? rawName.split(":").pop() : rawName;
+    const tagName = String(currentNode?.tagName || "").toLowerCase();
+    const val = String(data.attrValue || "").trim();
+
+    if (rawName === "xml:base" || localName === "base") {
+      data.keepAttr = false;
+      data.attrValue = "";
+      return;
+    }
+
+    if (localName === "href") {
+      if (tagName === "a" || tagName === "area") {
+        if (!STATIC_SAFE_FRAGMENT_RE.test(val)) {
+          data.keepAttr = false;
+          data.attrValue = "";
+          if (val) {
+            try {
+              currentNode.setAttribute("data-blocked-url", val);
+              currentNode.setAttribute("title", "远程安全静态模式已禁用外链跳转");
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return;
+      }
+      if (tagName === "image" || tagName === "feimage") {
+        if (!STATIC_SAFE_RASTER_DATA_URI_RE.test(val)) {
+          data.keepAttr = false;
+          data.attrValue = "";
+        }
+        return;
+      }
+      if (!STATIC_STRICT_SVG_ID_REF_RE.test(val)) {
+        data.keepAttr = false;
+        data.attrValue = "";
+      }
+      return;
+    }
+
+    if (localName === "src") {
+      if (tagName === "img" && STATIC_SAFE_RASTER_DATA_URI_RE.test(val)) {
+        return;
+      }
+      data.keepAttr = false;
+      data.attrValue = "";
+      return;
+    }
+
+    if (STATIC_BLOCKED_URI_ATTRS.has(localName)) {
+      data.keepAttr = false;
+      data.attrValue = "";
+      return;
+    }
+
+    if (rawName === "style") {
+      data.attrValue = sanitizeRemoteStaticCss(val);
+      return;
+    }
+
+    if (STATIC_SVG_URL_REF_ATTRS.has(localName)) {
+      const norm = normalizeCssControlEscapes(val);
+      if (/(?:^|[^A-Za-z0-9_-])url\s*\(/i.test(norm)) {
+        const safeRef = sanitizeSvgUrlRefAttr(val);
+        if (safeRef === null) {
+          data.keepAttr = false;
+          data.attrValue = "";
+        } else {
+          data.attrValue = safeRef;
+        }
+      }
+    }
+  };
+
   // Single-pass inert sanitization via DOMPurify (WHOLE_DOCUMENT + RETURN_DOM, ZERO raw pre-sanitization DOMParser!)
-  const cleanRoot = window.DOMPurify.sanitize(String(rawHtml || ""), {
-    WHOLE_DOCUMENT: true,
-    RETURN_DOM: true,
-    ADD_TAGS: ["style"],
-    FORBID_TAGS: ["script", "iframe", "object", "embed", "base", "meta", "form", "link", "noscript"],
-    FORBID_ATTR: [
-      "onerror",
-      "onload",
-      "onclick",
-      "onmouseover",
-      "onmouseenter",
-      "onfocus",
-      "onblur",
-      "onchange",
-      "onsubmit",
-      "formaction",
-      "srcdoc",
-    ],
-    ALLOWED_URI_REGEXP: /^(?:#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
-  });
+  let cleanRoot;
+  dp.addHook("uponSanitizeAttribute", attrHook);
+  try {
+    cleanRoot = dp.sanitize(String(rawHtml || ""), {
+      WHOLE_DOCUMENT: true,
+      RETURN_DOM: true,
+      ADD_TAGS: ["style"],
+      FORBID_TAGS: STATIC_FORBID_TAGS,
+      FORBID_ATTR: STATIC_FORBID_ATTR,
+    });
+  } finally {
+    dp.removeHook("uponSanitizeAttribute", attrHook);
+  }
   let combinedCss = "";
   cleanRoot.querySelectorAll("style").forEach((st) => {
     combinedCss += `\n${sanitizeRemoteStaticCss(st.textContent || "")}\n`;
@@ -1565,14 +1861,12 @@ function buildSafeRemoteStaticHtmlDoc(rawHtml) {
   const XLINK_NS = "http://www.w3.org/1999/xlink";
   bodyEl.querySelectorAll("a, area").forEach((a) => {
     const href = (a.getAttribute("href") || a.getAttributeNS(XLINK_NS, "href") || a.getAttribute("xlink:href") || "").trim();
+    a.removeAttribute("target");
     if (!href) return;
-    if (href.startsWith("#")) {
-      a.removeAttribute("target");
-    } else {
+    if (!STATIC_SAFE_FRAGMENT_RE.test(href)) {
       a.removeAttribute("href");
       a.removeAttribute("xlink:href");
       a.removeAttributeNS(XLINK_NS, "href");
-      a.removeAttribute("target");
       a.setAttribute("data-blocked-url", href);
       a.setAttribute("title", "远程安全静态模式已禁用外链跳转");
     }
@@ -1671,6 +1965,13 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   };
 
   updateToolbar();
+
+  if (hasClassificationConflict) {
+    setPaneNotice(
+      tab,
+      "检测到前后端来源分类不一致（若刚升级插件，请重启或重新打开 File Preview 侧边栏以加载新版后端），当前已锁定零脚本安全沙箱。"
+    );
+  }
 
   if (st.htmlViewMode === "source") {
     const scroll = document.createElement("div");
@@ -3100,14 +3401,91 @@ function renderMarkdownViewer(tab, data, meta) {
     typeof window.DOMPurify.sanitize === "function"
   ) {
     const rawHtml = window.marked.parse(data.content || "", { gfm: true, breaks: false });
-    body.innerHTML = window.DOMPurify.sanitize(rawHtml, {
-      FORBID_TAGS: ["script", "iframe", "object", "embed", "form", "style", "meta", "base"],
-      FORBID_ATTR: ["style", "onerror", "onload", "onclick", "onmouseover", "onfocus", "formaction"],
-      ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|#|data:image\/(?:png|jpeg|jpg|gif|webp);base64,)/i,
-    });
-    body.querySelectorAll("a[href]").forEach((a) => {
-      a.setAttribute("rel", "noopener noreferrer");
-      a.setAttribute("target", "_blank");
+    const isRemoteMd = Boolean(tab.isRemote || meta.isRemote);
+    const MD_SAFE_LINK_RE = /^(?:https?:|mailto:|#)/i;
+    const MD_LOCAL_IMG_RE = /^(?:https?:|data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+)$/i;
+    const mdAttrHook = (currentNode, hookData) => {
+      const rawName = String(hookData.attrName || "").toLowerCase();
+      const localName = rawName.includes(":") ? rawName.split(":").pop() : rawName;
+      const tagName = String(currentNode?.tagName || "").toLowerCase();
+      const val = String(hookData.attrValue || "").trim();
+      if (rawName === "xml:base" || localName === "base") {
+        hookData.keepAttr = false;
+        hookData.attrValue = "";
+        return;
+      }
+      if (localName === "href") {
+        if (tagName === "a" || tagName === "area") {
+          // Namespaced SVG xlink:href in Markdown only permits internal #fragment; plain href allows https/http/mailto/#
+          const allowed = rawName === "href" ? MD_SAFE_LINK_RE.test(val) : STATIC_SAFE_FRAGMENT_RE.test(val);
+          if (!allowed) {
+            hookData.keepAttr = false;
+            hookData.attrValue = "";
+          }
+          return;
+        }
+        if (tagName === "image" || tagName === "feimage") {
+          if (!STATIC_SAFE_RASTER_DATA_URI_RE.test(val)) {
+            hookData.keepAttr = false;
+            hookData.attrValue = "";
+          }
+          return;
+        }
+        if (!STATIC_STRICT_SVG_ID_REF_RE.test(val)) {
+          hookData.keepAttr = false;
+          hookData.attrValue = "";
+        }
+        return;
+      }
+      if (localName === "src") {
+        const allowImg = isRemoteMd ? STATIC_SAFE_RASTER_DATA_URI_RE.test(val) : MD_LOCAL_IMG_RE.test(val);
+        if (!(tagName === "img" && allowImg)) {
+          hookData.keepAttr = false;
+          hookData.attrValue = "";
+        }
+        return;
+      }
+      if (STATIC_BLOCKED_URI_ATTRS.has(localName)) {
+        hookData.keepAttr = false;
+        hookData.attrValue = "";
+        return;
+      }
+      if (STATIC_SVG_URL_REF_ATTRS.has(localName)) {
+        const norm = normalizeCssControlEscapes(val);
+        if (/(?:^|[^A-Za-z0-9_-])url\s*\(/i.test(norm)) {
+          const safeRef = sanitizeSvgUrlRefAttr(val);
+          if (safeRef === null) {
+            hookData.keepAttr = false;
+            hookData.attrValue = "";
+          } else {
+            hookData.attrValue = safeRef;
+          }
+        }
+      }
+    };
+    window.DOMPurify.addHook("uponSanitizeAttribute", mdAttrHook);
+    try {
+      body.innerHTML = window.DOMPurify.sanitize(rawHtml, {
+        FORBID_TAGS: [...STATIC_FORBID_TAGS, "style"],
+        FORBID_ATTR: [...STATIC_FORBID_ATTR, "style"],
+      });
+    } finally {
+      window.DOMPurify.removeHook("uponSanitizeAttribute", mdAttrHook);
+    }
+    const XLINK_NS = "http://www.w3.org/1999/xlink";
+    body.querySelectorAll("a, area").forEach((a) => {
+      const xh = (a.getAttributeNS(XLINK_NS, "href") || a.getAttribute("xlink:href") || "").trim();
+      if (xh && !STATIC_SAFE_FRAGMENT_RE.test(xh)) {
+        a.removeAttribute("xlink:href");
+        a.removeAttributeNS(XLINK_NS, "href");
+      }
+      const h = (a.getAttribute("href") || "").trim();
+      if (!h || h.startsWith("#")) {
+        a.removeAttribute("target");
+      } else {
+        a.setAttribute("rel", "noopener noreferrer");
+        a.setAttribute("target", "_blank");
+      }
     });
     body.querySelectorAll("table").forEach((tbl) => {
       const wrap = document.createElement("div");
@@ -3354,7 +3732,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.5.0"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.1"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;

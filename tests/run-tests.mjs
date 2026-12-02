@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -29,6 +29,7 @@ import {
   getRecoveryJournalPath,
   isValidSemver,
   performPluginUpdate,
+  pruneLegacyPreBundleArtifacts,
   recoverInterruptedUpdateIfNeeded,
   safeExtractZipBuffer,
 } from "../sidecars/file_preview/lib/plugin-updater.mjs";
@@ -399,7 +400,11 @@ try {
     );
     assert.ok(noComments.includes('? "allow-scripts"'), "Remote HTML opt-in must use minimal sandbox='allow-scripts'");
     assert.ok(noComments.includes("htmlAllowScripts: !isRemote"), "Remote HTML must default to scriptless sandbox");
-    assert.ok(noComments.includes("DOMPurify.sanitize"), "Markdown rendering must sanitize via DOMPurify");
+    assert.ok(noComments.includes("DOMPurify.sanitize") || noComments.includes("dp.sanitize("), "Markdown/HTML rendering must sanitize via DOMPurify");
+    assert.ok(!noComments.includes("ALLOWED_URI_REGEXP"), "Sidecar UI must NOT pass narrow ALLOWED_URI_REGEXP that strips inline SVG geometry attributes");
+    assert.ok(noComments.includes('addHook("uponSanitizeAttribute"'), "Sidecar UI must enforce URI/SVG restrictions via uponSanitizeAttribute hook");
+    assert.ok(noComments.includes('removeHook("uponSanitizeAttribute"'), "Sidecar UI must remove DOMPurify hook in finally");
+    assert.ok(noComments.includes('"animate"') && noComments.includes('"set"'), "Sidecar static HTML sanitizer must forbid SVG SMIL animation tags");
     assert.ok(noComments.includes("excel-grid-canvas"), "Compact scrollable spreadsheet canvas missing");
     assert.ok(noComments.includes("复制绝对路径"), "Right-click Copy Path menu missing");
     assert.ok(noComments.includes("复制相对路径"), "Right-click Copy Relative Path menu missing");
@@ -435,6 +440,10 @@ try {
     );
     assert.ok(srcNoComments.includes("connect-src 'none'"), "Interactive MCP App HTML must restrict subresource/Fetch CSP");
     assert.ok(srcNoComments.includes("injectInteractiveOpaqueShim"), "Opaque storage/history shim missing");
+    assert.ok(!srcNoComments.includes("ALLOWED_URI_REGEXP"), "MCP App viewer must NOT pass narrow ALLOWED_URI_REGEXP that strips inline SVG geometry attributes");
+    assert.ok(srcNoComments.includes('addHook("uponSanitizeAttribute"'), "MCP App viewer must enforce URI/SVG restrictions via uponSanitizeAttribute hook");
+    assert.ok(srcNoComments.includes('removeHook("uponSanitizeAttribute"'), "MCP App viewer must remove DOMPurify hook in finally");
+    assert.ok(srcNoComments.includes('"animate"') && srcNoComments.includes('"set"'), "MCP App static HTML sanitizer must forbid SVG SMIL animation tags");
     assert.ok(!srcNoComments.includes("hud-tabs-row"), "Redundant HUD tab bar must be removed from MCP App viewer");
     const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
     assert.ok(bundle.includes("安全静态"), "Safe static HTML toggle missing from MCP App bundle");
@@ -941,9 +950,15 @@ try {
       assert.equal(pdfPrev.json.data.kind, "pdf");
       assert.equal(Buffer.from(pdfPrev.json.data.base64, "base64").toString("utf8").startsWith("%PDF-1.4"), true);
 
-      // 2. Upload & preview HTML, PPTX (fast), DOCX, MD, SVG, PNG
+      // 2. Upload & preview HTML (with inline SVG geometry), PPTX (fast), DOCX, MD, SVG, PNG
       const fixtures = [
-        { name: "deck.html", buf: Buffer.from("<h1>Web PPT</h1><script>1+1</script>"), expectKind: "html" },
+        {
+          name: "deck.html",
+          buf: Buffer.from(
+            '<!doctype html><html><body><h1>Web PPT</h1><svg viewBox="0 0 1140 365" width="100%"><rect x="205.0" y="26" width="87.2" height="18" fill="#16a34a"/><text x="195" y="39" font-size="12">Zone 1</text></svg><script>1+1</script></body></html>'
+          ),
+          expectKind: "html",
+        },
         { name: "slides.pptx", buf: minPptx, mode: "fast", expectKind: "ppt-ooxml" },
         { name: "doc.docx", buf: minDocx, expectKind: "docx" },
         { name: "readme.md", buf: Buffer.from("# Title\n\n- item 1\n"), expectKind: "markdown" },
@@ -966,6 +981,12 @@ try {
         });
         assert.equal(prev.status, 200, `Preview failed for ${fx.name}: ${prev.text}`);
         assert.equal(prev.json.data.kind, fx.expectKind, `Wrong kind for ${fx.name}`);
+        assert.equal(prev.json.meta.isRemote, false, `Local ${fx.name} must return explicit boolean meta.isRemote === false`);
+        if (fx.expectKind === "html") {
+          assert.equal(prev.json.data.isRemote, false, "Local HTML must return explicit boolean data.isRemote === false");
+          assert.ok(prev.json.data.html.includes('viewBox="0 0 1140 365"'), "Local HTML must preserve inline SVG viewBox");
+          assert.ok(prev.json.data.html.includes('x="205.0"'), "Local HTML must preserve inline SVG rect geometry");
+        }
       }
     });
 
@@ -1015,6 +1036,138 @@ try {
           path.join(tmpBase, "symlink-out")
         )
       );
+
+      // Legacy pre-bundle cleanup safety: root alias, intermediate symlink/junction, lib symlink, and lib/scripts preservation
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      const legacyTmp = path.join(tmpBase, "legacy-prune-test");
+      const outsideSecretDir = path.join(legacyTmp, "outside-secret");
+      const fakeSourceDir = path.join(legacyTmp, "source-repo");
+      const fakeInstallDir = path.join(legacyTmp, ".gemini", "config", "plugins", "rich-preview");
+      fs.mkdirSync(outsideSecretDir, { recursive: true });
+      fs.mkdirSync(path.join(fakeSourceDir, "sidecars", "file_preview"), { recursive: true });
+      fs.mkdirSync(path.join(fakeInstallDir, "sidecars", "file_preview", "lib", "scripts"), { recursive: true });
+      fs.writeFileSync(path.join(outsideSecretDir, "server.mjs"), "keep outside server\n");
+      fs.writeFileSync(path.join(outsideSecretDir, "secret.mjs"), "keep outside secret\n");
+      fs.writeFileSync(path.join(fakeSourceDir, "sidecars", "file_preview", "main.mjs"), "keep repo source\n");
+      fs.writeFileSync(path.join(fakeInstallDir, "sidecars", "file_preview", "main.mjs"), "old v1.0.0\n");
+      fs.writeFileSync(path.join(fakeInstallDir, "sidecars", "file_preview", "lib", "old-mod.mjs"), "old mod\n");
+      fs.writeFileSync(path.join(fakeInstallDir, "sidecars", "file_preview", "lib", "scripts", "export-ppt.ps1"), "keep ps1\n");
+
+      // 1. Root alias (junction/symlink pointing to source repo) MUST be rejected, source untouched!
+      const aliasRoot = path.join(legacyTmp, "alias-to-source");
+      fs.symlinkSync(fakeSourceDir, aliasRoot, linkType);
+      const aliasRes = pruneLegacyPreBundleArtifacts(aliasRoot, {
+        disallowRealpath: fakeSourceDir,
+        requireInstalledPluginDir: false,
+      });
+      assert.equal(aliasRes.ok, false, "Symlinked root must be refused");
+      assert.equal(fs.existsSync(path.join(fakeSourceDir, "sidecars", "file_preview", "main.mjs")), true);
+
+      // Direct nested/same realpath alias MUST also be rejected
+      const sameRes = pruneLegacyPreBundleArtifacts(fakeSourceDir, {
+        disallowRealpath: fakeSourceDir,
+        requireInstalledPluginDir: false,
+      });
+      assert.equal(sameRes.ok, false, "Source-aliasing root must be refused");
+      assert.equal(fs.existsSync(path.join(fakeSourceDir, "sidecars", "file_preview", "main.mjs")), true);
+
+      // 2. Intermediate junction `mcp/` pointing outside MUST NOT delete outside/server.mjs!
+      fs.symlinkSync(outsideSecretDir, path.join(fakeInstallDir, "mcp"), linkType);
+      const pruneRes1 = pruneLegacyPreBundleArtifacts(fakeInstallDir, { disallowRealpath: fakeSourceDir });
+      assert.equal(pruneRes1.ok, false, "Skipped symlink redirect must surface as remaining warning");
+      assert.ok(pruneRes1.skippedSymlinks.length >= 1, "Intermediate mcp junction must be skipped");
+      assert.equal(fs.existsSync(path.join(outsideSecretDir, "server.mjs")), true, "Outside server.mjs must survive");
+      assert.equal(fs.existsSync(path.join(fakeInstallDir, "sidecars", "file_preview", "main.mjs")), false, "Real obsolete main.mjs must be deleted");
+      assert.equal(fs.existsSync(path.join(fakeInstallDir, "sidecars", "file_preview", "lib", "old-mod.mjs")), false, "Real obsolete lib/*.mjs must be deleted");
+      assert.equal(fs.existsSync(path.join(fakeInstallDir, "sidecars", "file_preview", "lib", "scripts", "export-ppt.ps1")), true, "lib/scripts/*.ps1 must be preserved");
+
+      // 3. Symlinked/junctioned `sidecars/file_preview/lib` pointing outside MUST NOT delete outside/secret.mjs!
+      const fakeInstallLibLink = path.join(legacyTmp, "lib-link-case", ".gemini", "config", "plugins", "rich-preview");
+      fs.mkdirSync(path.join(fakeInstallLibLink, "sidecars", "file_preview"), { recursive: true });
+      fs.symlinkSync(outsideSecretDir, path.join(fakeInstallLibLink, "sidecars", "file_preview", "lib"), linkType);
+      const pruneRes2 = pruneLegacyPreBundleArtifacts(fakeInstallLibLink, { disallowRealpath: fakeSourceDir });
+      assert.equal(pruneRes2.ok, false);
+      assert.equal(fs.existsSync(path.join(outsideSecretDir, "secret.mjs")), true, "Outside secret.mjs must survive lib junction");
+
+      // 4. End-to-end installer CLI entrypoint (`scripts/install.mjs --target`) MUST refuse symlink/junction redirects
+      //    BEFORE writing a single byte, keeping external files 100% untouched, AND succeed cleanly on real target dir!
+      const instOutside = path.join(legacyTmp, "inst-outside");
+      fs.mkdirSync(instOutside, { recursive: true });
+      fs.writeFileSync(path.join(instOutside, "sentinel.txt"), "KEEP_OUTSIDE_INTACT\n");
+      const instHijackedTarget = path.join(legacyTmp, "inst-hijacked");
+      fs.mkdirSync(instHijackedTarget, { recursive: true });
+      fs.symlinkSync(instOutside, path.join(instHijackedTarget, "assets"), linkType);
+      const badInst = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", instHijackedTarget],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(badInst.status, 0, "install.mjs must fail with non-zero exit when target contains directory junction");
+      assert.equal(fs.readFileSync(path.join(instOutside, "sentinel.txt"), "utf8"), "KEEP_OUTSIDE_INTACT\n");
+      assert.equal(fs.existsSync(path.join(instOutside, "logo.svg")), false, "install.mjs must not write into outside junction dir");
+      assert.equal(fs.existsSync(path.join(instHijackedTarget, "plugin.json")), false, "Preflight must fail BEFORE writing any files");
+
+      // Source-repo alias target AND non-existent subdir inside source repo MUST fail with ZERO dir creation!
+      const instRepoAlias = path.join(legacyTmp, "inst-repo-alias");
+      fs.symlinkSync(REPO_ROOT, instRepoAlias, linkType);
+      const badAliasInst = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", instRepoAlias],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(badAliasInst.status, 0, "install.mjs must refuse symlinked target pointing to source repo");
+
+      const nonExistentInsideRepo = path.join(REPO_ROOT, "__rp_must_never_be_created__");
+      const badInsideRepo = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", nonExistentInsideRepo],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(badInsideRepo.status, 0, "install.mjs must refuse non-existent subdir inside source repo");
+      assert.equal(fs.existsSync(nonExistentInsideRepo), false, "install.mjs must not mkdir inside source repo before rejecting");
+
+      // Directory name starting with `..` (e.g. `..cache`) inside source repo MUST ALSO be detected as nested and refused!
+      const dotDotSubdirInsideRepo = path.join(REPO_ROOT, "..cache");
+      const badDotDotInsideRepo = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", dotDotSubdirInsideRepo],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(badDotDotInsideRepo.status, 0, "install.mjs must refuse `..cache` subdir inside source repo");
+      assert.equal(fs.existsSync(dotDotSubdirInsideRepo), false, "install.mjs must not mkdir `..cache` inside source repo");
+
+      // Missing --target value MUST fail cleanly instead of silently writing to default install dir!
+      const badMissingTarget = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target"],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(badMissingTarget.status, 0, "install.mjs --target without value must exit non-zero");
+
+      // Clean target with obsolete v1.0.0 files AND a hardlinked target file:
+      // atomic renameSync replacement MUST NOT overwrite the external hardlinked file!
+      const instCleanTarget = path.join(legacyTmp, "inst-clean");
+      fs.mkdirSync(path.join(instCleanTarget, "sidecars", "file_preview", "lib"), { recursive: true });
+      const hardlinkTarget = path.join(instOutside, "hardlink_secret.txt");
+      fs.writeFileSync(hardlinkTarget, "HARDLINK_ORIGINAL_SECRET\n");
+      try {
+        fs.linkSync(hardlinkTarget, path.join(instCleanTarget, "plugin.json"));
+      } catch {
+        // cross-volume fallback (same temp volume normally succeeds)
+      }
+      fs.writeFileSync(path.join(instCleanTarget, "sidecars", "file_preview", "main.mjs"), "old v1.0.0\n");
+      fs.writeFileSync(path.join(instCleanTarget, "sidecars", "file_preview", "lib", "stale.mjs"), "stale\n");
+      const goodInst = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "install.mjs"), "--target", instCleanTarget],
+        { encoding: "utf8" }
+      );
+      assert.equal(goodInst.status, 0, `Clean install.mjs failed: ${goodInst.stderr}`);
+      assert.equal(fs.readFileSync(hardlinkTarget, "utf8"), "HARDLINK_ORIGINAL_SECRET\n", "Atomic install must NOT overwrite external hardlinked file!");
+      assert.equal(fs.existsSync(path.join(instCleanTarget, "sidecars", "file_preview", "dist", "main.mjs")), true);
+      assert.equal(fs.existsSync(path.join(instCleanTarget, "sidecars", "file_preview", "main.mjs")), false);
+      assert.equal(fs.existsSync(path.join(instCleanTarget, "sidecars", "file_preview", "lib", "stale.mjs")), false);
+      assert.equal(fs.existsSync(path.join(instCleanTarget, "sidecars", "file_preview", "lib", "scripts", "export-ppt.ps1")), true);
 
       // Valid DEFLATE archive INCLUDING an empty DEFLATE file (uncompSize === 0) must extract cleanly
       const deflateDir = path.join(tmpBase, "deflate-ok");

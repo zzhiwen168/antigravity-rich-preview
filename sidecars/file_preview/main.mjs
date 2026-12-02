@@ -68,7 +68,21 @@ function resolveVendor(vendorFile, nmParts) {
   return path.join(NODE_MODULES_DIR, ...nmParts);
 }
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.3.0";
+const PLUGIN_ROOT = resolvePluginRoot(SIDECAR_ROOT);
+
+function readManifestVersionFallback() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "plugin.json"), "utf8"));
+    if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
+      return manifest.version.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return "1.6.1";
+}
+
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : readManifestVersionFallback();
 const MAX_BINARY_BYTES = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 const MAX_JSON_BODY_BYTES = 70 * 1024 * 1024;
@@ -121,7 +135,6 @@ const STATIC_ROUTES = {
 const pptCacheByFile = new Map();
 const pptSnapshotsById = new Map(); // snapshotId -> { cacheDir, manifest, realPath, size, mtimeMs, isRemote, canonicalKey, sha256 }
 const pendingChunkUploads = new Map(); // uploadId -> { filename, chunks, totalChunks, received, totalBytes, createdAt }
-const PLUGIN_ROOT = resolvePluginRoot(SIDECAR_ROOT);
 const NO_STORE_HEADERS = { "Cache-Control": "no-store, no-cache, must-revalidate" };
 
 function lruSet(map, key, value, maxEntries) {
@@ -308,6 +321,7 @@ async function handlePreview(body = {}) {
     }
   }
 
+  const isRemoteFile = Boolean(remoteMeta);
   const meta = {
     path: remoteMeta ? remoteMeta.displayUri : realPath,
     name,
@@ -316,19 +330,34 @@ async function handlePreview(body = {}) {
     size: remoteMeta ? remoteMeta.size : st.size,
     mtimeMs: remoteMeta ? remoteMeta.mtimeMs : st.mtimeMs,
     capabilities: caps,
-    ...(remoteMeta ? { isRemote: true, remote: remoteMeta } : {}),
+    isRemote: isRemoteFile,
+    ...(remoteMeta ? { remote: remoteMeta } : {}),
   };
 
   try {
     // 1. HTML
     if (category === "html") {
       const rendered = renderHtmlFile(realPath, {
-        inlineScripts: remoteMeta ? body.inlineScripts === true : body.inlineScripts !== false,
-        source: remoteMeta ? "remote" : "local",
-        allowLocalAssetInlining: !remoteMeta,
-        isRemote: Boolean(remoteMeta),
+        inlineScripts: isRemoteFile ? body.inlineScripts === true : body.inlineScripts !== false,
+        source: isRemoteFile ? "remote" : "local",
+        allowLocalAssetInlining: !isRemoteFile,
+        isRemote: isRemoteFile,
       });
-      return { status: 200, body: { ok: true, meta, data: rendered } };
+      // Route-level `isRemoteFile` is authoritative: fail closed if renderer classification is missing or disagrees!
+      if (typeof rendered?.isRemote !== "boolean" || rendered.isRemote !== isRemoteFile) {
+        return {
+          status: 500,
+          body: {
+            ok: false,
+            meta,
+            error: "HTML 来源分类校验不一致，已拒绝返回渲染内容。",
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: { ok: true, meta, data: rendered },
+      };
     }
 
     // 2. PPT / PPTX

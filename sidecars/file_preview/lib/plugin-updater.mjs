@@ -96,6 +96,200 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
 
 const SKIP_COPY_NAMES = new Set([".git", "node_modules", ".DS_Store", "Thumbs.db"]);
 
+// Obsolete unbundled v1.0.0 runtime files that could cause version skew if left in installed ZIP plugin dir
+const OBSOLETE_LEGACY_INSTALLED_PATHS = [
+  "mcp/server.mjs",
+  "mcp/build-app.mjs",
+  "mcp/package.json",
+  "mcp/package-lock.json",
+  "mcp/app",
+  "mcp/node_modules",
+  "sidecars/file_preview/main.mjs",
+  "sidecars/file_preview/package.json",
+  "sidecars/file_preview/package-lock.json",
+  "sidecars/file_preview/node_modules",
+  "sidecars/file_preview/ui/vendor/pdf.min.mjs",
+  "sidecars/file_preview/ui/vendor/pdf.worker.min.mjs",
+];
+
+function isRelativeParentTraversal(rel) {
+  return rel === ".." || rel.startsWith(`..${path.sep}`);
+}
+
+function isSameOrNestedPath(a, b) {
+  const normA = process.platform === "win32" ? path.resolve(a).toLowerCase() : path.resolve(a);
+  const normB = process.platform === "win32" ? path.resolve(b).toLowerCase() : path.resolve(b);
+  if (normA === normB) return true;
+  const relAB = path.relative(normA, normB);
+  const relBA = path.relative(normB, normA);
+  return (
+    (Boolean(relAB) && !isRelativeParentTraversal(relAB) && !path.isAbsolute(relAB)) ||
+    (Boolean(relBA) && !isRelativeParentTraversal(relBA) && !path.isAbsolute(relBA))
+  );
+}
+
+function inspectPathNoSymlinkSegments(realRoot, relPosix) {
+  const parts = String(relPosix || "")
+    .split("/")
+    .filter(Boolean);
+  if (parts.length === 0) return { status: "error", error: "empty_path" };
+  let cur = realRoot;
+  let lastStat = null;
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (seg === "." || seg === ".." || seg.includes("\\")) {
+      return { status: "error", error: "invalid_segment" };
+    }
+    cur = path.join(cur, seg);
+    let lst;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return { status: "missing" };
+      return { status: "error", path: cur, error: err instanceof Error ? err.message : String(err) };
+    }
+    if (lst.isSymbolicLink()) {
+      return { status: "symlink", path: cur };
+    }
+    if (i < parts.length - 1 && !lst.isDirectory()) {
+      return { status: "missing" };
+    }
+    lastStat = lst;
+  }
+  const relLex = path.relative(realRoot, cur);
+  if (!relLex || isRelativeParentTraversal(relLex) || path.isAbsolute(relLex)) {
+    return { status: "error", path: cur, error: "outside_root" };
+  }
+  try {
+    const realCur = fs.realpathSync(cur);
+    const relReal = path.relative(realRoot, realCur);
+    if (!relReal || isRelativeParentTraversal(relReal) || path.isAbsolute(relReal)) {
+      return { status: "symlink", path: cur };
+    }
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { status: "missing" };
+    return { status: "error", path: cur, error: err instanceof Error ? err.message : String(err) };
+  }
+  return { status: "ok", fullPath: cur, stat: lastStat };
+}
+
+export function pruneLegacyPreBundleArtifacts(
+  pluginRoot,
+  { disallowRealpath = null, requireInstalledPluginDir = true } = {}
+) {
+  const removed = [];
+  const skippedSymlinks = [];
+  const remaining = [];
+
+  let rootLst;
+  try {
+    rootLst = fs.lstatSync(pluginRoot);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { ok: true, removed, skippedSymlinks, remaining };
+    remaining.push({ rel: ".", reason: err instanceof Error ? err.message : String(err) });
+    return { ok: false, removed, skippedSymlinks, remaining };
+  }
+  if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) {
+    skippedSymlinks.push(pluginRoot);
+    remaining.push({ rel: ".", reason: "root_symlink_or_not_directory" });
+    return { ok: false, removed, skippedSymlinks, remaining };
+  }
+
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(pluginRoot);
+  } catch (err) {
+    remaining.push({ rel: ".", reason: err instanceof Error ? err.message : String(err) });
+    return { ok: false, removed, skippedSymlinks, remaining };
+  }
+
+  if (requireInstalledPluginDir && !isInstalledPluginDir(realRoot)) {
+    return { ok: true, removed, skippedSymlinks, remaining };
+  }
+  if (fs.existsSync(path.join(realRoot, ".git"))) {
+    return { ok: true, removed, skippedSymlinks, remaining };
+  }
+  if (disallowRealpath) {
+    let realDisallow = path.resolve(disallowRealpath);
+    try {
+      realDisallow = fs.realpathSync(disallowRealpath);
+    } catch {
+      // keep resolved
+    }
+    if (isSameOrNestedPath(realRoot, realDisallow)) {
+      remaining.push({ rel: ".", reason: "root_aliases_source_repo" });
+      return { ok: false, removed, skippedSymlinks, remaining };
+    }
+  }
+
+  for (const rel of OBSOLETE_LEGACY_INSTALLED_PATHS) {
+    const inspected = inspectPathNoSymlinkSegments(realRoot, rel);
+    if (inspected.status === "missing") continue;
+    if (inspected.status === "symlink") {
+      skippedSymlinks.push(inspected.path);
+      remaining.push({ rel, reason: "symlink_redirect" });
+      continue;
+    }
+    if (inspected.status !== "ok") {
+      remaining.push({ rel, reason: inspected.error || "inspect_failed" });
+      continue;
+    }
+    try {
+      fs.rmSync(inspected.fullPath, { recursive: true, force: true });
+      removed.push(rel);
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") {
+        remaining.push({ rel, reason: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+
+  // Prune obsolete unbundled .mjs files directly inside sidecars/file_preview/lib/ (preserve lib/scripts/)
+  const libCheck = inspectPathNoSymlinkSegments(realRoot, "sidecars/file_preview/lib");
+  if (libCheck.status === "symlink") {
+    skippedSymlinks.push(libCheck.path);
+    remaining.push({ rel: "sidecars/file_preview/lib", reason: "symlink_redirect" });
+  } else if (libCheck.status === "error") {
+    remaining.push({ rel: "sidecars/file_preview/lib", reason: libCheck.error || "inspect_failed" });
+  } else if (libCheck.status === "ok" && libCheck.stat.isDirectory()) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(libCheck.fullPath);
+    } catch (err) {
+      remaining.push({
+        rel: "sidecars/file_preview/lib",
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+    for (const entry of entries) {
+      if (!entry.toLowerCase().endsWith(".mjs")) continue;
+      const relEntry = `sidecars/file_preview/lib/${entry}`;
+      const entryCheck = inspectPathNoSymlinkSegments(realRoot, relEntry);
+      if (entryCheck.status === "missing") continue;
+      if (entryCheck.status === "symlink") {
+        skippedSymlinks.push(entryCheck.path);
+        remaining.push({ rel: relEntry, reason: "symlink_redirect" });
+        continue;
+      }
+      if (entryCheck.status !== "ok") {
+        remaining.push({ rel: relEntry, reason: entryCheck.error || "inspect_failed" });
+        continue;
+      }
+      if (!entryCheck.stat.isFile()) continue;
+      try {
+        fs.unlinkSync(entryCheck.fullPath);
+        removed.push(relEntry);
+      } catch (err) {
+        if (!err || err.code !== "ENOENT") {
+          remaining.push({ rel: relEntry, reason: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    }
+  }
+
+  return { ok: remaining.length === 0, removed, skippedSymlinks, remaining };
+}
+
 const runtimeState = {
   checkingPromise: null,
   updatingPromise: null,
@@ -640,9 +834,34 @@ export function getRecoveryJournalPath(pluginRoot = resolvePluginRoot()) {
 function writeRecoveryJournal(record, pluginRoot) {
   const jp = getRecoveryJournalPath(pluginRoot || record?.pluginRoot);
   fs.mkdirSync(path.dirname(jp), { recursive: true });
-  const tmp = `${jp}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), "utf8");
-  fs.renameSync(tmp, jp);
+  const tmp = `${jp}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, "wx", 0o600);
+    fs.writeFileSync(fd, JSON.stringify(record, null, 2), "utf8");
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // fsync may be unsupported on some virtual filesystems
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, jp);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 // Recover from an interrupted mid-write ZIP update BEFORE taking any new backup or installing!
@@ -656,21 +875,29 @@ export function recoverInterruptedUpdateIfNeeded(pluginRoot = resolvePluginRoot(
     return { recovered: false };
   }
   if (!journal) return { recovered: false };
-  // If a prior update already committed cleanly and only deferred cleanup, remove lingering staging & journal without rolling back!
+  // If a prior update already committed cleanly and only deferred cleanup, retry legacy cleanup & remove staging/journal without rolling back!
   if (journal.status === "committed") {
-    try {
-      fs.unlinkSync(jp);
-    } catch {
-      // keep trying on next run
+    let legacyPending = false;
+    if (journal.legacyCleanupPending) {
+      const cleanup = pruneLegacyPreBundleArtifacts(pluginRoot);
+      legacyPending = cleanup.remaining.length > 0;
     }
+    let stagingStillExists = false;
     if (journal.stagingDir && fs.existsSync(journal.stagingDir)) {
       try {
         fs.rmSync(journal.stagingDir, { recursive: true, force: true });
       } catch {
-        // ignore
+        stagingStillExists = true;
       }
     }
-    return { recovered: false };
+    if (!legacyPending && !stagingStillExists) {
+      try {
+        fs.unlinkSync(jp);
+      } catch {
+        // keep trying on next run
+      }
+    }
+    return { recovered: false, legacyCleanupPending: legacyPending };
   }
   if (journal.status !== "in_progress") return { recovered: false };
   if (
@@ -1345,13 +1572,14 @@ export async function performPluginUpdate({
                   }
                 }
                 // Persist terminal "committed" marker INSIDE transactional try/catch BEFORE leaving transaction!
-                // If writing the commit marker fails, catch rolls back cleanly (or preserves backup & aborts).
+                // Preset legacyCleanupPending: true so even a crash before post-commit cleanup retries pruning on next startup.
                 writeRecoveryJournal({
                   status: "committed",
                   ts: new Date().toISOString(),
                   pluginRoot,
                   stagingDir,
                   targetVersion,
+                  legacyCleanupPending: true,
                 });
               } catch (copyErr) {
                 // Transactional rollback: remove newly created paths & non-preexisting items, then restore backup completely
@@ -1422,16 +1650,35 @@ export async function performPluginUpdate({
                 throw copyErr;
               }
 
-              // Transaction is durably marked "committed"; best-effort cleanup (if deferred, next startup cleans without rolling back)
-              try {
-                fs.unlinkSync(getRecoveryJournalPath(pluginRoot));
-              } catch {
-                // deferred cleanup on next startup
-              }
+              // Transaction is durably marked "committed"; prune legacy pre-bundle files & remove staging/journal.
+              // If any legacy artifacts remain (e.g. locked or symlinked), keep committed journal marked for retry AND surface warnings!
+              const legacyCleanup = pruneLegacyPreBundleArtifacts(pluginRoot);
+              let stagingCleaned = true;
               try {
                 fs.rmSync(stagingDir, { recursive: true, force: true });
               } catch {
-                // ignore staging dir cleanup error after verified commit
+                stagingCleaned = false;
+              }
+              if (legacyCleanup.remaining.length > 0 || !stagingCleaned) {
+                try {
+                  writeRecoveryJournal({
+                    status: "committed",
+                    ts: new Date().toISOString(),
+                    pluginRoot,
+                    stagingDir: stagingCleaned ? null : stagingDir,
+                    targetVersion,
+                    legacyCleanupPending: legacyCleanup.remaining.length > 0,
+                    legacyRemaining: legacyCleanup.remaining,
+                  });
+                } catch {
+                  // best effort journal update
+                }
+              } else {
+                try {
+                  fs.unlinkSync(getRecoveryJournalPath(pluginRoot));
+                } catch {
+                  // deferred cleanup on next startup
+                }
               }
 
               const currentVersion = readInstalledVersion(pluginRoot);
@@ -1443,6 +1690,10 @@ export async function performPluginUpdate({
               });
 
               const reloadScheduled = typeof scheduleRestart === "function";
+              const cleanupWarningText =
+                legacyCleanup.remaining.length > 0
+                  ? `（提示：有 ${legacyCleanup.remaining.length} 项旧版残留未能立即清理，将在下次启动时重试）`
+                  : "";
               const res = {
                 ok: true,
                 mode: "zip",
@@ -1451,9 +1702,12 @@ export async function performPluginUpdate({
                 installed: true,
                 reloadScheduled,
                 restarting: reloadScheduled,
+                ...(legacyCleanup.remaining.length > 0
+                  ? { legacyCleanupWarnings: legacyCleanup.remaining }
+                  : {}),
                 message: reloadScheduled
-                  ? `已安装 v${currentVersion}，已安排面板重载…`
-                  : `已安装 v${currentVersion}，请重新加载插件以生效。`,
+                  ? `已安装 v${currentVersion}，已安排面板重载…${cleanupWarningText}`
+                  : `已安装 v${currentVersion}，请重新加载插件以生效。${cleanupWarningText}`,
                 updatedAtMs: Date.now(),
               };
               runtimeState.lastResult = res;
