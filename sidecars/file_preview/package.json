@@ -1,6 +1,6 @@
 {
   "name": "rich-preview-sidecar",
-  "version": "1.5.2",
+  "version": "1.6.4",
   "private": true,
   "type": "module",
   "description": "Antigravity side-pane rich file previewer for HTML, PPT/PPTX, Word, Excel, PDF, Markdown, and images.",
@@ -10,6 +10,7 @@
     "exceljs": "^4.4.0",
     "jszip": "^3.10.1",
     "marked": "^15.0.0",
-    "pdfjs-dist": "^4.10.38"
+    "pdfjs-dist": "^4.10.38",
+    "saxes": "^5.0.1"
   }
 }

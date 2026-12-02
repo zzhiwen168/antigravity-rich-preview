@@ -72,6 +72,9 @@ let passed = 0;
 let failed = 0;
 
 async function test(name, fn) {
+  if (process.env.RICH_PREVIEW_START_LOG) {
+    fs.appendFileSync(process.env.RICH_PREVIEW_START_LOG, `STAGE1_TEST:${name}\n`, "utf8");
+  }
   try {
     await fn();
     passed++;
@@ -247,6 +250,225 @@ function buildSyntheticPptxWithBgImage() {
   ]);
 }
 
+function buildSyntheticOpenpyxlChartXlsx({
+  includeBrokenTable = false,
+  includeDtd = false,
+  includeDtdInContentTypesOnly = false,
+  includeDrawings = true,
+  utf16Rels = false,
+  longEncodingDecl = false,
+  malformedRels = false,
+  malformedWorkbookXml = false,
+  mergeBomb = false,
+  manyMergesBomb = false,
+  colBomb = false,
+  badCellCoord = false,
+  sparseLateCol = false,
+  nonCanonicalSheetName = null,
+  bomPrefixSheetName = false,
+  corruptSheetCrc = false,
+  deepNestingDepth = 0,
+  extraEntryCount = 0,
+} = {}) {
+  // Reproduces exact openpyxl workbook structure that crashes stock ExcelJS with:
+  // "TypeError: Cannot read properties of undefined (reading 'anchors')"
+  // Also tests adjacent self-closing + paired sibling elements, namespace-prefixed tags & attributes
+  // (other:Target must NOT overwrite unprefixed Target!), comment-wrapped <!DOCTYPE> (must NOT false-positive!),
+  // and unconditional DTD rejection in [Content_Types].xml even when zero drawing parts are removed!
+  const deepOpen =
+    deepNestingDepth > 0
+      ? Array.from({ length: deepNestingDepth }, (_, k) => `<x xmlns:n${k % 16}="urn:d:${k}">`).join("")
+      : "";
+  const deepClose = deepNestingDepth > 0 ? "</x>".repeat(deepNestingDepth) : "";
+  const entries = [
+    {
+      name: "[Content_Types].xml",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+${includeDtdInContentTypesOnly ? '<!DOCTYPE Types [<!ENTITY xxe "ct_boom">]>' : ""}
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types" xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>
+  ${deepOpen}${includeDrawings ? '<Override PartName="&#x2f;xl&#47;drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>' : ""}${deepClose}<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"></Override>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  ${includeDrawings ? '<ct:Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>' : ""}
+  ${includeDrawings ? '<Override PartName="/xl/comments/comment1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>' : ""}
+  ${includeBrokenTable ? '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>' : ""}
+</Types>`,
+    },
+    {
+      name: "_rels/.rels",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    },
+    {
+      name: "xl/workbook.xml",
+      data: malformedWorkbookXml
+        ? `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Broken" sheetId="1"/></workbook>`
+        : `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Polarity" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+    },
+    {
+      name: "xl/_rels/workbook.xml.rels",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+    },
+    {
+      name: bomPrefixSheetName
+        ? "\ufeffxl/worksheets/sheet1.xml"
+        : nonCanonicalSheetName || "xl/worksheets/sheet1.xml",
+      data: `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  ${colBomb ? '<cols><col min="1" max="10000000" width="12"/></cols>' : ""}
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Gene</t></is></c><c r="B1" t="inlineStr"><is><t>Score</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>GeneA</t></is></c><c r="B2"><v>42</v></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>Total</t></is></c><c r="B3"><f>SUM(B2:B2)</f><v>42</v></c></row>
+    <row r="4"><c r="A4" t="inlineStr"><is><t>MergedFooter</t></is></c></row>
+    ${badCellCoord ? '<row r="5"><c r="A999999"><v>1</v></c></row>' : ""}
+    ${sparseLateCol ? '<row r="250"><c r="E250" t="inlineStr"><is><t>LateCol250</t></is></c></row>' : ""}
+  </sheetData>
+  <mergeCells count="${manyMergesBomb ? 5100 : mergeBomb ? 2 : 1}"><mergeCell ref="A4:B4"/>${mergeBomb ? '<mergeCell ref="A1:XFD1048576"/>' : ""}${manyMergesBomb ? Array.from({ length: 5100 }, (_, k) => `<mergeCell ref="A${k + 10}:B${k + 10}"/>`).join("") : ""}</mergeCells>
+  <hyperlinks><hyperlink ref="A2" r:id="rIdLink"/></hyperlinks>
+  ${includeDrawings ? '<drawing r:id="rIdDraw"/><legacyDrawing r:id="rIdVml"/>' : ""}
+  ${includeBrokenTable ? '<tableParts count="1"><tablePart r:id="rIdTbl"/></tableParts>' : ""}
+</worksheet>`,
+    },
+    {
+      name: "xl/worksheets/_rels/sheet1.xml.rels",
+      data: (() => {
+        const xmlDecl = longEncodingDecl
+          ? `<?xml version="1.0"${" ".repeat(360)}encoding="ISO-8859-1"?>`
+          : `<?xml version="1.0" encoding="UTF-8"?>`;
+        const xmlStr = `${xmlDecl}
+<!-- Harmless comment mentioning <!DOCTYPE fake> and <!ENTITY fake> MUST NOT trigger false-positive DTD rejection -->
+${includeDtd ? '<!DOCTYPE Relationships [<!ENTITY xxe "boom">]>' : ""}
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships" xmlns:other="urn:example:other">
+  ${includeDrawings ? '<Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="&#x2f;xl&#47;drawings/drawing1.xml"/>' : ""}<Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/geneA" other:Target="/xl/drawings/drawing1.xml" TargetMode="External"><?pi a > b </Relationship>?></Relationship>
+  ${includeDrawings ? '<r:Relationship Id="rIdVml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="/xl/drawings/commentsDrawing1.vml"/>' : ""}
+  ${includeDrawings ? '<Relationship Id="rIdComm" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="/xl/comments/comment1.xml"/>' : ""}
+  ${includeBrokenTable ? '<Relationship Id="rIdTbl" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>' : ""}
+  ${malformedRels ? '<Relationship Id="rIdBroken" Target="unclosed' : ""}
+</Relationships>`;
+        return utf16Rels ? Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xmlStr, "utf16le")]) : xmlStr;
+      })(),
+    },
+  ];
+  if (includeDrawings) {
+    entries.push(
+      {
+        name: "xl/drawings/drawing1.xml",
+        data: `<wsDr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><oneCellAnchor><from><col>7</col><colOff>0</colOff><row>10</row><rowOff>0</rowOff></from><ext cx="9360000" cy="3240000"/><graphicFrame><nvGraphicFramePr><cNvPr id="1" name="Chart 1"/><cNvGraphicFramePr/></nvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId1"/></a:graphicData></a:graphic></graphicFrame><clientData/></oneCellAnchor></wsDr>`,
+      },
+      {
+        name: "xl/drawings/_rels/drawing1.xml.rels",
+        data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>`,
+      },
+      {
+        name: "xl/charts/chart1.xml",
+        data: `<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart/></c:chartSpace>`,
+      },
+      {
+        name: "xl/comments/comment1.xml",
+        data: `<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Reviewer</author></authors><commentList><comment ref="A2" authorId="0"><text><t>Blue review</t></text></comment></commentList></comments>`,
+      },
+      {
+        name: "xl/drawings/commentsDrawing1.vml",
+        data: `<xml xmlns:ns0="urn:schemas-microsoft-com:office:office" xmlns:ns1="urn:schemas-microsoft-com:vml" xmlns:ns2="urn:schemas-microsoft-com:office:excel"><ns1:shape id="_x0000_s1025" type="#_x0000_t202"/></xml>`,
+      }
+    );
+  }
+  if (includeBrokenTable) {
+    entries.push({
+      name: "xl/tables/table1.xml",
+      data: `<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="BrokenTable" displayName="BrokenTable" ref="INVALID_REF_NO_COLON"><<<BROKEN_XML`,
+    });
+  }
+  for (let i = 0; i < extraEntryCount; i++) {
+    entries.push({ name: `xl/junk/f_${i}.txt`, data: "x" });
+  }
+  const zipBuf = makeStoredZip(entries);
+  if (corruptSheetCrc) {
+    const needle = Buffer.from("xl/worksheets/sheet1.xml", "utf8");
+    const lastIdx = zipBuf.lastIndexOf(needle);
+    if (lastIdx >= 30) {
+      zipBuf[lastIdx - 30] ^= 0xff;
+    }
+  }
+  return zipBuf;
+}
+
+function buildForgedHeaderDeflateBombXlsx({
+  entryMb = 132,
+  entryBytes = null,
+  forgedUncompSize = 100,
+  entryCount = 1,
+  forgeLastOnly = false,
+  method = 8,
+  aliasOverlap = false,
+  cdGapBytes = 0,
+  eocdCountOverride = null,
+} = {}) {
+  // Craft valid ASCII-XML DEFLATE/STORE stream(s) with real CRC-32 and controlled header forging
+  // so UTF-8/CRC checks pass cleanly and the EXACT targeted ZIP security gate is exercised!
+  const rawLen = entryBytes !== null ? entryBytes : entryMb * 1024 * 1024;
+  const rawBuf = Buffer.alloc(rawLen, 0x20);
+  if (rawLen >= 7) {
+    rawBuf.write("<w>", 0, "ascii");
+    rawBuf.write("</w>", rawLen - 4, "ascii");
+  }
+  const crc = crc32(rawBuf);
+  const payload = method === 8 ? zlib.deflateRawSync(rawBuf, { level: 9 }) : rawBuf;
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (let i = 0; i < entryCount; i++) {
+    const nameBuf = Buffer.from(`xl/worksheets/sheet${i + 1}.xml`, "utf8");
+    const entryUncomp = forgeLastOnly ? (i === entryCount - 1 ? forgedUncompSize : rawLen) : forgedUncompSize;
+    const entryOffset = aliasOverlap ? 0 : offset;
+    if (!aliasOverlap || i === 0) {
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(method, 8);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(payload.length, 18);
+      local.writeUInt32LE(entryUncomp, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      localParts.push(local, nameBuf, payload);
+      offset += local.length + nameBuf.length + payload.length;
+    }
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(payload.length, 20);
+    central.writeUInt32LE(entryUncomp, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(entryOffset, 42);
+    centralParts.push(central, nameBuf);
+  }
+  const cdOff = offset;
+  const centralBuf = Buffer.concat(centralParts);
+  const gapBuf = cdGapBytes > 0 ? Buffer.alloc(cdGapBytes, 0x41) : Buffer.alloc(0);
+  const eocdCount = eocdCountOverride !== null ? eocdCountOverride : entryCount;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(eocdCount, 8);
+  eocd.writeUInt16LE(eocdCount, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(cdOff, 16);
+  return Buffer.concat([...localParts, centralBuf, gapBuf, eocd]);
+}
+
 function startMcpClient(env) {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "mcp", "dist", "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -368,12 +590,40 @@ process.env.RICH_PREVIEW_DATA_DIR = dataDir;
 const pluginJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
 
 console.log(`\nRunning Rich File Preview v${pluginJson.version} regression suite...`);
-for (const rel of ["mcp/dist/file-viewer.html", "mcp/dist/server.mjs", "sidecars/file_preview/dist/main.mjs"]) {
-  const fp = path.join(REPO_ROOT, rel);
-  if (fs.existsSync(fp)) {
-    const h = crypto.createHash("sha256").update(fs.readFileSync(fp)).digest("hex");
-    console.log(`  [SHA256] ${rel}: ${h}`);
+const DIST_ARTIFACTS = ["mcp/dist/file-viewer.html", "mcp/dist/server.mjs", "sidecars/file_preview/dist/main.mjs"];
+const manifestArg = process.argv.find((a) => a === "--require-manifest" || a.startsWith("--require-manifest="));
+let pinnedDistSha = null;
+if (manifestArg !== undefined) {
+  const manifestPath = manifestArg.includes("=") ? manifestArg.slice("--require-manifest=".length).trim() : "";
+  assert.ok(manifestPath && fs.existsSync(manifestPath), `Fail-closed: required manifest missing (${manifestPath || "empty"})`);
+  pinnedDistSha = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.ok(
+    pinnedDistSha !== null && typeof pinnedDistSha === "object" && !Array.isArray(pinnedDistSha),
+    "Fail-closed: manifest JSON must be a non-null plain object"
+  );
+  for (const rel of DIST_ARTIFACTS) {
+    assert.equal(typeof pinnedDistSha[rel], "string", `Fail-closed: manifest missing required key ${rel}`);
+    assert.match(pinnedDistSha[rel], /^[a-f0-9]{64}$/, `Fail-closed: invalid sha256 in manifest for ${rel}`);
   }
+}
+for (const rel of DIST_ARTIFACTS) {
+  const fp = path.join(REPO_ROOT, rel);
+  assert.ok(fs.existsSync(fp), `Fail-closed: missing required prebuilt bundle: ${rel}`);
+}
+const actualDistSha = {};
+for (const rel of DIST_ARTIFACTS) {
+  const fp = path.join(REPO_ROOT, rel);
+  actualDistSha[rel] = crypto.createHash("sha256").update(fs.readFileSync(fp)).digest("hex");
+  if (pinnedDistSha) {
+    assert.equal(
+      actualDistSha[rel],
+      pinnedDistSha[rel],
+      `Fail-closed: pinned SHA-256 mismatch for ${rel}: expected ${pinnedDistSha[rel]}, got ${actualDistSha[rel]}`
+    );
+  }
+}
+for (const rel of DIST_ARTIFACTS) {
+  console.log(`  [SHA256] ${rel}: ${actualDistSha[rel]}`);
 }
 console.log("");
 
@@ -2108,6 +2358,463 @@ try {
         arguments: { filename: "huge.csv", base64: hugeFakeB64 },
       });
       assert.equal(rHuge.result.isError, true);
+    });
+
+    await test("ExcelJS loader safely renders openpyxl default-namespace <wsDr> charts, VML comments, broken tables & blocks ZIP bombs", async () => {
+      // 1. Default-namespace <wsDr> + leading-slash rels + adjacent self-closing/paired sibling tags + ns-prefixed tags:
+      //    MUST complete in Stage 1 while preserving cell text, formula, merges, AND adjacent paired external hyperlink!
+      const openpyxlBuf = buildSyntheticOpenpyxlChartXlsx();
+      const rMcp = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "Zone_2_Polarity.xlsx", base64: openpyxlBuf.toString("base64"), hasHeader: true },
+      });
+      assert.notEqual(rMcp.result.isError, true, `openpyxl chart XLSX must render cleanly, got: ${JSON.stringify(rMcp.result)}`);
+      const sc = rMcp.result.structuredContent;
+      assert.equal(sc.ok, true);
+      assert.equal(sc.loadStage, 1, "Normal openpyxl chart XLSX must succeed in Stage 1");
+      assert.deepEqual(sc.sheetNames, ["Polarity"]);
+      assert.deepEqual(sc.headers, ["Gene", "Score"]);
+      assert.equal(sc.totalRows, 3);
+      assert.equal(sc.rows[0].cells[0].w, "GeneA");
+      assert.equal(
+        sc.rows[0].cells[0].h,
+        "https://example.org/geneA",
+        "Paired external hyperlink <Relationship></Relationship> immediately after self-closing drawing tag MUST survive!"
+      );
+      assert.equal(sc.rows[0].cells[1].w, "42");
+      assert.equal(sc.rows[1].cells[0].w, "Total");
+      assert.equal(sc.rows[1].cells[1].w, "42");
+      assert.equal(sc.rows[1].cells[1].f, "=SUM(B2:B2)");
+      assert.equal(sc.rows[2].cells[0].w, "MergedFooter");
+      assert.ok(Array.isArray(sc.merges) && sc.merges.length === 1, "Merged cell A4:B4 must be preserved");
+
+      // 2. Stage-2 fallback: malformed xl/tables/table1.xml MUST explicitly trigger Stage 2 and preserve full cell fidelity!
+      const brokenTblBuf = buildSyntheticOpenpyxlChartXlsx({ includeBrokenTable: true });
+      const rTbl = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "BrokenTable.xlsx", base64: brokenTblBuf.toString("base64"), hasHeader: true },
+      });
+      assert.notEqual(rTbl.result.isError, true, "Broken xl/tables XML must fall back cleanly without failing preview");
+      const sc2 = rTbl.result.structuredContent;
+      assert.equal(sc2.loadStage, 2, "Broken xl/tables XML MUST explicitly exercise Stage-2 fallback");
+      assert.deepEqual(sc2.headers, ["Gene", "Score"]);
+      assert.equal(sc2.rows[0].cells[0].w, "GeneA");
+      assert.equal(sc2.rows[0].cells[0].h, "https://example.org/geneA", "External hyperlink MUST survive Stage 2");
+      assert.equal(sc2.rows[0].cells[1].w, "42");
+      assert.equal(sc2.rows[1].cells[1].f, "=SUM(B2:B2)", "Formula MUST survive Stage 2");
+      assert.equal(sc2.rows[2].cells[0].w, "MergedFooter");
+      assert.ok(Array.isArray(sc2.merges) && sc2.merges.length === 1, "Merged cell A4:B4 MUST survive Stage 2");
+
+      // 3. DTD/ENTITY declaration in metadata XML MUST be rejected unconditionally (even in [Content_Types].xml with zero drawings!)
+      const dtdBuf = buildSyntheticOpenpyxlChartXlsx({ includeDtd: true });
+      const rDtd = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "DtdEvil.xlsx", base64: dtdBuf.toString("base64") },
+      });
+      assert.equal(rDtd.result.isError, true, "XLSX sheet rels containing <!DOCTYPE/<!ENTITY MUST be rejected");
+
+      const dtdCtBuf = buildSyntheticOpenpyxlChartXlsx({ includeDrawings: false, includeDtdInContentTypesOnly: true });
+      const rDtdCt = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "DtdCtNoDrawings.xlsx", base64: dtdCtBuf.toString("base64") },
+      });
+      assert.equal(rDtdCt.result.isError, true, "Unconditional DTD check MUST reject <!DOCTYPE in [Content_Types].xml even when zero parts removed");
+
+      // 4. ZIP-bomb entry-count guard (>2500 entries) cleanly rejected BEFORE JSZip/ExcelJS allocation
+      const entryBombBuf = buildSyntheticOpenpyxlChartXlsx({ extraEntryCount: 2550 });
+      const rEntryBomb = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "EntryBomb.xlsx", base64: entryBombBuf.toString("base64") },
+      });
+      assert.equal(rEntryBomb.result.isError, true, "XLSX ZIP with >2500 entries must be rejected cleanly");
+
+      // 5. Real forged-header per-entry DEFLATE ZIP bomb (132 MiB > 128 MiB cap, header forged to 100 bytes!)
+      const deflateBombBuf = buildForgedHeaderDeflateBombXlsx({ entryMb: 132, entryCount: 1 });
+      const rDeflateBomb = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "ForgedDeflateBomb.xlsx", base64: deflateBombBuf.toString("base64") },
+      });
+      assert.equal(rDeflateBomb.result.isError, true, "Forged-header 132 MiB DEFLATE ZIP bomb MUST be rejected by streaming inflation guard");
+      assert.ok(
+        /实际解压体积超过安全上限|ZIP 炸弹/.test(JSON.stringify(rDeflateBomb.result)),
+        `Expected inflation-limit rejection message, got: ${JSON.stringify(rDeflateBomb.result)}`
+      );
+
+      // 6. MEASURED aggregate inflation bomb: Entries 1 & 2 = honest 90 MiB valid XML (180 MiB total),
+      //    Entry 3 = 90 MiB real DEFLATE with FORGED uncompSize=100 (passes declared budget, MUST fail mid-stream at 250 MiB!)
+      const aggBombBuf = buildForgedHeaderDeflateBombXlsx({
+        entryMb: 90,
+        forgedUncompSize: 100,
+        entryCount: 3,
+        forgeLastOnly: true,
+      });
+      const rAggBomb = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "AggregateBomb.xlsx", base64: aggBombBuf.toString("base64") },
+      });
+      assert.equal(rAggBomb.result.isError, true, "Measured 3x90 MiB (270 MiB > 250 MiB) aggregate inflation MUST be rejected");
+      assert.ok(
+        /实际解压体积超过安全上限|ZIP 炸弹/.test(JSON.stringify(rAggBomb.result)),
+        `Expected measured aggregate inflation diagnostic, got: ${JSON.stringify(rAggBomb.result)}`
+      );
+
+      // 7. Overlapping/aliased local ranges, CD-to-EOCD gap, AND EOCD count mismatch MUST all be rejected!
+      const aliasBombBuf = buildForgedHeaderDeflateBombXlsx({ entryMb: 1, entryCount: 2, aliasOverlap: true });
+      const rAlias = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "AliasOverlap.xlsx", base64: aliasBombBuf.toString("base64") },
+      });
+      assert.equal(rAlias.result.isError, true, "Overlapping/aliased ZIP local ranges MUST be rejected");
+      assert.ok(/重叠或别名/.test(JSON.stringify(rAlias.result)));
+
+      const gapZipBuf = buildForgedHeaderDeflateBombXlsx({ entryMb: 1, entryCount: 1, cdGapBytes: 16 });
+      const rGap = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "CdGap.xlsx", base64: gapZipBuf.toString("base64") },
+      });
+      assert.equal(rGap.result.isError, true, "Gap between Central Directory and EOCD MUST be rejected");
+      assert.ok(/异常间隙/.test(JSON.stringify(rGap.result)));
+
+      const eocdMismatchBuf = buildForgedHeaderDeflateBombXlsx({ entryBytes: 10, forgedUncompSize: 10, entryCount: 1, eocdCountOverride: 2 });
+      const rEocdCount = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "EocdCountMismatch.xlsx", base64: eocdMismatchBuf.toString("base64") },
+      });
+      assert.equal(rEocdCount.result.isError, true, "EOCD entry count mismatch MUST be rejected");
+      assert.ok(/目录尾声明.*不一致/.test(JSON.stringify(rEocdCount.result)), `Got: ${JSON.stringify(rEocdCount.result)}`);
+
+      // 8. Sub-budget declared-vs-actual size mismatch (BOTH DEFLATE & STORE) AND untouched CRC-32 corruption MUST be rejected!
+      const subDeflateMismatchBuf = buildForgedHeaderDeflateBombXlsx({ entryBytes: 10, forgedUncompSize: 999, entryCount: 1, method: 8 });
+      const rSubDeflate = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "SubDeflateMismatch.xlsx", base64: subDeflateMismatchBuf.toString("base64") },
+      });
+      assert.equal(rSubDeflate.result.isError, true, "DEFLATE sub-budget size mismatch MUST be rejected");
+      assert.ok(/实际解压大小与声明大小不一致/.test(JSON.stringify(rSubDeflate.result)));
+
+      const subStoreMismatchBuf = buildForgedHeaderDeflateBombXlsx({ entryBytes: 10, forgedUncompSize: 999, entryCount: 1, method: 0 });
+      const rSubStore = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "SubStoreMismatch.xlsx", base64: subStoreMismatchBuf.toString("base64") },
+      });
+      assert.equal(rSubStore.result.isError, true, "STORE sub-budget size mismatch MUST be rejected");
+      assert.ok(/实际解压大小与声明大小不一致/.test(JSON.stringify(rSubStore.result)));
+
+      const badCrcBuf = buildSyntheticOpenpyxlChartXlsx({ corruptSheetCrc: true });
+      const rBadCrc = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "CorruptCrc.xlsx", base64: badCrcBuf.toString("base64") },
+      });
+      assert.equal(rBadCrc.result.isError, true, "Corrupted CRC-32 on untouched entry MUST be rejected");
+      assert.ok(/CRC-32 校验失败/.test(JSON.stringify(rBadCrc.result)), `Got: ${JSON.stringify(rBadCrc.result)}`);
+
+      // 9. Non-canonical ZIP member names (dot segments, repeated slashes, backslashes) MUST be rejected before classification!
+      for (const badName of [
+        "xl/./worksheets/sheet1.xml",
+        "xl//worksheets/sheet1.xml",
+        "xl/foo/../worksheets/sheet1.xml",
+        "xl\\worksheets\\sheet1.xml",
+      ]) {
+        const badPathBuf = buildSyntheticOpenpyxlChartXlsx({ nonCanonicalSheetName: badName });
+        const rBadPath = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: { filename: "BadZipPath.xlsx", base64: badPathBuf.toString("base64") },
+        });
+        assert.equal(rBadPath.result.isError, true, `Non-canonical ZIP entry "${badName}" MUST be rejected`);
+        assert.ok(/非规范路径/.test(JSON.stringify(rBadPath.result)), `Got: ${JSON.stringify(rBadPath.result)}`);
+      }
+
+      // 10. Fail-closed metadata XML checks: UTF-16LE BOM, >350-char XML declaration encoding, and malformed/unclosed metadata!
+      const utf16DtdBuf = buildSyntheticOpenpyxlChartXlsx({ includeDtd: true, utf16Rels: true });
+      const rUtf16 = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "Utf16Dtd.xlsx", base64: utf16DtdBuf.toString("base64") },
+      });
+      assert.equal(rUtf16.result.isError, true, "UTF-16LE metadata XML MUST be rejected fail-closed");
+      assert.ok(/非 UTF-8 编码/.test(JSON.stringify(rUtf16.result)));
+
+      const longDeclBuf = buildSyntheticOpenpyxlChartXlsx({ longEncodingDecl: true });
+      const rLongDecl = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "LongDecl.xlsx", base64: longDeclBuf.toString("base64") },
+      });
+      assert.equal(rLongDecl.result.isError, true, "Long (>350 char) non-UTF-8 XML declaration MUST be rejected");
+      assert.ok(/不受支持的编码/.test(JSON.stringify(rLongDecl.result)), `Got: ${JSON.stringify(rLongDecl.result)}`);
+
+      const malformedBuf = buildSyntheticOpenpyxlChartXlsx({ malformedRels: true });
+      const rMalformed = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "MalformedRels.xlsx", base64: malformedBuf.toString("base64") },
+      });
+      assert.equal(rMalformed.result.isError, true, "Malformed/unclosed metadata XML MUST fail closed");
+      assert.ok(/格式不符合规范|未闭合|语法损坏/.test(JSON.stringify(rMalformed.result)), `Got: ${JSON.stringify(rMalformed.result)}`);
+
+      // 11. Workbook model amplification budgets: mergeCell A1:XFD1048576 (17B cells) AND col max=10000000 rejected fast!
+      const mergeBombBuf = buildSyntheticOpenpyxlChartXlsx({ mergeBomb: true });
+      const tMerge0 = performance.now();
+      const rMergeBomb = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "MergeBomb.xlsx", base64: mergeBombBuf.toString("base64") },
+      });
+      assert.equal(rMergeBomb.result.isError, true, "A1:XFD1048576 mergeCell amplification bomb MUST be rejected");
+      assert.ok(/合并单元格范围/.test(JSON.stringify(rMergeBomb.result)), `Got: ${JSON.stringify(rMergeBomb.result)}`);
+      assert.ok(performance.now() - tMerge0 < 1000, "Merge bomb must fail fast before ExcelJS allocates cells");
+
+      const colBombBuf = buildSyntheticOpenpyxlChartXlsx({ colBomb: true });
+      const rColBomb = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "ColBomb.xlsx", base64: colBombBuf.toString("base64") },
+      });
+      assert.equal(rColBomb.result.isError, true, "col max=10000000 amplification bomb MUST be rejected");
+      assert.ok(/工作表列范围/.test(JSON.stringify(rColBomb.result)), `Got: ${JSON.stringify(rColBomb.result)}`);
+
+      // 12. XML nesting depth cap (depth=300 > MAX_XML_NESTING_DEPTH=256 rejected fast; valid depth=120 succeeds in Stage 1!)
+      const deepOverBuf = buildSyntheticOpenpyxlChartXlsx({ deepNestingDepth: 300 });
+      const rDeepOver = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "DeepNestOver256.xlsx", base64: deepOverBuf.toString("base64") },
+      });
+      assert.equal(rDeepOver.result.isError, true, "XML nesting depth > 256 MUST be rejected");
+      assert.ok(/嵌套深度超过安全上限/.test(JSON.stringify(rDeepOver.result)), `Got: ${JSON.stringify(rDeepOver.result)}`);
+
+      const deepValidBuf = buildSyntheticOpenpyxlChartXlsx({ deepNestingDepth: 120 });
+      const rDeep = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "DeepNest120.xlsx", base64: deepValidBuf.toString("base64"), hasHeader: true },
+      });
+      assert.notEqual(rDeep.result.isError, true, `Valid depth-120 XML must render cleanly, got: ${JSON.stringify(rDeep.result)}`);
+      assert.equal(rDeep.result.structuredContent.loadStage, 1);
+      assert.equal(rDeep.result.structuredContent.rows[0].cells[0].h, "https://example.org/geneA");
+
+      // 13. UTF-8 BOM member name rejection, case-sensitive allowlist, malformed workbook.xml fail-closed,
+      //     5100-merge quadratic-intersection cap, out-of-bounds cell coordinate, AND late-column sparse query!
+      const bomNameBuf = buildSyntheticOpenpyxlChartXlsx({ bomPrefixSheetName: true });
+      const rBomName = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "BomName.xlsx", base64: bomNameBuf.toString("base64") },
+      });
+      assert.equal(rBomName.result.isError, true, "UTF-8 BOM prefix on ZIP member name MUST be rejected");
+      assert.ok(/BOM/.test(JSON.stringify(rBomName.result)), `Got: ${JSON.stringify(rBomName.result)}`);
+
+      const wrongCaseBuf = buildSyntheticOpenpyxlChartXlsx({ nonCanonicalSheetName: "xl/worksheets/Sheet1.xml" });
+      const rWrongCase = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "WrongCaseSheet.xlsx", base64: wrongCaseBuf.toString("base64") },
+      });
+      // Wrong-case Sheet1.xml is excluded by exact case-sensitive allowlist -> must NOT render GeneA!
+      assert.ok(
+        rWrongCase.result.isError === true || !JSON.stringify(rWrongCase.result).includes("GeneA"),
+        `Wrong-case xl/worksheets/Sheet1.xml must be excluded, got: ${JSON.stringify(rWrongCase.result)}`
+      );
+
+      const badWbBuf = buildSyntheticOpenpyxlChartXlsx({ includeDrawings: false, malformedWorkbookXml: true });
+      const rBadWb = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "MalformedWb.xlsx", base64: badWbBuf.toString("base64") },
+      });
+      assert.equal(rBadWb.result.isError, true, "Unbalanced xl/workbook.xml MUST fail closed");
+      assert.ok(/格式不符合规范|不匹配|未闭合/.test(JSON.stringify(rBadWb.result)), `Got: ${JSON.stringify(rBadWb.result)}`);
+
+      const manyMergesBuf = buildSyntheticOpenpyxlChartXlsx({ manyMergesBomb: true });
+      const tMany0 = performance.now();
+      const rManyMerges = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "ManyMerges.xlsx", base64: manyMergesBuf.toString("base64") },
+      });
+      assert.equal(rManyMerges.result.isError, true, "5100 disjoint merges (quadratic intersection DoS) MUST be rejected");
+      assert.ok(/合并单元格条目数/.test(JSON.stringify(rManyMerges.result)), `Got: ${JSON.stringify(rManyMerges.result)}`);
+      assert.ok(performance.now() - tMany0 < 1000, "Many-merges cap must reject fast before ExcelJS");
+
+      const badCoordBuf = buildSyntheticOpenpyxlChartXlsx({ badCellCoord: true });
+      const rBadCoord = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "BadCoord.xlsx", base64: badCoordBuf.toString("base64") },
+      });
+      assert.equal(rBadCoord.result.isError, true, "Out-of-bounds cell coordinate A999999 MUST be rejected before ExcelJS");
+      assert.ok(/单元格坐标/.test(JSON.stringify(rBadCoord.result)), `Got: ${JSON.stringify(rBadCoord.result)}`);
+
+      const lateColBuf = buildSyntheticOpenpyxlChartXlsx({ sparseLateCol: true });
+      const rLateCol = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "LateColSparse.xlsx", base64: lateColBuf.toString("base64"), hasHeader: true, search: "LateCol250" },
+      });
+      assert.notEqual(rLateCol.result.isError, true, `Sparse late-column search must succeed, got: ${JSON.stringify(rLateCol.result)}`);
+      assert.equal(rLateCol.result.structuredContent.totalCols, 5, "Column E at row 250 must NOT be missed");
+      assert.equal(rLateCol.result.structuredContent.matchedRows, 1);
+      assert.equal(rLateCol.result.structuredContent.rows[0].rowNumber, 250);
+      assert.equal(rLateCol.result.structuredContent.rows[0].cells[4]?.w, "LateCol250");
+
+      // 14. W3C saxes@5.0.1 strict XML conformance (duplicate attr, invalid XML name, unrecognized <!FOO> decl,
+      //     multiple roots, stray text, unquoted attr, wrong OPC root) + real production 1,050,000 aggregate empty-row bomb!
+      for (const [label, zipEntries, expectedRe] of [
+        [
+          "dup-attr",
+          [{ name: "xl/worksheets/sheet1.xml", data: `<?xml version="1.0" encoding="UTF-8"?><worksheet a="1" a="2"><sheetData/></worksheet>` }],
+          /duplicate attribute|格式不符合规范/i,
+        ],
+        [
+          "bad-xml-name",
+          [{ name: "xl/worksheets/sheet1.xml", data: `<?xml version="1.0" encoding="UTF-8"?><1bad/>` }],
+          /格式不符合规范/,
+        ],
+        [
+          "unrec-decl",
+          [{ name: "xl/worksheets/sheet1.xml", data: `<?xml version="1.0" encoding="UTF-8"?><!FOO bar><worksheet/>` }],
+          /格式不符合规范/,
+        ],
+        [
+          "multi-root",
+          [{ name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/><Extra/>` }],
+          /格式不符合规范/,
+        ],
+        [
+          "stray-text",
+          [{ name: "xl/workbook.xml", data: `<?xml version="1.0" encoding="UTF-8"?>STRAY_TEXT<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>` }],
+          /格式不符合规范/,
+        ],
+        [
+          "unquoted-attr",
+          [{ name: "xl/worksheets/sheet1.xml", data: `<?xml version="1.0" encoding="UTF-8"?><worksheet badattr=unquoted><sheetData/></worksheet>` }],
+          /格式不符合规范/,
+        ],
+        [
+          "wrong-opc-root",
+          [
+            {
+              name: "xl/worksheets/_rels/sheet1.xml.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationship xmlns="http://schemas.openxmlformats.org/package/2006/relationships" Id="r1" Target="/xl/drawings/drawing1.xml"/>`,
+            },
+          ],
+          /根元素不符合 OPC 规范/,
+        ],
+      ]) {
+        const zBuf = makeStoredZip(zipEntries);
+        const r = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: { filename: `${label}.xlsx`, base64: zBuf.toString("base64") },
+        });
+        assert.equal(r.result.isError, true, `W3C XML gate "${label}" MUST reject`);
+        assert.ok(expectedRe.test(JSON.stringify(r.result)), `W3C XML gate "${label}" got: ${JSON.stringify(r.result)}`);
+      }
+
+      // Real production MAX_TOTAL_ROWS=1_000_000 aggregate empty-row bomb (3 sheets x 350,000 <row/> = 1,050,000 rows, <10 KB DEFLATE!)
+      const bigEmptyRowsXml = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${"<row/>".repeat(350_000)}</sheetData></worksheet>`;
+      const aggEmptyRowsBuf = makeStoredZip([
+        { name: "xl/worksheets/sheet1.xml", data: bigEmptyRowsXml, deflate: true },
+        { name: "xl/worksheets/sheet2.xml", data: bigEmptyRowsXml, deflate: true },
+        { name: "xl/worksheets/sheet3.xml", data: bigEmptyRowsXml, deflate: true },
+      ]);
+      const rAggRows = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "AggEmptyRows1M.xlsx", base64: aggEmptyRowsBuf.toString("base64") },
+      });
+      assert.equal(rAggRows.result.isError, true, "1,050,000 aggregate empty <row/> elements MUST be rejected by MAX_TOTAL_ROWS");
+      assert.ok(/工作簿总行数超过安全上限/.test(JSON.stringify(rAggRows.result)), `Got: ${JSON.stringify(rAggRows.result)}`);
+
+      // 15. Strict single-entry workbook cache admission (>48 MiB inflated served uncached & released)
+      //     AND rewritten metadata per-part 4 MiB inflation cap!
+      assert.equal(rMcp.result.structuredContent.cacheRetained, true, "Small workbook should be admitted to cache");
+      const pad50Mb = " ".repeat(50 * 1024 * 1024);
+      const bigUncachedBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Big50" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+          deflate: true,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Uncached50MB</t></is></c></row></sheetData><!--${pad50Mb}--></worksheet>`,
+          deflate: true,
+        },
+      ]);
+      const rUncached = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "Uncached50MB.xlsx", base64: bigUncachedBuf.toString("base64"), hasHeader: false },
+      });
+      assert.notEqual(rUncached.result.isError, true, `50 MiB inflated workbook must render cleanly, got: ${JSON.stringify(rUncached.result)}`);
+      assert.equal(rUncached.result.structuredContent.rows[0].cells[0].w, "Uncached50MB");
+      assert.equal(
+        rUncached.result.structuredContent.cacheRetained,
+        false,
+        "Single workbook exceeding 48 MiB MAX_WORKBOOK_CACHE_INFLATED_BYTES MUST bypass cache admission"
+      );
+
+      // Rewritten metadata inflation expansion check: single-quote attribute value containing many `"` chars
+      // expands 6x (`"` -> `&quot;`) during canonical XML serialization past 4 MiB MAX_METADATA_XML_BYTES!
+      const quotesPayload = '"'.repeat(900_000); // ~0.9 MB input (<4 MiB), expands to ~5.4 MB (>4 MiB) when escaped as &quot;!
+      const expandMetaBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/_rels/sheet1.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="/xl/drawings/drawing1.xml"/><Relationship Id="rIdBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${quotesPayload}' TargetMode="External"/></Relationships>`,
+          deflate: true,
+        },
+      ]);
+      const rMetaExpand = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "ExpandMetaOver4MB.xlsx", base64: expandMetaBuf.toString("base64") },
+      });
+      assert.equal(rMetaExpand.result.isError, true, "Rewritten metadata expanding past 4 MiB cap MUST be rejected");
+      assert.ok(/重写后的表格元数据 XML 超过安全大小限制/.test(JSON.stringify(rMetaExpand.result)), `Got: ${JSON.stringify(rMetaExpand.result)}`);
+
+      // Aggregate post-rewrite inflation check: every individual part stays within its own cap
+      // (sheet1=124.5 MiB < 128 MiB, sheet2=124.5 MiB < 128 MiB, rewritten rels=~3.0 MiB < 4 MiB, input total=249.5 MiB < 250 MiB),
+      // yet canonical XML escaping pushes emitted aggregate to ~252.0 MiB > 250 MiB!
+      const wsPad124_5Mb = " ".repeat(Math.floor(124.5 * 1024 * 1024));
+      const ws124_5Xml = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/><!--${wsPad124_5Mb}--></worksheet>`;
+      const aggQuotesPayload = '"'.repeat(500_000); // ~0.5 MiB input -> ~3.0 MiB rewritten (<4 MiB part cap, pushes aggregate >250 MiB!)
+      const expandAggBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        { name: "xl/worksheets/sheet1.xml", data: ws124_5Xml, deflate: true },
+        { name: "xl/worksheets/sheet2.xml", data: ws124_5Xml, deflate: true },
+        {
+          name: "xl/worksheets/_rels/sheet1.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="/xl/drawings/drawing1.xml"/><Relationship Id="rIdBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${aggQuotesPayload}' TargetMode="External"/></Relationships>`,
+          deflate: true,
+        },
+      ]);
+      const rAggExpand = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "ExpandAggOver250MB.xlsx", base64: expandAggBuf.toString("base64") },
+      });
+      assert.equal(rAggExpand.result.isError, true, "Post-rewrite emitted aggregate exceeding 250 MiB MUST be rejected");
+      assert.ok(
+        /重打包后的表格压缩包总解压体积超过安全上限/.test(JSON.stringify(rAggExpand.result)),
+        `Expected aggregate post-rewrite diagnostic, got: ${JSON.stringify(rAggExpand.result)}`
+      );
     });
 
     await test("MCP app_render_ppt_bytes (fast OOXML) fixes background-image single quotes", async () => {

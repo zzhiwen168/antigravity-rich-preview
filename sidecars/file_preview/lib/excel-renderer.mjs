@@ -16,10 +16,95 @@ const DEFAULT_PAGE_SIZE = DEFAULT_CSV_PAGE_SIZE;
 const MAX_PAGE_SIZE = 300;
 const MAX_COLS = MAX_CSV_COLS;
 const MAX_CELLS_PER_PAGE = 25000;
-const MAX_FILE_BYTES = 35 * 1024 * 1024;
-const MAX_WORKBOOK_CACHE = 5;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+import {
+  BASE_IGNORE_NODES,
+  FALLBACK_IGNORE_NODES,
+  MAX_WORKSHEET_ROWS,
+  MAX_WORKSHEET_COLS,
+  sanitizeXlsxZipForTablePreview,
+} from "./xlsx-sanitizer.mjs";
+export { sanitizeXlsxZipForTablePreview };
 
+const MAX_WORKBOOK_CACHE = 2;
+const MAX_WORKBOOK_CACHE_INFLATED_BYTES = 48 * 1024 * 1024;
+const PRELOAD_EVICT_LARGE_BYTES = 16 * 1024 * 1024;
+const MAX_QUERY_ROWS = 100_000;
+const MAX_QUERY_CELLS = 2_000_000;
+const MAX_QUERY_CACHE_BYTES = 32 * 1024 * 1024;
 const workbookCache = new Map();
+
+function clearCachedWorkbook(entry) {
+  if (!entry) return;
+  if (entry.extractedSheets) {
+    for (const meta of entry.extractedSheets.values()) {
+      meta.sparseRowsCache = null;
+      meta.ws = null;
+    }
+    entry.extractedSheets.clear();
+  }
+  if (entry.excelWb?.worksheets) {
+    for (const ws of entry.excelWb.worksheets) {
+      if (ws) {
+        ws._rows = [];
+        ws._columns = null;
+        ws._merges = {};
+      }
+    }
+  }
+  entry.excelWb = null;
+  entry.parsed = null;
+}
+
+function getWorkbookCacheBytes() {
+  let total = 0;
+  for (const e of workbookCache.values()) total += e.estimatedBytes || 0;
+  return total;
+}
+
+async function loadExcelJsWorkbook(buf) {
+  // Stage 1: Pure-Node canonical ZIP validation + W3C saxes@5.0.1 streaming XML & model-budget check
+  // + raw-copy strip of non-cell drawings/charts/VML (fixes openpyxl default-namespace <wsDr> "anchors" crashes).
+  let stage1;
+  let stage1Err = null;
+  try {
+    stage1 = await sanitizeXlsxZipForTablePreview(buf, { stripExtraNonCellParts: false });
+  } catch (err) {
+    // Only fall back to Stage 2 for non-security lexical corruption inside auxiliary tables/theme/calcChain!
+    // All security, ZIP-structure, encoding, DTD, CRC-32, and model-budget violations fail closed immediately!
+    if (!err?.auxiliaryXmlError) throw err;
+    stage1Err = err;
+  }
+
+  if (stage1) {
+    try {
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(stage1.buf, {
+        ignoreNodes: BASE_IGNORE_NODES,
+        maxRows: MAX_WORKSHEET_ROWS,
+        maxCols: MAX_WORKSHEET_COLS,
+      });
+      return { wb, loadStage: 1, totalActualInflated: stage1.totalActualInflated || buf.length };
+    } catch (err) {
+      stage1Err = err;
+    }
+  }
+
+  // Stage 2: Compatibility fallback stripping auxiliary tables/theme/calcChain while preserving all cell values,
+  // formulas, merges, and hyperlinks (same security & model-budget gates enforced!).
+  try {
+    const stage2 = await sanitizeXlsxZipForTablePreview(buf, { stripExtraNonCellParts: true });
+    const wbFallback = new ExcelJS.Workbook();
+    await wbFallback.xlsx.load(stage2.buf, {
+      ignoreNodes: FALLBACK_IGNORE_NODES,
+      maxRows: MAX_WORKSHEET_ROWS,
+      maxCols: MAX_WORKSHEET_COLS,
+    });
+    return { wb: wbFallback, loadStage: 2, totalActualInflated: stage2.totalActualInflated || buf.length };
+  } catch {
+    throw stage1Err;
+  }
+}
 
 function decodeCellRef(ref) {
   const m = String(ref || "").match(/^([A-Z]+)(\d+)$/i);
@@ -50,6 +135,7 @@ function formatExcelJsCell(cell) {
   let text = "";
   let type = "s";
   let formula;
+  let hyperlink;
 
   if (typeof val === "number") {
     type = "n";
@@ -81,6 +167,9 @@ function formatExcelJsCell(cell) {
       text = val.richText.map((part) => part.text || "").join("");
     } else if ("text" in val) {
       text = String(val.text || "");
+      if (typeof val.hyperlink === "string" && val.hyperlink) {
+        hyperlink = val.hyperlink;
+      }
     } else if ("error" in val) {
       text = String(val.error || "");
     } else {
@@ -88,7 +177,7 @@ function formatExcelJsCell(cell) {
     }
   }
 
-  return { t: type, w: text, ...(formula ? { f: formula } : {}) };
+  return { t: type, w: text, ...(formula ? { f: formula } : {}), ...(hyperlink ? { h: hyperlink } : {}) };
 }
 
 // Lazily extract & cache a single ExcelJS worksheet only when requested
@@ -102,38 +191,33 @@ function getExtractedWorksheet(entry, sheetName) {
   const rawRows = ws.rowCount || 0;
   const rawCols = Math.min(MAX_COLS, ws.columnCount || 0);
 
-  // Extract merges first
+  // Extract merges directly from internal ws._merges (NEVER call ws.model getter, which clones all rows & cells!)
   const merges = [];
-  const rawMerges = ws.model?.merges || [];
-  for (const rangeStr of rawMerges) {
+  const rawMergeEntries = ws._merges ? Object.values(ws._merges) : [];
+  for (const m of rawMergeEntries) {
+    const rangeStr = typeof m === "string" ? m : m?.range;
+    if (!rangeStr) continue;
     const [a, b] = String(rangeStr).split(":");
     const s = decodeCellRef(a);
     const e = decodeCellRef(b || a);
     if (s && e) merges.push({ s, e });
   }
 
-  // Find true trailing non-empty bounds without eagerly formatting 50k rows unless needed
+  // Derive true row & column bounds across ALL populated rows/cells (never misses late columns and never allocates sparse rows!)
   let lastNonEmptyRow = 0;
   let lastNonEmptyCol = 0;
-  for (let r = rawRows; r >= 1; r--) {
-    const xlRow = ws.getRow(r);
-    if (xlRow.hasValues) {
-      lastNonEmptyRow = r;
-      break;
-    }
-  }
-  const colProbeLimit = Math.min(lastNonEmptyRow, 200);
-  for (let r = 1; r <= colProbeLimit; r++) {
-    const xlRow = ws.getRow(r);
-    if (!xlRow.hasValues) continue;
-    for (let c = rawCols; c > lastNonEmptyCol; c--) {
-      const v = xlRow.getCell(c)?.value;
-      if (v !== null && v !== undefined && v !== "") {
-        lastNonEmptyCol = c;
-        break;
+  ws.eachRow({ includeEmpty: false }, (xlRow, rowNumber) => {
+    if (!xlRow.hasValues) return;
+    if (rowNumber > lastNonEmptyRow) lastNonEmptyRow = rowNumber;
+    xlRow.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+      if (colNumber <= MAX_COLS && colNumber > lastNonEmptyCol) {
+        const v = cell?.value;
+        if (v !== null && v !== undefined && v !== "") {
+          lastNonEmptyCol = colNumber;
+        }
       }
-    }
-  }
+    });
+  });
   if (lastNonEmptyCol === 0 && lastNonEmptyRow > 0) {
     lastNonEmptyCol = rawCols;
   }
@@ -141,18 +225,20 @@ function getExtractedWorksheet(entry, sheetName) {
   const totalRows = lastNonEmptyRow;
   const totalCols = Math.min(MAX_COLS, lastNonEmptyCol);
 
-  // Compute smart column widths from explicit Excel widths or first 40 sample rows
+  // Compute smart column widths from explicit Excel widths or first 40 sample rows (non-allocating)
   const sampleLimit = Math.min(totalRows, 40);
   const colWidths = [];
   for (let c = 1; c <= totalCols; c++) {
-    const exp = ws.getColumn(c)?.width;
+    const exp = ws._columns?.[c - 1]?.width;
     if (typeof exp === "number" && exp > 0) {
       colWidths.push(Math.max(92, Math.min(250, Math.round(exp * 8 + 20))));
       continue;
     }
     let maxChars = 6;
     for (let r = 1; r <= sampleLimit; r++) {
-      const cell = formatExcelJsCell(ws.getRow(r).getCell(c));
+      const xlRow = ws.findRow(r);
+      if (!xlRow) continue;
+      const cell = formatExcelJsCell(xlRow.findCell(c));
       if (!cell || !cell.w) continue;
       const chars = estimateDisplayChars(cell.w);
       if (chars > maxChars) maxChars = chars;
@@ -166,39 +252,75 @@ function getExtractedWorksheet(entry, sheetName) {
     totalCols,
     merges,
     colWidths,
-    allRowsCache: null, // lazily populated ONLY if user performs global search or sort on XLSX
+    sparseRowsCache: null, // lazily populated ONLY on search/sort; strictly sparse & bounded!
   };
   entry.extractedSheets.set(sheetName, meta);
   return meta;
 }
 
-function getAllRowsForQuery(sheetMeta) {
-  if (sheetMeta.allRowsCache) return sheetMeta.allRowsCache;
-  const { ws, totalRows, totalCols } = sheetMeta;
-  const all = new Array(totalRows);
-  for (let r = 1; r <= totalRows; r++) {
-    const xlRow = ws.getRow(r);
-    const cells = new Array(totalCols);
-    for (let c = 1; c <= totalCols; c++) {
-      cells[c - 1] = formatExcelJsCell(xlRow.getCell(c));
+// Strictly sparse & byte-bounded query index: stores ONLY populated rows and populated cells,
+// caps rows/cells AND estimated byte footprint (32 MiB), and retains only one active queried sheet per workbook!
+function getSparseRowsForQuery(entry, sheetMeta) {
+  if (sheetMeta.sparseRowsCache) return sheetMeta.sparseRowsCache;
+  // Evict prior queried sheets in this workbook so multiple sheets never accumulate query caches simultaneously
+  if (entry?.extractedSheets) {
+    for (const meta of entry.extractedSheets.values()) {
+      if (meta !== sheetMeta) meta.sparseRowsCache = null;
     }
-    all[r - 1] = { rowNumber: r, cells };
   }
-  sheetMeta.allRowsCache = all;
-  return all;
+  const { ws, totalCols } = sheetMeta;
+  const sparseRows = [];
+  let cachedCells = 0;
+  let cachedBytes = 0;
+  ws.eachRow({ includeEmpty: false }, (xlRow, rowNumber) => {
+    if (!xlRow.hasValues) return;
+    if (sparseRows.length >= MAX_QUERY_ROWS) {
+      throw new Error(`工作表有效行数超过全表搜索/排序上限（${MAX_QUERY_ROWS} 行），请翻页浏览。`);
+    }
+    const cellMap = new Map();
+    cachedBytes += 96;
+    xlRow.eachCell({ includeEmpty: false }, (xlCell, colNumber) => {
+      if (colNumber < 1 || colNumber > totalCols) return;
+      const formatted = formatExcelJsCell(xlCell);
+      if (!formatted) return;
+      cachedCells++;
+      if (cachedCells > MAX_QUERY_CELLS) {
+        throw new Error(`工作表有效单元格数超过全表搜索/排序上限（${MAX_QUERY_CELLS} 格），请翻页浏览。`);
+      }
+      cachedBytes +=
+        64 +
+        (formatted.w ? formatted.w.length * 2 : 0) +
+        (formatted.f ? formatted.f.length * 2 : 0) +
+        (formatted.h ? formatted.h.length * 2 : 0);
+      if (cachedBytes > MAX_QUERY_CACHE_BYTES) {
+        throw new Error(`工作表搜索/排序索引内存超过安全上限（${Math.round(MAX_QUERY_CACHE_BYTES / 1024 / 1024)} MB），请翻页浏览。`);
+      }
+      cellMap.set(colNumber - 1, formatted);
+    });
+    if (cellMap.size > 0) {
+      sparseRows.push({ rowNumber, cellMap });
+    }
+  });
+  sheetMeta.sparseRowsCache = sparseRows;
+  return sparseRows;
+}
+
+function materializeSparseRow(sparseRow, totalCols) {
+  const cells = new Array(totalCols).fill(null);
+  for (const [colIdx, cell] of sparseRow.cellMap.entries()) {
+    if (colIdx >= 0 && colIdx < totalCols) cells[colIdx] = cell;
+  }
+  return { rowNumber: sparseRow.rowNumber, cells };
 }
 
 function formatXlsxRowSlice(sheetMeta, startZero, endZeroInclusive) {
-  if (sheetMeta.allRowsCache) {
-    return sheetMeta.allRowsCache.slice(startZero, endZeroInclusive + 1);
-  }
   const { ws, totalCols } = sheetMeta;
   const out = [];
   for (let r = startZero + 1; r <= endZeroInclusive + 1; r++) {
-    const xlRow = ws.getRow(r);
+    const xlRow = ws.findRow(r);
     const cells = new Array(totalCols);
     for (let c = 1; c <= totalCols; c++) {
-      cells[c - 1] = formatExcelJsCell(xlRow.getCell(c));
+      cells[c - 1] = xlRow ? formatExcelJsCell(xlRow.findCell(c)) : null;
     }
     out.push({ rowNumber: r, cells });
   }
@@ -244,23 +366,47 @@ async function loadWorkbookCached(filePath, delimiterOpt = "auto") {
       type: "delimited",
       sheetName: ext === ".tsv" ? "TSV" : "CSV",
       parsed,
+      estimatedBytes: buf.length,
     };
   } else {
-    const wb = new ExcelJS.Workbook();
-    await wb.xlsx.load(buf);
+    // Proactively evict older or large cached workbooks BEFORE allocating a new ExcelJS workbook
+    // so two large multi-hundred-thousand-cell workbooks NEVER coexist in V8 heap simultaneously!
+    for (const [k, existing] of [...workbookCache.entries()]) {
+      if (
+        workbookCache.size >= MAX_WORKBOOK_CACHE ||
+        (existing.estimatedBytes || 0) >= PRELOAD_EVICT_LARGE_BYTES ||
+        getWorkbookCacheBytes() + buf.length * 6 > MAX_WORKBOOK_CACHE_INFLATED_BYTES
+      ) {
+        workbookCache.delete(k);
+        clearCachedWorkbook(existing);
+      }
+    }
+    const { wb, loadStage, totalActualInflated } = await loadExcelJsWorkbook(buf);
     const sheetNames = wb.worksheets.map((ws) => ws.name);
     entry = {
       type: "xlsx",
       sheetNames,
       excelWb: wb,
+      loadStage,
+      estimatedBytes: totalActualInflated || buf.length,
       extractedSheets: new Map(),
     };
   }
 
+  // Strict cache admission: NEVER admit a single entry that exceeds MAX_WORKBOOK_CACHE_INFLATED_BYTES (48 MiB)!
+  // Oversized workbooks are served directly and released immediately in renderSpreadsheet's finally block.
+  if ((entry.estimatedBytes || 0) > MAX_WORKBOOK_CACHE_INFLATED_BYTES) {
+    entry.uncached = true;
+    return entry;
+  }
+
+  entry.uncached = false;
   workbookCache.set(cacheKey, entry);
-  while (workbookCache.size > MAX_WORKBOOK_CACHE) {
-    const oldest = workbookCache.keys().next().value;
-    workbookCache.delete(oldest);
+  while (workbookCache.size > MAX_WORKBOOK_CACHE || getWorkbookCacheBytes() > MAX_WORKBOOK_CACHE_INFLATED_BYTES) {
+    const oldestKey = workbookCache.keys().next().value;
+    const oldest = workbookCache.get(oldestKey);
+    workbookCache.delete(oldestKey);
+    clearCachedWorkbook(oldest);
   }
 
   return entry;
@@ -269,6 +415,16 @@ async function loadWorkbookCached(filePath, delimiterOpt = "auto") {
 export async function renderSpreadsheet(filePath, options = {}) {
   const delimiterOpt = options.delimiter || "auto";
   const entry = await loadWorkbookCached(filePath, delimiterOpt);
+  try {
+    return renderLoadedSpreadsheetEntry(entry, options);
+  } finally {
+    if (entry?.uncached) {
+      clearCachedWorkbook(entry);
+    }
+  }
+}
+
+function renderLoadedSpreadsheetEntry(entry, options = {}) {
 
   // Fast path for CSV / TSV
   if (entry.type === "delimited") {
@@ -398,6 +554,8 @@ export async function renderSpreadsheet(filePath, options = {}) {
     return {
       kind: "excel",
       isDelimited: false,
+      loadStage: entry.loadStage || 1,
+      cacheRetained: !entry.uncached,
       sheetNames,
       activeSheet,
       hasHeader: useHeader,
@@ -419,16 +577,23 @@ export async function renderSpreadsheet(filePath, options = {}) {
     };
   }
 
-  // Global search / sort path (cached across subsequent pagination)
-  const allRows = getAllRowsForQuery(sheet);
+  // Global search / sort path (strictly sparse & byte-bounded; materializes ONLY the final visible page!)
+  const sparseRows = getSparseRowsForQuery(entry, sheet);
   const dataStart = useHeader ? 1 : 0;
   let filtered = [];
-  for (let r = dataStart; r < allRows.length; r++) {
-    const row = allRows[r];
+  for (let r = 0; r < sparseRows.length; r++) {
+    const row = sparseRows[r];
+    if (useHeader && row.rowNumber === 1) continue;
     if (!kw) {
       filtered.push(row);
     } else {
-      const hit = row.cells.some((c) => c && c.w && c.w.toLowerCase().includes(kw));
+      let hit = false;
+      for (const c of row.cellMap.values()) {
+        if (c && c.w && c.w.toLowerCase().includes(kw)) {
+          hit = true;
+          break;
+        }
+      }
       if (hit) filtered.push(row);
     }
   }
@@ -436,8 +601,8 @@ export async function renderSpreadsheet(filePath, options = {}) {
   if (validSortCol >= 0 && sortDir !== "none" && filtered.length > 1) {
     const mult = sortDir === "asc" ? 1 : -1;
     filtered.sort((ra, rb) => {
-      const a = ra.cells[validSortCol]?.w ?? "";
-      const b = rb.cells[validSortCol]?.w ?? "";
+      const a = ra.cellMap.get(validSortCol)?.w ?? "";
+      const b = rb.cellMap.get(validSortCol)?.w ?? "";
       if (a === b) return ra.rowNumber - rb.rowNumber;
       if (a === "") return 1;
       if (b === "") return -1;
@@ -455,11 +620,15 @@ export async function renderSpreadsheet(filePath, options = {}) {
   const rawPage = Number(options.page);
   const page = Number.isInteger(rawPage) ? Math.max(0, Math.min(totalPages - 1, rawPage)) : 0;
   const startOff = page * effectivePageSize;
-  const pageRows = filtered.slice(startOff, startOff + effectivePageSize);
+  const pageRows = filtered
+    .slice(startOff, startOff + effectivePageSize)
+    .map((sr) => materializeSparseRow(sr, sheet.totalCols));
 
   return {
     kind: "excel",
     isDelimited: false,
+    loadStage: entry.loadStage || 1,
+    cacheRetained: !entry.uncached,
     sheetNames,
     activeSheet,
     hasHeader: useHeader,
