@@ -9,6 +9,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_MCP_APP_BYTES,
+  formatByteCount,
+  formatOverLimitMessage,
+  formatResourceReadFailure,
+  normalizeResourceError,
+} from "../mcp/app/resource-error.mjs";
+import {
   assertReadablePreviewFile,
   isBlockedExecutable,
   isSensitivePath,
@@ -440,6 +447,9 @@ try {
     );
     assert.ok(srcNoComments.includes("connect-src 'none'"), "Interactive MCP App HTML must restrict subresource/Fetch CSP");
     assert.ok(srcNoComments.includes("injectInteractiveOpaqueShim"), "Opaque storage/history shim missing");
+    assert.ok(srcNoComments.includes("formatResourceReadFailure"), "MCP App viewer must preserve and surface real host resource-read errors");
+    assert.ok(srcNoComments.includes("normalizeResourceError"), "MCP App viewer must preserve structured host rejection objects");
+    assert.equal(MAX_MCP_APP_BYTES, 12 * 1024 * 1024, "MCP App chunk upload limit must align with 12 MiB server cap");
     assert.ok(!srcNoComments.includes("ALLOWED_URI_REGEXP"), "MCP App viewer must NOT pass narrow ALLOWED_URI_REGEXP that strips inline SVG geometry attributes");
     assert.ok(srcNoComments.includes('addHook("uponSanitizeAttribute"'), "MCP App viewer must enforce URI/SVG restrictions via uponSanitizeAttribute hook");
     assert.ok(srcNoComments.includes('removeHook("uponSanitizeAttribute"'), "MCP App viewer must remove DOMPurify hook in finally");
@@ -456,6 +466,137 @@ try {
     assert.ok(bundle.includes("rp-col-resizer"), "Drag column resizer missing");
     assert.ok(!bundle.includes('id="rp-tabbar"'), "Redundant #rp-tabbar must be removed from MCP App bundle");
     assert.ok(!bundle.includes("hud-tabs-row"), "Redundant HUD tab strip must be removed from MCP App bundle");
+  });
+
+  await test("MCP App resource-error classifier preserves structured objects, prioritizes status codes over text, and blocks filename false positives", () => {
+    const f = { name: "bench.xlsx" };
+    const miss = new Error("该标签页缓存内容已过期，请重新点击文件打开。");
+
+    // 1. Plain-object errors keep structured fields & never stringify to "[object Object]"
+    const obj413 = normalizeResourceError({ status: 413, message: "Request failed" });
+    const msg413 = formatResourceReadFailure(f, obj413, miss);
+    assert.ok(msg413.includes("超出宿主单次读取上限"), "Plain-object status 413 must classify as oversize");
+    assert.ok(msg413.includes("Request failed") && !msg413.includes("[object Object]"));
+
+    const obj413Bare = formatResourceReadFailure(f, normalizeResourceError({ status: 413 }), miss);
+    assert.ok(obj413Bare.includes("超出宿主单次读取上限") && obj413Bare.includes("HTTP 413") && !obj413Bare.includes("[object Object]"));
+
+    // 2. Structured 404 / 413 / ENOENT (number, numeric string, nested error.code, empty-status shadow) ALWAYS take precedence
+    const conflict404 = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ status: 404, message: "payload too large / exceeds size limit" }),
+      miss
+    );
+    assert.ok(conflict404.includes("宿主文件句柄已失效"), "Structured 404 must override oversize text");
+    assert.ok(!conflict404.includes("超出宿主单次读取上限"));
+
+    const strCode404 = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ code: "404", message: "payload too large" }),
+      miss
+    );
+    assert.ok(strCode404.includes("宿主文件句柄已失效"), "String numeric code '404' must override oversize text");
+    assert.ok(!strCode404.includes("超出宿主单次读取上限"));
+
+    const nestedCode413 = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ error: { code: 413 }, message: "Request failed" }),
+      miss
+    );
+    assert.ok(nestedCode413.includes("超出宿主单次读取上限"), "Nested error.code 413 must classify as oversize");
+    assert.ok(nestedCode413.includes("Request failed"));
+
+    const shadowedStatus = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ status: "", statusCode: 404, message: "payload too large" }),
+      miss
+    );
+    assert.ok(shadowedStatus.includes("宿主文件句柄已失效"), "Empty status string must not shadow valid statusCode 404");
+    assert.ok(!shadowedStatus.includes("超出宿主单次读取上限"));
+
+    const conflictEnoent = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ code: "ENOENT", message: "file exceeds size limit" }),
+      miss
+    );
+    assert.ok(conflictEnoent.includes("宿主文件句柄已失效"), "Structured ENOENT must override oversize text");
+    assert.ok(!conflictEnoent.includes("超出宿主单次读取上限"));
+
+    // 2b. No-message conflict: matched classifying field MUST be displayed (never shadowed by unrelated earlier string)
+    const noMsgConflict413 = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ status: "UNKNOWN", code: 413 }),
+      miss
+    );
+    assert.ok(noMsgConflict413.includes("超出宿主单次读取上限") && noMsgConflict413.includes("宿主返回：HTTP 413"));
+    assert.ok(!noMsgConflict413.includes("UNKNOWN"));
+
+    const noMsgConflictEnoent = formatResourceReadFailure(
+      f,
+      normalizeResourceError({ status: "UNKNOWN", code: "ENOENT" }),
+      miss
+    );
+    assert.ok(noMsgConflictEnoent.includes("宿主文件句柄已失效") && noMsgConflictEnoent.includes("宿主返回：ENOENT"));
+    assert.ok(!noMsgConflictEnoent.includes("UNKNOWN"));
+
+    // 3. Opaque plain object with unknown status or empty fields never renders "[object Object]"
+    const obj500 = formatResourceReadFailure(f, normalizeResourceError({ status: 500 }), miss);
+    assert.ok(obj500.includes("HTTP 500") && !obj500.includes("[object Object]"));
+    const objEmpty = formatResourceReadFailure(f, normalizeResourceError({ foo: "bar" }), miss);
+    assert.ok(objEmpty.includes("宿主未返回文件内容") && !objEmpty.includes("[object Object]"));
+
+    // 4. Filename, path (including dotted+spaced directory names), URI path, and request-ID false positives MUST stay generic
+    for (const genericErr of [
+      "Could not read /reports/too large.xlsx",
+      "Could not read /reports/file too large.xlsx",
+      "Could not read /reports.v2 archive/file too large.xlsx",
+      "Could not read C:\\docs.v2 archive\\payload too large.xlsx",
+      "Could not read /reports/size limit.xlsx",
+      "Could not read antigravity-file://reports/expired.xlsx",
+      "Could not read antigravity-file://reports/doc.xlsx?ref=report.txt:expired",
+      "Could not read https://example.com/doc.xlsx?ref=report.txt:expired",
+      "Could not read https://example.com/doc.xlsx#sec.txt:expired",
+      "Invalid payload (request 413)",
+      "Unknown internal error: /reports/404.xlsx",
+      "Failed to parse 10MB_report.xlsx",
+    ]) {
+      const out = formatResourceReadFailure(f, new Error(genericErr), miss);
+      assert.ok(out.includes(`宿主读取「bench.xlsx」失败：${genericErr}`), `Expected generic branch for: ${genericErr}`);
+      assert.ok(!out.includes("超出宿主单次读取上限"), `False oversize on: ${genericErr}`);
+      assert.ok(!out.includes("宿主文件句柄已失效"), `False expired-handle on: ${genericErr}`);
+    }
+
+    // 4b. Real oversize & expired-handle predicates OUTSIDE paths/URIs (with or without space after ":") MUST classify positively!
+    for (const posOversize of [
+      "Could not read /reports/big.xlsx: file is too large",
+      "Could not read /reports.v2 archive/big.xlsx: file is too large",
+      "File /a/b.xlsx is too large compared to /c/d.xlsx",
+      "antigravity-file://reports/doc.xlsx:file is too large",
+    ]) {
+      const out = formatResourceReadFailure(f, new Error(posOversize), miss);
+      assert.ok(out.includes("超出宿主单次读取上限"), `Expected oversize for: ${posOversize}`);
+    }
+    for (const posExpired of [
+      "antigravity-file://reports/doc.xlsx expired",
+      "antigravity-file://reports/doc.xlsx: expired",
+      "antigravity-file://reports/doc.xlsx:expired",
+      "antigravity-file://reports/doc.xlsx:handle expired",
+      "http://127.0.0.1:8080/reports/doc.xlsx: expired",
+    ]) {
+      const out = formatResourceReadFailure(f, new Error(posExpired), miss);
+      assert.ok(out.includes("宿主文件句柄已失效"), `Expected expired-handle for: ${posExpired}`);
+    }
+
+    // 5. >320 char prefix classifies BEFORE display truncation
+    const longOversize = formatResourceReadFailure(f, new Error("X".repeat(350) + " Resource exceeds 10MB limit"), miss);
+    assert.ok(longOversize.includes("超出宿主单次读取上限") && longOversize.includes("…"));
+
+    // 6. Over-limit message uses MiB + approximate 2-decimal ceiling + fixed en-US literal byte counts (independent of prod helper)
+    const overMsg = formatOverLimitMessage(MAX_MCP_APP_BYTES + 1);
+    assert.ok(overMsg.includes("约 12.01 MiB"), `Expected '约 12.01 MiB', got: ${overMsg}`);
+    assert.ok(overMsg.includes("精确 12,582,913 字节"), `Expected literal '精确 12,582,913 字节', got: ${overMsg}`);
+    assert.ok(overMsg.includes("12 MiB（12,582,912 字节）"), `Expected literal '12 MiB（12,582,912 字节）', got: ${overMsg}`);
+    assert.equal(formatByteCount(12582913), "12,582,913");
   });
 
   await test("SSH remote parser, path security guards, config parser & remote HTML asset confinement", () => {
@@ -1811,6 +1952,119 @@ try {
         name: "configure_preview",
         arguments: { maxOpenTabs: 3 },
       });
+    });
+
+    await test("MCP app_session_tabs supports exact 12 MiB chunked write+readback round-trip and rejects 12 MiB + 1 byte", async () => {
+      const MAX_BYTES = 12 * 1024 * 1024;
+      const CHUNK_BYTES = 420 * 1024; // Exact client chunk size in viewer.mjs (30 chunks for 12 MiB)
+      const exactBuf = Buffer.allocUnsafe(MAX_BYTES);
+      // Fill with deterministic non-repeating bytes so any offset/truncation/corruption is caught immediately
+      for (let i = 0; i < MAX_BYTES; i++) {
+        exactBuf[i] = (i * 31 + (i >> 8) * 17 + (i >> 16) * 13) & 0xff;
+      }
+
+      const uriExact = "antigravity-file://exact12mib.xlsx";
+      const regExact = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: uriExact, name: "exact12mib.xlsx" },
+      });
+      const fenceExact = regExact.result.structuredContent.contentGen;
+      assert.equal(typeof fenceExact, "string");
+
+      const totalChunks = Math.ceil(exactBuf.length / CHUNK_BYTES);
+      assert.equal(totalChunks, 30, "12 MiB / 420 KiB must be exactly 30 chunks (<= 32 server cap)");
+      let finalRes = null;
+      for (let i = 0; i < totalChunks; i++) {
+        const slice = exactBuf.subarray(i * CHUNK_BYTES, Math.min(exactBuf.length, (i + 1) * CHUNK_BYTES));
+        const res = await mcp.rpc("tools/call", {
+          name: "app_session_tabs",
+          arguments: {
+            action: "attach_chunk",
+            uploadId: "up_exact_12mib",
+            resourceUri: uriExact,
+            ...(i === 0 ? { expectedContentGen: fenceExact } : {}),
+            isText: false,
+            chunkIndex: i,
+            totalChunks,
+            base64: slice.toString("base64"),
+          },
+        });
+        assert.ok(!res.result.isError, `Chunk ${i}/${totalChunks} failed unexpectedly`);
+        assert.equal(res.result.structuredContent.stale, false);
+        finalRes = res.result.structuredContent;
+      }
+      assert.equal(finalRes.complete, true, "Final 12 MiB chunk must mark complete=true");
+      assert.ok(typeof finalRes.blobKey === "string" && finalRes.blobKey.length > 0, "Final 12 MiB chunk must return blobKey");
+
+      // Read back via app_session_tabs(get) -> chunked stream via app_get_pdf_chunk
+      const gotExact = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "get", resourceUri: uriExact },
+      });
+      const meta = gotExact.result.structuredContent;
+      assert.equal(meta.chunked, true);
+      assert.equal(meta.totalBytes, MAX_BYTES);
+      assert.ok(typeof meta.cacheKey === "string" && meta.cacheKey.length > 0);
+
+      const readBack = Buffer.alloc(meta.totalBytes);
+      let offset = 0;
+      const chunkSize = meta.chunkSize || 524288;
+      while (offset < meta.totalBytes) {
+        const ch = await mcp.rpc("tools/call", {
+          name: "app_get_pdf_chunk",
+          arguments: {
+            cacheKey: meta.cacheKey,
+            offset,
+            length: Math.min(chunkSize, meta.totalBytes - offset),
+          },
+        });
+        assert.ok(!ch.result.isError, `Readback chunk at offset ${offset} failed`);
+        const part = Buffer.from(ch.result.structuredContent.base64, "base64");
+        assert.ok(part.length > 0, "Readback chunk must be non-empty");
+        part.copy(readBack, offset);
+        offset += part.length;
+      }
+      assert.equal(offset, MAX_BYTES);
+      assert.equal(Buffer.compare(readBack, exactBuf), 0, "12 MiB readback bytes must match uploaded bytes bit-for-bit");
+
+      // Now verify 12 MiB + 1 byte is rejected by real MCP server!
+      const overBuf = Buffer.alloc(MAX_BYTES + 1, 0x5a);
+      const uriOver = "antigravity-file://over12mib.xlsx";
+      const regOver = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: uriOver, name: "over12mib.xlsx" },
+      });
+      const fenceOver = regOver.result.structuredContent.contentGen;
+      const overChunks = Math.ceil(overBuf.length / CHUNK_BYTES);
+      assert.equal(overChunks, 30);
+      let rejectedOnLast = false;
+      for (let i = 0; i < overChunks; i++) {
+        const slice = overBuf.subarray(i * CHUNK_BYTES, Math.min(overBuf.length, (i + 1) * CHUNK_BYTES));
+        const res = await mcp.rpc("tools/call", {
+          name: "app_session_tabs",
+          arguments: {
+            action: "attach_chunk",
+            uploadId: "up_over_12mib",
+            resourceUri: uriOver,
+            ...(i === 0 ? { expectedContentGen: fenceOver } : {}),
+            isText: false,
+            chunkIndex: i,
+            totalChunks: overChunks,
+            base64: slice.toString("base64"),
+          },
+        });
+        if (i < overChunks - 1) {
+          assert.ok(!res.result.isError, `Pre-limit chunk ${i} should succeed`);
+        } else {
+          assert.equal(res.result.isError, true, "12 MiB + 1 byte final chunk MUST be rejected");
+          assert.ok(
+            res.result.content[0].text.includes("超过上限"),
+            `Expected limit error, got: ${res.result.content[0].text}`
+          );
+          rejectedOnLast = true;
+        }
+      }
+      assert.equal(rejectedOnLast, true);
     });
   } finally {
     mcp.close();

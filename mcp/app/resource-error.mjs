@@ -1,0 +1,177 @@
+export const MAX_MCP_APP_BYTES = 12 * 1024 * 1024;
+
+export function extractErrorText(err) {
+  if (err == null) return "";
+  if (typeof err === "string") return err.trim();
+  if (typeof err === "object") {
+    if (typeof err.message === "string" && err.message.trim()) return err.message.trim();
+    if (typeof err.error?.message === "string" && err.error.message.trim()) return err.error.message.trim();
+    if (typeof err.reason === "string" && err.reason.trim()) return err.reason.trim();
+    return "";
+  }
+  return String(err).trim();
+}
+
+export function normalizeResourceError(err, fallbackMsg = "宿主读取失败") {
+  if (err && typeof err === "object") return err;
+  return new Error(String(err || fallbackMsg));
+}
+
+export function formatByteCount(n) {
+  return Number(n).toLocaleString("en-US");
+}
+
+export function formatOverLimitMessage(byteLength, maxBytes = MAX_MCP_APP_BYTES) {
+  const approxMib = (Math.ceil((byteLength / (1024 * 1024)) * 100) / 100).toFixed(2);
+  const limitMib = Math.round(maxBytes / (1024 * 1024));
+  return (
+    `文件体积约 ${approxMib} MiB（精确 ${formatByteCount(byteLength)} 字节），超过 MCP App 单次 ${limitMib} MiB（${formatByteCount(maxBytes)} 字节）渲染上限。\n` +
+    `请改用侧边栏「File Preview」面板打开（支持最大 50 MiB 的本地与远端文件）。`
+  );
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parseStructuredErrorCode(hostErr) {
+  if (!hostErr || typeof hostErr !== "object") {
+    return { kind: null, statusCode: NaN, errCodeStr: "", matchedDisplay: "" };
+  }
+  const candidates = [
+    hostErr.status,
+    hostErr.statusCode,
+    hostErr.error?.status,
+    hostErr.error?.statusCode,
+    hostErr.data?.status,
+    hostErr.data?.statusCode,
+    hostErr.code,
+    hostErr.error?.code,
+    hostErr.data?.code,
+  ];
+  let firstNumeric = NaN;
+  let firstCodeStr = "";
+  for (const raw of candidates) {
+    if (raw == null) continue;
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw)) continue;
+      if (!Number.isFinite(firstNumeric)) firstNumeric = raw;
+      if (raw === 413) return { kind: "oversize", statusCode: 413, errCodeStr: "", matchedDisplay: "HTTP 413" };
+      if (raw === 404) return { kind: "expired", statusCode: 404, errCodeStr: "", matchedDisplay: "HTTP 404" };
+      continue;
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (/^-?\d+$/.test(trimmed)) {
+        const n = Number(trimmed);
+        if (Number.isFinite(n)) {
+          if (!Number.isFinite(firstNumeric)) firstNumeric = n;
+          if (n === 413) return { kind: "oversize", statusCode: 413, errCodeStr: "", matchedDisplay: "HTTP 413" };
+          if (n === 404) return { kind: "expired", statusCode: 404, errCodeStr: "", matchedDisplay: "HTTP 404" };
+        }
+        continue;
+      }
+      if (!firstCodeStr) firstCodeStr = trimmed;
+      if (trimmed.toUpperCase() === "ENOENT") {
+        return { kind: "expired", statusCode: NaN, errCodeStr: trimmed, matchedDisplay: trimmed };
+      }
+    }
+  }
+  return { kind: null, statusCode: firstNumeric, errCodeStr: firstCodeStr, matchedDisplay: "" };
+}
+
+function stripPathsAndUrisForClassification(rawText, fileName = "") {
+  if (!rawText) return "";
+  let s = rawText;
+  // 1. Replace scheme:// URIs while preserving a trailing ":" separator, and preserving a no-space ":reason"
+  //    suffix ONLY on host file URIs (antigravity-file:// or file://) outside any query (?...) or fragment (#...).
+  s = s.replace(/\b(antigravity-file|https?|file):\/\/[^\s"'<>)\]]+/gi, (match, scheme) => {
+    const schemeEnd = match.indexOf("://") + 3;
+    const rest = match.slice(schemeEnd);
+    if (rest.endsWith(":")) {
+      return " <URI>: ";
+    }
+    if (!/[?#]/.test(rest) && /^(?:antigravity-file|file)$/i.test(scheme)) {
+      const sepMatch = rest.match(/^([^?#]*\.[A-Za-z0-9]{1,10})(:[^/\\?#].*)$/);
+      if (sepMatch) {
+        return ` <URI>${sepMatch[2]} `;
+      }
+    }
+    return " <URI> ";
+  });
+  // 2. Replace full Windows/POSIX file paths greedily up to the final .ext (handles dotted/spaced dir names
+  //    like "/reports.v2 archive/file too large.xlsx" without stopping early at ".v2", while stopping before
+  //    error delimiters ":;,\"'" or a second whitespace-separated absolute path).
+  s = s.replace(
+    /(^|[\s(\["'`])(?:[A-Za-z]:[\\/]|\/)(?:(?!\s+(?:\/|[A-Za-z]:[\\/]))[^\r\n"'<>|:;,])*\.[A-Za-z0-9]{1,10}(?=$|[\s)\]"'`,;:])/g,
+    "$1<PATH>"
+  );
+  // 3. Replace literal filename mentions (e.g. "10MB_report.xlsx", "file too large.xlsx")
+  const cleanName = typeof fileName === "string" ? fileName.trim() : "";
+  if (cleanName && cleanName.length >= 3) {
+    s = s.replace(new RegExp(escapeRegExp(cleanName), "gi"), " <FILE> ");
+  }
+  return s;
+}
+
+const OVERSIZE_TEXT_RE =
+  /(?:(?:payload|entity|file|resource|message|content|response|body|request|<PATH>|<URI>|<FILE>)(?:\s+(?:<PATH>|<URI>|<FILE>))?\s+(?:is\s+)?too\s+large|exceed(?:s|ed)?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:file\s+|message\s+|payload\s+|response\s+|resource\s+)?(?:size|bytes?|length|limit)|(?:size|byte|length|message|payload|file)\s+limit\s+exceeded|max(?:imum)?\s+(?:file\s+|message\s+|payload\s+|response\s+|resource\s+)?(?:size|bytes?|length)\s+exceeded|exceed(?:s|ed)?\s+\d+(?:\.\d+)?\s*[kmgt]?i?b\b|(?:limit|cap|max(?:imum)?)\s*(?:of|is|:|=)\s*10\s*mi?b\b|\b10485760\s*bytes?\b|out\s+of\s+memory|memory\s+limit\s+exceeded|(?:http|status(?:\s+code)?)\s*[:=]?\s*413\b)/i;
+
+const EXPIRED_HANDLE_TEXT_RE =
+  /(?:resource\s+(?:not\s+found|expired|revoked|closed)|file\s+(?:not\s+found|expired)|handle\s+(?:expired|invalid|not\s+found|revoked|closed)|expired\s+(?:<URI>|handle|token|uri|resource)|no\s+such\s+(?:file|resource)|<URI>(?:\s*:\s*|\s+)(?:is\s+)?(?:not\s+found|expired|invalid|unknown|revoked|closed)|(?:http|status(?:\s+code)?)\s*[:=]?\s*404\b|\bENOENT\b)/i;
+
+export function formatResourceReadFailure(file, hostErr, cacheErr) {
+  const name = file?.name || "该文件";
+  const rawHostMsg = extractErrorText(hostErr);
+  const rawCacheMsg = extractErrorText(cacheErr);
+  const hostMsg = rawHostMsg.length > 320 ? `${rawHostMsg.slice(0, 320)}…` : rawHostMsg;
+  const cacheMsg = rawCacheMsg.length > 200 ? `${rawCacheMsg.slice(0, 200)}…` : rawCacheMsg;
+
+  const parsed = parseStructuredErrorCode(hostErr);
+  const statusFallback = Number.isFinite(parsed.statusCode)
+    ? parsed.statusCode >= 100 && parsed.statusCode <= 599
+      ? `HTTP ${parsed.statusCode}`
+      : `code ${parsed.statusCode}`
+    : "";
+  const hostDisplay = hostMsg || parsed.matchedDisplay || parsed.errCodeStr || statusFallback;
+
+  if (hostDisplay) {
+    // 1. Explicit structured status/error code ALWAYS takes precedence over free-text heuristics.
+    let kind = parsed.kind;
+    if (!kind && rawHostMsg) {
+      // 2. Scrub paths/URIs/filenames BEFORE text classification so filename phrases cannot cause false positives.
+      const scrubbed = stripPathsAndUrisForClassification(rawHostMsg, file?.name || "");
+      if (OVERSIZE_TEXT_RE.test(scrubbed)) {
+        kind = "oversize";
+      } else if (EXPIRED_HANDLE_TEXT_RE.test(scrubbed)) {
+        kind = "expired";
+      }
+    }
+
+    if (kind === "oversize") {
+      return (
+        `无法通过 MCP App 直接读取「${name}」：文件体积可能超出宿主单次读取上限（通常为 10 MiB）。\n` +
+        `宿主返回：${hostDisplay}\n\n` +
+        `建议：请改用侧边栏「File Preview」面板打开该文件（支持最大 50 MiB 的本地与远端文件）。`
+      );
+    }
+    if (kind === "expired") {
+      return (
+        `无法读取「${name}」：宿主文件句柄已失效或已重置（常见于插件更新、热重载或复用旧标签页）。\n` +
+        `宿主返回：${hostDisplay}\n\n` +
+        `建议：请重新从文件树或对话链接点击该文件打开，或改用侧边栏「File Preview」面板。`
+      );
+    }
+    return (
+      `宿主读取「${name}」失败：${hostDisplay}\n` +
+      (cacheMsg ? `（会话缓存无可用副本：${cacheMsg}）\n\n` : "\n") +
+      `建议：请重新点击该文件打开；若文件体积大于 10 MiB，请改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
+    );
+  }
+  return (
+    `无法读取「${name}」：宿主未返回文件内容，且会话缓存无可用副本` +
+    (cacheMsg ? `（${cacheMsg}）` : "") +
+    `。\n\n建议：请重新点击文件打开；若文件体积大于 10 MiB，请改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
+  );
+}

@@ -12,12 +12,19 @@ import {
 } from "../../sidecars/file_preview/lib/csv-fast.mjs";
 import * as pdfjsLib from "../../sidecars/file_preview/node_modules/pdfjs-dist/build/pdf.min.mjs";
 import * as pdfjsWorker from "../../sidecars/file_preview/node_modules/pdfjs-dist/build/pdf.worker.min.mjs";
+import {
+  MAX_MCP_APP_BYTES,
+  formatByteCount,
+  formatOverLimitMessage,
+  formatResourceReadFailure,
+  normalizeResourceError,
+} from "./resource-error.mjs";
 
 // Attach bundled worker directly on globalThis so PDF.js v4 runs completely offline
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.1";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.2";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -1334,7 +1341,9 @@ function renderHtmlSafeStatic() {
           return;
         }
         if (!blobKey) {
-          throw new Error("大文件缓存未就绪或超出 10 MB 限制，请直接在侧边栏中选择本地文件打开。");
+          throw new Error(
+            `大文件缓存未就绪或超出 12 MiB（${formatByteCount(MAX_MCP_APP_BYTES)} 字节）限制，请直接在侧边栏「File Preview」面板中选择本地文件打开。`
+          );
         }
         payload = {
           filename: snapFile.name,
@@ -1617,6 +1626,9 @@ async function fetchChunkedBinary(cacheKey, totalBytes, chunkSize = 524288, myGe
 
 async function ensureServerBlobKeyForLargeFile() {
   const bytes = getRawBytes();
+  if (bytes.length > MAX_MCP_APP_BYTES) {
+    throw new Error(formatOverLimitMessage(bytes.length, MAX_MCP_APP_BYTES));
+  }
   if (bytes.length > 420 * 1024 && state.sessionBlobPromise) {
     try {
       await state.sessionBlobPromise;
@@ -3199,8 +3211,8 @@ async function cacheTabBlobSafely(
     ? new TextEncoder().encode(item.text)
     : item._bytes || base64ToUint8Array(item.blob);
 
-  // Allow 0-byte text saves ("") to overwrite old cached HTML; still skip oversized (>10MB) or empty binary blobs
-  if (!bytes || (!isText && bytes.length === 0) || bytes.length > 10 * 1024 * 1024) return null;
+  // Allow 0-byte text saves ("") to overwrite old cached HTML; skip empty binary blobs or files > MAX_MCP_APP_BYTES (12 MB)
+  if (!bytes || (!isText && bytes.length === 0) || bytes.length > MAX_MCP_APP_BYTES) return null;
 
   const CHUNK_BYTES = 420 * 1024; // ~560 KB base64 -> always well below 1 MiB MCP tool limit
   if (bytes.length <= CHUNK_BYTES) {
@@ -3265,11 +3277,14 @@ async function readResourceWithSessionFallback(file, myGen) {
     })
     .catch(() => null);
 
+  let hostReadErr = null;
   try {
     const res = await app.readServerResource({ uri: file.resourceUri });
     if (myGen !== state.loadGen) return null;
     const item = res?.contents?.[0];
-    if (item && (typeof item.blob === "string" || typeof item.text === "string")) {
+    const hasText = item && typeof item.text === "string";
+    const hasNonEmptyBlob = item && typeof item.blob === "string" && item.blob.trim().length > 0;
+    if (hasText || hasNonEmptyBlob) {
       const hostUriMatches = !item.uri || item.uri === file.resourceUri;
       const isHostFileUri =
         typeof file.resourceUri === "string" &&
@@ -3290,30 +3305,48 @@ async function readResourceWithSessionFallback(file, myGen) {
         .catch(() => null);
       return item;
     }
-  } catch {
-    // Fall through to cached session tab blob (handles host-scoped antigravity-file:// URIs across clicks)
+    hostReadErr = new Error("宿主 resources/read 返回空内容");
+  } catch (err) {
+    if (myGen !== state.loadGen) return null;
+    hostReadErr = normalizeResourceError(err, "宿主读取失败");
   }
 
-  const cached = await callTool("app_session_tabs", {
-    action: "get",
-    resourceUri: file.resourceUri,
-  });
-  if (myGen !== state.loadGen) return null;
-  if (cached.blobKey) state.sessionBlobKey = cached.blobKey;
-  if (cached.chunked && cached.cacheKey) {
-    const full = await fetchChunkedBinary(
-      cached.cacheKey,
-      cached.totalBytes,
-      cached.chunkSize || 524288,
-      myGen
-    );
-    if (!full) return null;
-    if (cached.isText) return { text: decodeUtf8(full) };
-    return { blob: uint8ArrayToBase64(full), _bytes: full };
+  // Fallback to cached session tab blob (handles host-scoped antigravity-file:// URIs across tab switches);
+  // if cache lookup OR chunked fetch fails, ALWAYS surface the real host error instead of losing hostReadErr!
+  try {
+    const cached = await callTool("app_session_tabs", {
+      action: "get",
+      resourceUri: file.resourceUri,
+    });
+    if (myGen !== state.loadGen) return null;
+    if (cached?.chunked && cached.cacheKey) {
+      const full = await fetchChunkedBinary(
+        cached.cacheKey,
+        cached.totalBytes,
+        cached.chunkSize || 524288,
+        myGen
+      );
+      if (myGen !== state.loadGen) return null;
+      if (!full) {
+        throw new Error("分块缓存内容不完整");
+      }
+      if (cached.blobKey) state.sessionBlobKey = cached.blobKey;
+      if (cached.isText) return { text: decodeUtf8(full) };
+      return { blob: uint8ArrayToBase64(full), _bytes: full };
+    }
+    if (typeof cached?.text === "string") {
+      if (cached.blobKey) state.sessionBlobKey = cached.blobKey;
+      return { text: cached.text };
+    }
+    if (typeof cached?.base64 === "string" && cached.base64.trim().length > 0) {
+      if (cached.blobKey) state.sessionBlobKey = cached.blobKey;
+      return { blob: cached.base64 };
+    }
+    throw new Error("缓存内容缺失");
+  } catch (cacheErr) {
+    if (myGen !== state.loadGen) return null;
+    throw new Error(formatResourceReadFailure(file, hostReadErr, cacheErr));
   }
-  if (typeof cached.text === "string") return { text: cached.text };
-  if (typeof cached.base64 === "string") return { blob: cached.base64 };
-  throw new Error("宿主未返回文件内容，且缓存已过期。");
 }
 
 // =========================================================================

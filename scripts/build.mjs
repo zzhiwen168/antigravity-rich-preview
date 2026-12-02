@@ -26,7 +26,7 @@ const { build } = mcpRequire("esbuild");
 
 const NODE_PATHS = [MCP_NM, SIDECAR_NM];
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
-const PLUGIN_VERSION = PLUGIN_MANIFEST.version || "1.6.1";
+const PLUGIN_VERSION = PLUGIN_MANIFEST.version || "1.6.2";
 const ESM_CJS_BANNER =
   'import { createRequire as __rpCreateRequire } from "node:module"; const require = __rpCreateRequire(import.meta.url);';
 
