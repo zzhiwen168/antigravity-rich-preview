@@ -18,8 +18,18 @@ const MAX_TOTAL_MERGED_CELLS = 200_000;
 const MAX_MERGE_COUNT = 5_000;
 const MAX_SHARED_STRINGS = 1_000_000;
 const MAX_XML_NESTING_DEPTH = 256;
+const MAX_OPEN_TAG_BYTES = 1 * 1024 * 1024;
+const MAX_TEXT_CDATA_BYTES = 1 * 1024 * 1024;
+const MAX_DEFLATOR_QUEUE_BYTES = 8 * 1024 * 1024;
 const OPC_RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
 const OPC_CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
+const SPREADSHEETML_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const SPREADSHEETML_STRICT_NS = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+const OFFICE_RELS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const OFFICE_RELS_STRICT_NS = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+const OFFICE_RELS_STRICT_PREFIX = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
+const OFFICE_RELS_TRANSITIONAL_PREFIX = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+const XSI_NS = "http://www.w3.org/2001/XMLSchema-instance";
 
 const NON_CELL_REL_TYPE_RE =
   /\/(?:drawing|vmlDrawing|comments|threadedComment|chart|control|oleObject|image|activeXControl|customProperty)$/i;
@@ -133,6 +143,17 @@ function isMetadataEntryName(name) {
     name === "xl/workbook.xml" ||
     name === "xl/_rels/workbook.xml.rels" ||
     /^xl\/worksheets\/_rels\/sheet\d+\.xml\.rels$/.test(name)
+  );
+}
+
+function isSpreadsheetMlPartName(name) {
+  return (
+    name === "xl/workbook.xml" ||
+    name === "xl/styles.xml" ||
+    name === "xl/sharedStrings.xml" ||
+    name === "xl/calcChain.xml" ||
+    /^xl\/worksheets\/sheet\d+\.xml$/.test(name) ||
+    /^xl\/tables\/table\d+\.xml$/.test(name)
   );
 }
 
@@ -305,13 +326,191 @@ function assertAllowedXmlEncoding(encoding) {
   }
 }
 
+// Streaming RAW UTF-8 BYTE XML 1.0 token-size guard (operates directly on Uint8Array bytes BEFORE TextDecoder/saxes!):
+// - Counts EXACT UTF-8 bytes (not UTF-16 code units — catches multibyte CJK/emoji tags, PIs, comments, text & CDATA!)
+// - Rejects ANY single <tag ...> or <?pi ...?> > maxOpenTagBytes (1 MiB) AND ANY single text, <!-- ... --> comment,
+//   or <![CDATA[...]]> node > maxTextCdataBytes (1 MiB) BEFORE saxes@5.0.1 accumulates it in parser.text!
+function createXmlTokenByteGuard(maxOpenTagBytes = MAX_OPEN_TAG_BYTES, maxTextCdataBytes = MAX_TEXT_CDATA_BYTES) {
+  const S_TEXT = 0;
+  const S_LT = 1;
+  const S_BANG = 2;
+  const S_BANG_DASH = 3;
+  const S_COMMENT = 4;
+  const S_CDATA_HEAD = 5;
+  const S_CDATA = 6;
+  const S_TAG = 7;
+  const S_PI = 8;
+  const CDATA_PREFIX = [67, 68, 65, 84, 65, 91]; // "CDATA["
+
+  let state = S_TEXT;
+  let tagBytes = 0;
+  let textBytes = 0;
+  let cdataBytes = 0;
+  let commentBytes = 0;
+  let quote = 0;
+  let dashCount = 0;
+  let bracketCount = 0;
+  let cdataIdx = 0;
+  let prevQ = false;
+
+  const bumpTag = (n = 1) => {
+    tagBytes += n;
+    if (tagBytes > maxOpenTagBytes) {
+      throw new Error(`表格 XML 单个标签或属性超过安全大小限制（${Math.round(maxOpenTagBytes / 1024 / 1024)} MB），已拒绝解析。`);
+    }
+  };
+  const bumpText = (n = 1) => {
+    textBytes += n;
+    if (textBytes > maxTextCdataBytes) {
+      throw new Error(`表格 XML 单个文本或 CDATA 节点超过安全大小限制（${Math.round(maxTextCdataBytes / 1024 / 1024)} MB），已拒绝解析。`);
+    }
+  };
+  const bumpCdata = (n = 1) => {
+    cdataBytes += n;
+    if (cdataBytes > maxTextCdataBytes) {
+      throw new Error(`表格 XML 单个文本或 CDATA 节点超过安全大小限制（${Math.round(maxTextCdataBytes / 1024 / 1024)} MB），已拒绝解析。`);
+    }
+  };
+  const bumpComment = (n = 1) => {
+    commentBytes += n;
+    if (commentBytes > maxTextCdataBytes) {
+      throw new Error(`表格 XML 单个注释节点超过安全大小限制（${Math.round(maxTextCdataBytes / 1024 / 1024)} MB），已拒绝解析。`);
+    }
+  };
+
+  return function pushBytes(bufChunk) {
+    for (let i = 0; i < bufChunk.length; i++) {
+      const b = bufChunk[i];
+      if (state === S_TEXT) {
+        if (b === 60 /* '<' */) {
+          state = S_LT;
+          textBytes = 0;
+          tagBytes = 1;
+          quote = 0;
+        } else {
+          bumpText(1);
+        }
+      } else if (state === S_LT) {
+        bumpTag(1);
+        if (b === 33 /* '!' */) {
+          state = S_BANG;
+        } else if (b === 63 /* '?' */) {
+          state = S_PI;
+          prevQ = false;
+        } else if (b === 62 /* '>' */) {
+          state = S_TEXT;
+          tagBytes = 0;
+        } else {
+          state = S_TAG;
+          if (b === 34 || b === 39) quote = b;
+        }
+      } else if (state === S_BANG) {
+        bumpTag(1);
+        if (b === 45 /* '-' */) {
+          state = S_BANG_DASH;
+        } else if (b === 91 /* '[' */) {
+          state = S_CDATA_HEAD;
+          cdataIdx = 0;
+        } else {
+          // In W3C XML 1.0, every valid `<!` construct is either `<!--` (comment), `<![CDATA[`,
+          // or a prohibited DTD/markup declaration (`<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`).
+          // Reject immediately BEFORE TextDecoder/saxes can buffer an internal DTD subset!
+          throw new Error("表格 XML 包含被禁止的 DTD/ENTITY 声明，已拒绝解析。");
+        }
+      } else if (state === S_BANG_DASH) {
+        if (b === 45 /* '-' */) {
+          state = S_COMMENT;
+          tagBytes = 0;
+          commentBytes = 0;
+          dashCount = 0;
+        } else {
+          throw new Error("表格 XML 包含非法声明或被禁止的 DTD 语法，已拒绝解析。");
+        }
+      } else if (state === S_COMMENT) {
+        // Defer counting up to two trailing '-' bytes until we know they are NOT part of closing "-->"!
+        if (b === 45 /* '-' */) {
+          if (dashCount === 2) {
+            bumpComment(1);
+          } else {
+            dashCount++;
+          }
+        } else if (b === 62 /* '>' */ && dashCount === 2) {
+          state = S_TEXT;
+          commentBytes = 0;
+          dashCount = 0;
+        } else {
+          if (dashCount > 0) {
+            bumpComment(dashCount);
+            dashCount = 0;
+          }
+          bumpComment(1);
+        }
+      } else if (state === S_CDATA_HEAD) {
+        if (b === CDATA_PREFIX[cdataIdx]) {
+          cdataIdx++;
+          if (cdataIdx === CDATA_PREFIX.length) {
+            state = S_CDATA;
+            tagBytes = 0;
+            cdataBytes = 0;
+            bracketCount = 0;
+          }
+        } else {
+          // Reject non-CDATA `<![...` constructs (such as DTD conditional sections `<![INCLUDE[` / `<![IGNORE[`)!
+          throw new Error("表格 XML 包含被禁止的 DTD/ENTITY 声明，已拒绝解析。");
+        }
+      } else if (state === S_CDATA) {
+        // Defer counting up to two trailing ']' bytes until we know they are NOT part of closing "]]>"!
+        if (b === 93 /* ']' */) {
+          if (bracketCount === 2) {
+            bumpCdata(1);
+          } else {
+            bracketCount++;
+          }
+        } else if (b === 62 /* '>' */ && bracketCount === 2) {
+          state = S_TEXT;
+          cdataBytes = 0;
+          bracketCount = 0;
+        } else {
+          if (bracketCount > 0) {
+            bumpCdata(bracketCount);
+            bracketCount = 0;
+          }
+          bumpCdata(1);
+        }
+      } else if (state === S_PI) {
+        bumpTag(1);
+        if (prevQ && b === 62 /* '>' */) {
+          state = S_TEXT;
+          tagBytes = 0;
+          prevQ = false;
+        } else {
+          prevQ = b === 63 /* '?' */;
+        }
+      } else {
+        // S_TAG
+        bumpTag(1);
+        if (quote) {
+          if (b === quote) quote = 0;
+        } else if (b === 34 || b === 39) {
+          quote = b;
+        } else if (b === 62 /* '>' */) {
+          state = S_TEXT;
+          tagBytes = 0;
+        }
+      }
+    }
+  };
+}
+
 // W3C XML 1.0 + Namespaces 1.0 streaming validator (saxes@5.0.1 — identical parser engine to ExcelJS 4.4.0!):
 // Enforces fatal UTF-8, zero UTF-16 BOM/NUL, UTF-8/ASCII XML declaration, zero DTD/ENTITY, valid XML Names,
-// attribute uniqueness, single root, zero outer text/CDATA, depth <= 256, AND pre-ExcelJS model budgets!
-function createSaxesStreamValidator(mode, budget) {
+// attribute uniqueness, single root, zero outer text/CDATA, depth <= 256, raw UTF-8 token bounds (1 MiB tag/PI &
+// 1 MiB text/CDATA), AND pre-ExcelJS model budgets!
+function createSaxesStreamValidator(mode, budget, entrySignals = null) {
   const isAuxiliary = mode === "auxiliary";
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const parser = new SaxesParser({ xmlns: true, position: false });
+  const checkTokenBytes = createXmlTokenByteGuard(MAX_OPEN_TAG_BYTES, MAX_TEXT_CDATA_BYTES);
   let firstTwo = [];
   let depth = 0;
   let sheetRows = 0;
@@ -332,6 +531,26 @@ function createSaxesStreamValidator(mode, budget) {
     depth++;
     if (depth > MAX_XML_NESTING_DEPTH) {
       throw new Error(`表格 XML 嵌套深度超过安全上限（${MAX_XML_NESTING_DEPTH}），已拒绝解析。`);
+    }
+    if (entrySignals && !entrySignals.needsSpreadsheetMlNorm) {
+      if (
+        (tag.uri === SPREADSHEETML_MAIN_NS && tag.prefix !== "") ||
+        tag.uri === SPREADSHEETML_STRICT_NS
+      ) {
+        entrySignals.needsSpreadsheetMlNorm = true;
+      } else {
+        for (const attrKey in tag.attributes) {
+          if (attrKey.indexOf(":") === -1) continue;
+          const attr = tag.attributes[attrKey];
+          if (
+            (attr.uri === OFFICE_RELS_NS && attr.prefix !== "" && attr.prefix !== "r") ||
+            attr.uri === OFFICE_RELS_STRICT_NS
+          ) {
+            entrySignals.needsSpreadsheetMlNorm = true;
+            break;
+          }
+        }
+      }
     }
     if (mode === "sharedStrings") {
       if (tag.local === "si") {
@@ -434,13 +653,16 @@ function createSaxesStreamValidator(mode, budget) {
       if (bufChunk.includes(0x00)) {
         throw new Error("表格 XML 包含非法 NUL 字节或非 UTF-8 编码，已拒绝解析。");
       }
+      checkTokenBytes(bufChunk);
       let decoded;
       try {
         decoded = decoder.decode(bufChunk, { stream: true });
       } catch {
         throw new Error("表格 XML 包含非法 UTF-8 字节序列，已拒绝解析。");
       }
-      if (decoded) parser.write(decoded);
+      if (decoded) {
+        parser.write(decoded);
+      }
     },
     finish() {
       let tail;
@@ -449,7 +671,9 @@ function createSaxesStreamValidator(mode, budget) {
       } catch {
         throw new Error("表格 XML 尾部包含非法 UTF-8 字节序列，已拒绝解析。");
       }
-      if (tail) parser.write(tail);
+      if (tail) {
+        parser.write(tail);
+      }
       parser.close();
       if (mode === "worksheet") {
         budget.totalExpandedCols += sheetMaxCol;
@@ -463,12 +687,12 @@ function createSaxesStreamValidator(mode, budget) {
 
 // Streams EVERY retained entry (~64 KiB buffer for BOTH STORE & DEFLATE, zero peak-RAM amplification!):
 // enforces metadata cap BEFORE inspection, actual inflated size & declared reconciliation, CRC-32, and W3C XML validation.
-function inspectEntryStreamAndBudget(entry, remainingTotalBudget, perEntryCap, xmlMode, budget) {
+function inspectEntryStreamAndBudget(entry, remainingTotalBudget, perEntryCap, xmlMode, budget, entrySignals = null) {
   const limit = Math.min(perEntryCap, remainingTotalBudget);
   if (entry.uncompSize > limit) {
     return Promise.reject(new Error("表格压缩包解压体积超过安全上限，已拒绝解析。"));
   }
-  const validator = xmlMode ? createSaxesStreamValidator(xmlMode, budget) : null;
+  const validator = xmlMode ? createSaxesStreamValidator(xmlMode, budget, entrySignals) : null;
 
   if (entry.method === 0) {
     const actual = entry.compSlice.length;
@@ -574,30 +798,118 @@ function inflateMetadataText(entry, maxBytes = MAX_METADATA_XML_BYTES) {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
+// W3C XML 1.0 round-trip-safe escaping:
+// - Attributes: also escape \t, \n, \r as numeric char refs so XML §3.3.3 attribute-value normalization never alters them!
+// - Text: also escape \r as &#xD; so XML §2.11 end-of-line normalization never turns literal/referenced CR into LF!
 function escapeXmlAttr(str) {
   return String(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+    .replace(/'/g, "&apos;")
+    .replace(/\t/g, "&#x9;")
+    .replace(/\n/g, "&#xA;")
+    .replace(/\r/g, "&#xD;");
 }
 
 function escapeXmlText(str) {
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\r/g, "&#xD;");
 }
 
-// Root-verified, direct-child-scoped, post-rewrite saxes-validated OPC XML filter:
+const XML_RESERVED_NS = "http://www.w3.org/XML/1998/namespace";
+
+// Verify BOTH unprefixed AND prefixed xsi:type QName attributes resolve to the exact expected namespace URI
+// after any default-namespace or prefix rebinding performed by the active rewrite path!
+function assertXsiTypeQNamePreserved(
+  tag,
+  { inDefaultNs, outDefaultNs, inPrefixMap, outPrefixMap, mapDefaultUri, mapPrefixUri, errorLabel }
+) {
+  for (const attr of Object.values(tag.attributes)) {
+    if (attr.uri !== XSI_NS || attr.local !== "type") continue;
+    const raw = String(attr.value || "").trim();
+    if (!raw) continue;
+    const colon = raw.indexOf(":");
+    if (colon < 0) {
+      const expectedDefault = mapDefaultUri(inDefaultNs);
+      if (outDefaultNs !== expectedDefault) {
+        throw new Error(`${errorLabel}包含依赖默认命名空间的 QName 属性（xsi:type="${raw}"），无法安全重绑定命名空间，已拒绝解析。`);
+      }
+    } else {
+      const pfx = raw.slice(0, colon);
+      const inUri = pfx === "xml" ? XML_RESERVED_NS : inPrefixMap.get(pfx) || "";
+      const outUri = pfx === "xml" ? XML_RESERVED_NS : outPrefixMap.get(pfx) || "";
+      const expectedUri = inUri ? mapPrefixUri(inUri, pfx) : "";
+      if (outUri !== expectedUri) {
+        throw new Error(`${errorLabel}包含受命名空间前缀变更影响的 QName 属性（xsi:type="${raw}"），无法安全重绑定命名空间，已拒绝解析。`);
+      }
+    }
+  }
+}
+
+// Root-verified, direct-child-scoped, mid-parse byte-capped, post-rewrite saxes-validated OPC XML filter:
 // - Requires exact expected OPC document root (e.g. <Relationships xmlns="..."> or <Types xmlns="...">)
 // - Filters ONLY direct children (depth === 2) matching (expectedNsUri, targetChildLocal)
+// - Normalizes prefixed OPC elements (<rel:Relationships>, <ct:Types>) & ISO-Strict relationship Type URIs
+// - Enforces maxOutputBytes DURING serialization (never builds an unbounded string first!)
 // - Re-validates any rewritten output with a fresh SaxesParser({ xmlns: true }) before repacking!
-function filterOpcMetadataXml(xmlText, { expectedRootLocal, expectedNsUri, targetChildLocal, shouldDrop }) {
+function filterOpcMetadataXml(
+  xmlText,
+  { expectedRootLocal, expectedNsUri, targetChildLocal, shouldDrop, maxOutputBytes = MAX_METADATA_XML_BYTES }
+) {
   const parser = new SaxesParser({ xmlns: true, position: false });
-  const out = [];
+  const headerPrefix = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+  const out = [headerPrefix];
+  let outBytes = Buffer.byteLength(headerPrefix, "utf8");
+  const checkOutTokenBytes = createXmlTokenByteGuard(MAX_OPEN_TAG_BYTES, MAX_TEXT_CDATA_BYTES);
+  checkOutTokenBytes(Buffer.from(headerPrefix, "utf8"));
+  let outTokenErr = null;
+  const outDefaultNsStack = [""];
+  const inDefaultNsStack = [""];
+  const inPrefixStack = [new Map()];
+  const outPrefixStack = [new Map()];
+  const emittedTagNames = [];
   let depth = 0;
   let dropDepth = 0;
   let changed = false;
   let sawExpectedRoot = false;
+  let byteLimitExceeded = false;
+
+  const pushOut = (str) => {
+    if (!str) return;
+    const bufChunk = Buffer.from(str, "utf8");
+    outBytes += bufChunk.length;
+    if (outBytes > maxOutputBytes) {
+      byteLimitExceeded = true;
+      if (changed) {
+        throw new Error(`重写后的表格元数据 XML 超过安全大小限制（${Math.round(maxOutputBytes / 1024 / 1024)} MB）。`);
+      }
+      return;
+    }
+    if (changed) {
+      checkOutTokenBytes(bufChunk);
+    } else if (!outTokenErr) {
+      try {
+        checkOutTokenBytes(bufChunk);
+      } catch (err) {
+        outTokenErr = err;
+      }
+    }
+    out.push(str);
+  };
+  const markChanged = () => {
+    changed = true;
+    if (byteLimitExceeded) {
+      throw new Error(`重写后的表格元数据 XML 超过安全大小限制（${Math.round(maxOutputBytes / 1024 / 1024)} MB）。`);
+    }
+    if (outTokenErr) {
+      throw outTokenErr;
+    }
+  };
 
   parser.on("error", (err) => {
     throw new Error(`表格元数据 XML 格式错误：${err?.message || err}`);
@@ -621,7 +933,8 @@ function filterOpcMetadataXml(xmlText, { expectedRootLocal, expectedNsUri, targe
     }
     if (dropDepth > 0) return;
 
-    if (depth === 2 && tag.local === targetChildLocal && tag.uri === expectedNsUri) {
+    const isDirectTargetChild = depth === 2 && tag.local === targetChildLocal && tag.uri === expectedNsUri;
+    if (isDirectTargetChild) {
       const unprefixed = new Map();
       for (const attr of Object.values(tag.attributes)) {
         if (attr.prefix === "" && attr.name !== "xmlns") {
@@ -630,31 +943,110 @@ function filterOpcMetadataXml(xmlText, { expectedRootLocal, expectedNsUri, targe
       }
       if (shouldDrop(unprefixed)) {
         dropDepth = depth;
-        changed = true;
+        markChanged();
         return;
       }
     }
 
-    let attrStr = "";
-    for (const attr of Object.values(tag.attributes)) {
-      attrStr += ` ${attr.name}="${escapeXmlAttr(attr.value)}"`;
+    const parentDefaultNs = outDefaultNsStack[outDefaultNsStack.length - 1];
+    const parentInDefaultNs = inDefaultNsStack[inDefaultNsStack.length - 1];
+    const nextInDefaultNs = tag.attributes.xmlns ? tag.attributes.xmlns.value : parentInDefaultNs;
+    const isExpectedOpcTag = tag.uri === expectedNsUri;
+    const outTagName = isExpectedOpcTag ? tag.local : tag.name;
+    if (isExpectedOpcTag && tag.prefix !== "") {
+      markChanged();
     }
-    out.push(tag.isSelfClosing ? `<${tag.name}${attrStr}/>` : `<${tag.name}${attrStr}>`);
+
+    const outAttrs = new Map();
+    for (const attr of Object.values(tag.attributes)) {
+      let val = attr.value;
+      if (
+        expectedRootLocal === "Relationships" &&
+        isDirectTargetChild &&
+        attr.prefix === "" &&
+        attr.local === "Type" &&
+        val.startsWith(OFFICE_RELS_STRICT_PREFIX)
+      ) {
+        val = OFFICE_RELS_TRANSITIONAL_PREFIX + val.slice(OFFICE_RELS_STRICT_PREFIX.length);
+        markChanged();
+      }
+      outAttrs.set(attr.name, val);
+    }
+
+    let nextDefaultNs;
+    if (isExpectedOpcTag) {
+      if (outAttrs.has("xmlns") || parentDefaultNs !== expectedNsUri) {
+        outAttrs.set("xmlns", expectedNsUri);
+      }
+      nextDefaultNs = expectedNsUri;
+    } else if (tag.prefix === "") {
+      if (outAttrs.has("xmlns") || parentDefaultNs !== tag.uri) {
+        outAttrs.set("xmlns", tag.uri);
+      }
+      nextDefaultNs = tag.uri;
+    } else {
+      nextDefaultNs = outAttrs.has("xmlns") ? outAttrs.get("xmlns") : parentDefaultNs;
+    }
+
+    const parentInPrefixes = inPrefixStack[inPrefixStack.length - 1];
+    const parentOutPrefixes = outPrefixStack[outPrefixStack.length - 1];
+    let nextInPrefixes = parentInPrefixes;
+    let nextOutPrefixes = parentOutPrefixes;
+    for (const attr of Object.values(tag.attributes)) {
+      if (attr.prefix === "xmlns") {
+        if (nextInPrefixes === parentInPrefixes) nextInPrefixes = new Map(parentInPrefixes);
+        nextInPrefixes.set(attr.local, attr.value);
+      }
+    }
+    for (const [k, v] of outAttrs.entries()) {
+      if (k.startsWith("xmlns:")) {
+        if (nextOutPrefixes === parentOutPrefixes) nextOutPrefixes = new Map(parentOutPrefixes);
+        nextOutPrefixes.set(k.slice(6), v);
+      }
+    }
+    assertXsiTypeQNamePreserved(tag, {
+      inDefaultNs: nextInDefaultNs,
+      outDefaultNs: nextDefaultNs,
+      inPrefixMap: nextInPrefixes,
+      outPrefixMap: nextOutPrefixes,
+      mapDefaultUri: (u) => u,
+      mapPrefixUri: (u) => u,
+      errorLabel: "表格元数据 XML ",
+    });
+
+    inDefaultNsStack.push(nextInDefaultNs);
+    outDefaultNsStack.push(nextDefaultNs);
+    inPrefixStack.push(nextInPrefixes);
+    outPrefixStack.push(nextOutPrefixes);
+    emittedTagNames.push(outTagName);
+
+    let attrStr = "";
+    for (const [k, v] of outAttrs.entries()) {
+      attrStr += ` ${k}="${escapeXmlAttr(v)}"`;
+    }
+    pushOut(tag.isSelfClosing ? `<${outTagName}${attrStr}/>` : `<${outTagName}${attrStr}>`);
   });
   parser.on("text", (txt) => {
-    if (dropDepth === 0 && depth > 0) out.push(escapeXmlText(txt));
+    if (dropDepth === 0 && depth > 0) pushOut(escapeXmlText(txt));
   });
   parser.on("cdata", (cd) => {
-    if (dropDepth === 0 && depth > 0) out.push(`<![CDATA[${cd}]]>`);
+    if (dropDepth === 0 && depth > 0) pushOut(`<![CDATA[${cd}]]>`);
   });
   parser.on("processinginstruction", (pi) => {
-    if (dropDepth === 0 && depth > 0) out.push(pi.body ? `<?${pi.target} ${pi.body}?>` : `<?${pi.target}?>`);
+    if (dropDepth === 0 && depth > 0) pushOut(pi.body ? `<?${pi.target} ${pi.body}?>` : `<?${pi.target}?>`);
   });
   parser.on("closetag", (tag) => {
     if (dropDepth > 0) {
       if (depth === dropDepth) dropDepth = 0;
-    } else if (!tag.isSelfClosing) {
-      out.push(`</${tag.name}>`);
+    } else {
+      const outTagName = emittedTagNames.pop();
+      outDefaultNsStack.pop();
+      inDefaultNsStack.pop();
+      inPrefixStack.pop();
+      outPrefixStack.pop();
+      if (!tag.isSelfClosing) {
+        pushOut(`</${outTagName}>`);
+      }
     }
     depth--;
   });
@@ -664,8 +1056,11 @@ function filterOpcMetadataXml(xmlText, { expectedRootLocal, expectedNsUri, targe
     throw new Error(`表格元数据 XML 缺少必需根元素 ${expectedRootLocal}，已拒绝解析。`);
   }
   if (!changed) return { xml: xmlText, changed: false };
+  if (byteLimitExceeded || outBytes > maxOutputBytes) {
+    throw new Error(`重写后的表格元数据 XML 超过安全大小限制（${Math.round(maxOutputBytes / 1024 / 1024)} MB）。`);
+  }
 
-  const rebuilt = `<?xml version="1.0" encoding="UTF-8"?>\n${out.join("")}`;
+  const rebuilt = out.join("");
   // Re-validate rewritten XML before repacking to guarantee well-formed, DTD-free OPC output!
   const verify = new SaxesParser({ xmlns: true, position: false });
   let verifiedRoot = false;
@@ -678,7 +1073,9 @@ function filterOpcMetadataXml(xmlText, { expectedRootLocal, expectedNsUri, targe
   });
   verify.on("opentag", (t) => {
     vDepth++;
-    if (vDepth === 1 && t.local === expectedRootLocal && t.uri === expectedNsUri) verifiedRoot = true;
+    if (vDepth === 1 && t.local === expectedRootLocal && t.uri === expectedNsUri && t.prefix === "") {
+      verifiedRoot = true;
+    }
   });
   verify.on("closetag", () => {
     vDepth--;
@@ -688,6 +1085,381 @@ function filterOpcMetadataXml(xmlText, { expectedRootLocal, expectedNsUri, targe
     throw new Error("重写的表格元数据 XML 根元素校验失败，已拒绝。");
   }
   return { xml: rebuilt, changed: true };
+}
+
+function waitStreamDrain(stream, checkSettled) {
+  return new Promise((resolve, reject) => {
+    if (checkSettled() || stream.destroyed || stream.writableEnded) {
+      resolve();
+      return;
+    }
+    const cleanup = () => {
+      stream.off("drain", onDrain);
+      stream.off("error", onErr);
+      stream.off("close", onClose);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      resolve();
+    };
+    stream.once("drain", onDrain);
+    stream.once("error", onErr);
+    stream.once("close", onClose);
+  });
+}
+
+// Streaming, backpressure-paced, byte-budgeted, post-rewrite saxes-validated SpreadsheetML normalizer:
+// - Processes BOTH STORE (method=0) and DEFLATE (method=8) in small 16 KiB chunks via async loop, awaiting
+//   deflator drain between chunks (single drain listener, zero unbounded output buffering!).
+// - Preserves all XML 1.0 attribute/text whitespace & CR values round-trip via numeric char refs.
+// - Fails closed explicitly on relationship prefix `r` conflicts instead of silently leaving IDs uncanonicalized.
+// - Enforces per-entry (4 MiB metadata / 128 MiB sheet), aggregate (250 MiB), and remaining whole-ZIP compressed
+//   byte caps mid-stream while verifying every emitted byte with a fresh SaxesParser({ xmlns: true }).
+async function normalizeSpreadsheetMlEntryStream(
+  entry,
+  { perEntryCap, aggregateEntryAllowance, maxCompBytesForEntry, maxRepackedBytes = MAX_REPACKED_ZIP_BYTES, isAuxiliary = false }
+) {
+  if (maxCompBytesForEntry < 0) {
+    throw new Error(`表格流式标准化阶段剩余压缩包体积超出安全上限（${Math.round(maxRepackedBytes / 1024 / 1024)} MB），已提前中止解析。`);
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const inParser = new SaxesParser({ xmlns: true, position: false });
+  const verifyParser = new SaxesParser({ xmlns: true, position: false });
+  const deflator = zlib.createDeflateRaw({ chunkSize: 16 * 1024, highWaterMark: 16 * 1024 });
+
+  const outDefaultNsStack = [""];
+  const inDefaultNsStack = [""];
+  const inPrefixStack = [new Map()];
+  const outPrefixStack = [new Map()];
+  const outRPrefixStack = [""];
+  const emittedTagNames = [];
+  const compChunks = [];
+  let compBytes = 0;
+  let outUncompBytes = 0;
+  let outCrc = 0xffffffff;
+  let inDepth = 0;
+  let vDepth = 0;
+  let sawVerifiedRoot = false;
+  let needsDrain = false;
+  let deflatorErr = null;
+  let settled = false;
+  const checkTokenBytes = createXmlTokenByteGuard(MAX_OPEN_TAG_BYTES, MAX_TEXT_CDATA_BYTES);
+  const checkOutTokenBytes = createXmlTokenByteGuard(MAX_OPEN_TAG_BYTES, MAX_TEXT_CDATA_BYTES);
+
+  const deflatorDone = new Promise((resolve, reject) => {
+    deflator.on("data", (chunk) => {
+      if (settled) return;
+      compBytes += chunk.length;
+      if (compBytes > maxCompBytesForEntry) {
+        const err = new Error(
+          `表格流式标准化阶段剩余压缩包体积超出安全上限（${Math.round(maxRepackedBytes / 1024 / 1024)} MB），已提前中止解析。`
+        );
+        deflatorErr = err;
+        settled = true;
+        deflator.destroy(err);
+        reject(err);
+        return;
+      }
+      compChunks.push(chunk);
+    });
+    deflator.on("error", (err) => {
+      if (!deflatorErr) deflatorErr = err instanceof Error ? err : new Error(`表格标准化压缩失败：${err}`);
+      if (!settled) {
+        settled = true;
+        reject(deflatorErr);
+      }
+    });
+    deflator.on("end", () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    });
+  });
+
+  verifyParser.on("error", (err) => {
+    throw new Error(`标准化后的表格 XML 校验失败：${err?.message || err}`);
+  });
+  verifyParser.on("doctype", () => {
+    throw new Error("标准化后的表格 XML 包含非法 DTD，已拒绝。");
+  });
+  verifyParser.on("opentag", () => {
+    vDepth++;
+    if (vDepth === 1) sawVerifiedRoot = true;
+    if (vDepth > MAX_XML_NESTING_DEPTH) {
+      throw new Error(`标准化后的表格 XML 嵌套深度超过安全上限（${MAX_XML_NESTING_DEPTH}），已拒绝。`);
+    }
+  });
+  verifyParser.on("closetag", () => {
+    vDepth--;
+  });
+
+  const emitUtf8 = (str) => {
+    if (!str) return;
+    if (deflatorErr) throw deflatorErr;
+    const bufChunk = Buffer.from(str, "utf8");
+    outUncompBytes += bufChunk.length;
+    if (outUncompBytes > perEntryCap) {
+      throw new Error(
+        isMetadataEntryName(entry.name)
+          ? `重写后的表格元数据 XML 超过安全大小限制（${Math.round(perEntryCap / 1024 / 1024)} MB）。`
+          : "重打包后的表格条目解压体积超过安全上限，已拒绝解析。"
+      );
+    }
+    if (outUncompBytes > aggregateEntryAllowance) {
+      throw new Error("重打包后的表格压缩包总解压体积超过安全上限，已拒绝解析。");
+    }
+    // Enforce output token byte ceiling across serialized writes (catches coalesced adjacent CDATA/text,
+    // stripped-comment text merges, and entity/quote escaping expansion) BEFORE verifyParser & deflator!
+    checkOutTokenBytes(bufChunk);
+    verifyParser.write(str);
+    outCrc = crc32Update(outCrc, bufChunk);
+    // Strict PRE-WRITE queue capacity check: reject BEFORE enqueueing if deflator.writableLength + bufChunk.length > 8 MiB!
+    if (deflator.writableLength + bufChunk.length > MAX_DEFLATOR_QUEUE_BYTES) {
+      throw new Error(`表格流式标准化待压缩队列超过安全上限（${Math.round(MAX_DEFLATOR_QUEUE_BYTES / 1024 / 1024)} MB），已拒绝解析。`);
+    }
+    if (!deflator.write(bufChunk)) {
+      needsDrain = true;
+    }
+  };
+
+  inParser.on("error", (err) => {
+    const outErr = new Error(`表格 XML 标准化解析失败：${err?.message || err}`);
+    if (isAuxiliary) outErr.auxiliaryXmlError = true;
+    throw outErr;
+  });
+  inParser.on("doctype", () => {
+    throw new Error("表格 XML 包含被禁止的 DTD/ENTITY 声明，已拒绝解析。");
+  });
+  inParser.on("xmldecl", (decl) => {
+    assertAllowedXmlEncoding(decl?.encoding);
+  });
+  inParser.on("opentag", (tag) => {
+    inDepth++;
+    if (inDepth > MAX_XML_NESTING_DEPTH) {
+      throw new Error(`表格 XML 嵌套深度超过安全上限（${MAX_XML_NESTING_DEPTH}），已拒绝解析。`);
+    }
+    const parentDefaultNs = outDefaultNsStack[outDefaultNsStack.length - 1];
+    const parentInDefaultNs = inDefaultNsStack[inDefaultNsStack.length - 1];
+    const rawInXmlns = tag.attributes.xmlns ? tag.attributes.xmlns.value : null;
+    const nextInDefaultNs = rawInXmlns !== null ? rawInXmlns : parentInDefaultNs;
+    const parentRNs = outRPrefixStack[outRPrefixStack.length - 1];
+    const isMainSml = tag.uri === SPREADSHEETML_MAIN_NS || tag.uri === SPREADSHEETML_STRICT_NS;
+    const outTagName = isMainSml ? tag.local : tag.name;
+
+    let declaredRUri = null;
+    const explicitRAttrLocals = new Set();
+    for (const attr of Object.values(tag.attributes)) {
+      if (attr.name === "xmlns:r") {
+        declaredRUri = attr.value;
+      } else if (attr.prefix === "r") {
+        explicitRAttrLocals.add(attr.local);
+      }
+    }
+    const effectiveRUriBefore = declaredRUri !== null ? declaredRUri : parentRNs;
+    const rBoundToForeignNs =
+      effectiveRUriBefore !== "" &&
+      effectiveRUriBefore !== OFFICE_RELS_NS &&
+      effectiveRUriBefore !== OFFICE_RELS_STRICT_NS;
+
+    const outAttrs = new Map();
+    let needDeclareR = false;
+    for (const attr of Object.values(tag.attributes)) {
+      if (attr.name === "xmlns") {
+        const normVal = attr.value === SPREADSHEETML_STRICT_NS ? SPREADSHEETML_MAIN_NS : attr.value;
+        outAttrs.set("xmlns", normVal);
+      } else if (attr.prefix === "xmlns") {
+        let normVal = attr.value;
+        if (normVal === SPREADSHEETML_STRICT_NS) normVal = SPREADSHEETML_MAIN_NS;
+        else if (attr.local === "r" && normVal === OFFICE_RELS_STRICT_NS) normVal = OFFICE_RELS_NS;
+        outAttrs.set(attr.name, normVal);
+      } else if ((attr.uri === OFFICE_RELS_NS || attr.uri === OFFICE_RELS_STRICT_NS) && attr.prefix !== "" && attr.prefix !== "r") {
+        if (rBoundToForeignNs || explicitRAttrLocals.has(attr.local) || outAttrs.has(`r:${attr.local}`)) {
+          throw new Error("表格 XML 存在命名空间前缀 r 冲突，无法安全标准化关系引用，已拒绝解析。");
+        }
+        outAttrs.set(`r:${attr.local}`, attr.value);
+        needDeclareR = true;
+      } else {
+        if (attr.prefix === "r" && attr.uri === OFFICE_RELS_STRICT_NS) {
+          needDeclareR = true;
+        }
+        outAttrs.set(attr.name, attr.value);
+      }
+    }
+
+    let nextDefaultNs;
+    if (isMainSml) {
+      if (outAttrs.has("xmlns") || parentDefaultNs !== SPREADSHEETML_MAIN_NS) {
+        outAttrs.set("xmlns", SPREADSHEETML_MAIN_NS);
+      }
+      nextDefaultNs = SPREADSHEETML_MAIN_NS;
+    } else if (tag.prefix === "") {
+      if (outAttrs.has("xmlns") || parentDefaultNs !== tag.uri) {
+        outAttrs.set("xmlns", tag.uri);
+      }
+      nextDefaultNs = tag.uri;
+    } else {
+      nextDefaultNs = outAttrs.has("xmlns") ? outAttrs.get("xmlns") : parentDefaultNs;
+    }
+
+    let nextRNs = outAttrs.has("xmlns:r") ? outAttrs.get("xmlns:r") : parentRNs;
+    if (needDeclareR && nextRNs !== OFFICE_RELS_NS) {
+      outAttrs.set("xmlns:r", OFFICE_RELS_NS);
+      nextRNs = OFFICE_RELS_NS;
+    }
+
+    const parentInPrefixes = inPrefixStack[inPrefixStack.length - 1];
+    const parentOutPrefixes = outPrefixStack[outPrefixStack.length - 1];
+    let nextInPrefixes = parentInPrefixes;
+    let nextOutPrefixes = parentOutPrefixes;
+    for (const attr of Object.values(tag.attributes)) {
+      if (attr.prefix === "xmlns") {
+        if (nextInPrefixes === parentInPrefixes) nextInPrefixes = new Map(parentInPrefixes);
+        nextInPrefixes.set(attr.local, attr.value);
+      }
+    }
+    for (const [k, v] of outAttrs.entries()) {
+      if (k.startsWith("xmlns:")) {
+        if (nextOutPrefixes === parentOutPrefixes) nextOutPrefixes = new Map(parentOutPrefixes);
+        nextOutPrefixes.set(k.slice(6), v);
+      }
+    }
+    assertXsiTypeQNamePreserved(tag, {
+      inDefaultNs: nextInDefaultNs,
+      outDefaultNs: nextDefaultNs,
+      inPrefixMap: nextInPrefixes,
+      outPrefixMap: nextOutPrefixes,
+      mapDefaultUri: (u) => (u === SPREADSHEETML_STRICT_NS ? SPREADSHEETML_MAIN_NS : u),
+      mapPrefixUri: (u, pfx) =>
+        u === SPREADSHEETML_STRICT_NS
+          ? SPREADSHEETML_MAIN_NS
+          : pfx === "r" && u === OFFICE_RELS_STRICT_NS
+            ? OFFICE_RELS_NS
+            : u,
+      errorLabel: "表格 XML ",
+    });
+
+    inDefaultNsStack.push(nextInDefaultNs);
+    outDefaultNsStack.push(nextDefaultNs);
+    inPrefixStack.push(nextInPrefixes);
+    outPrefixStack.push(nextOutPrefixes);
+    outRPrefixStack.push(nextRNs);
+    emittedTagNames.push(outTagName);
+
+    let attrStr = "";
+    for (const [k, v] of outAttrs.entries()) {
+      attrStr += ` ${k}="${escapeXmlAttr(v)}"`;
+    }
+    emitUtf8(tag.isSelfClosing ? `<${outTagName}${attrStr}/>` : `<${outTagName}${attrStr}>`);
+  });
+  inParser.on("text", (txt) => {
+    if (inDepth > 0) emitUtf8(escapeXmlText(txt));
+  });
+  inParser.on("cdata", (cd) => {
+    if (inDepth > 0) emitUtf8(escapeXmlText(cd));
+  });
+  inParser.on("processinginstruction", (pi) => {
+    if (inDepth > 0) emitUtf8(pi.body ? `<?${pi.target} ${pi.body}?>` : `<?${pi.target}?>`);
+  });
+  inParser.on("closetag", (tag) => {
+    const outTagName = emittedTagNames.pop();
+    outDefaultNsStack.pop();
+    inDefaultNsStack.pop();
+    inPrefixStack.pop();
+    outPrefixStack.pop();
+    outRPrefixStack.pop();
+    if (!tag.isSelfClosing) {
+      emitUtf8(`</${outTagName}>`);
+    }
+    inDepth--;
+  });
+
+  let inf = null;
+  try {
+    emitUtf8(`<?xml version="1.0" encoding="UTF-8"?>\n`);
+    const IN_CHUNK = 16 * 1024;
+
+    if (entry.method === 0) {
+      for (let off = 0; off < entry.compSlice.length; off += IN_CHUNK) {
+        if (deflatorErr) throw deflatorErr;
+        const slice = entry.compSlice.subarray(off, Math.min(entry.compSlice.length, off + IN_CHUNK));
+        checkTokenBytes(slice);
+        const decoded = decoder.decode(slice, { stream: true });
+        if (decoded) {
+          inParser.write(decoded);
+        }
+        if (needsDrain) {
+          await waitStreamDrain(deflator, () => settled || Boolean(deflatorErr));
+          needsDrain = false;
+        }
+      }
+    } else {
+      inf = zlib.createInflateRaw({ chunkSize: IN_CHUNK });
+      inf.end(entry.compSlice);
+      for await (const chunk of inf) {
+        if (deflatorErr) throw deflatorErr;
+        for (let off = 0; off < chunk.length; off += IN_CHUNK) {
+          const slice = chunk.subarray(off, Math.min(chunk.length, off + IN_CHUNK));
+          checkTokenBytes(slice);
+          const decoded = decoder.decode(slice, { stream: true });
+          if (decoded) {
+            inParser.write(decoded);
+          }
+          if (needsDrain) {
+            await waitStreamDrain(deflator, () => settled || Boolean(deflatorErr));
+            needsDrain = false;
+          }
+        }
+      }
+    }
+
+    if (deflatorErr) throw deflatorErr;
+    const tail = decoder.decode();
+    if (tail) {
+      inParser.write(tail);
+    }
+    inParser.close();
+    verifyParser.close();
+    if (!sawVerifiedRoot) {
+      throw new Error("标准化后的表格 XML 缺少有效根元素，已拒绝解析。");
+    }
+    if (needsDrain) {
+      await waitStreamDrain(deflator, () => settled || Boolean(deflatorErr));
+      needsDrain = false;
+    }
+    deflator.end();
+    await deflatorDone;
+    return {
+      ...entry,
+      method: 8,
+      crc32: (outCrc ^ 0xffffffff) >>> 0,
+      compSize: compBytes,
+      uncompSize: outUncompBytes,
+      compSlice: Buffer.concat(compChunks, compBytes),
+    };
+  } catch (err) {
+    settled = true;
+    try {
+      inf?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      deflator.destroy();
+    } catch {
+      // ignore
+    }
+    deflatorDone.catch(() => {});
+    throw err;
+  }
 }
 
 function packRawZipEntries(entries, maxOutputBytes = MAX_REPACKED_ZIP_BYTES) {
@@ -788,6 +1560,7 @@ export async function sanitizeXlsxZipForTablePreview(
     sharedStrings: 0,
   };
   let totalActualInflated = 0;
+  const entriesNeedingSpreadsheetMlNorm = new Set();
   for (const e of keptEntries) {
     const remaining = maxTotalInflatedBytes - totalActualInflated;
     if (remaining < 0) {
@@ -803,19 +1576,30 @@ export async function sanitizeXlsxZipForTablePreview(
         : /^xl\/(?:tables\/table\d+\.xml|theme\/theme\d+\.xml)$/.test(e.name) || e.name === "xl/calcChain.xml"
           ? "auxiliary"
           : "xml";
-    const actualBytes = await inspectEntryStreamAndBudget(e, remaining, perEntryCap, xmlMode, modelBudget);
+    const signals = isSpreadsheetMlPartName(e.name) ? { needsSpreadsheetMlNorm: false } : null;
+    const actualBytes = await inspectEntryStreamAndBudget(e, remaining, perEntryCap, xmlMode, modelBudget, signals);
     totalActualInflated += actualBytes;
+    if (signals?.needsSpreadsheetMlNorm) {
+      entriesNeedingSpreadsheetMlNorm.add(e.name);
+    }
   }
 
-  // 4. Root-verified, child-scoped, post-rewrite saxes-validated OPC metadata filtering;
-  //    untouched DEFLATE payloads (worksheets, sharedStrings, styles) are copied verbatim!
+  // 4. Root-verified, child-scoped, mid-parse byte-capped, post-rewrite saxes-validated OPC metadata filtering
+  //    AND backpressure-paced streaming SpreadsheetML prefix normalization ONLY for entries that used prefixed/Strict XML;
+  //    track BOTH running inflated total AND running whole-ZIP compressed byte budget across all entries!
   let modifiedAny = removedNormalized.size > 0;
+  let runningEmittedTotal = totalActualInflated;
+  let runningRepackedZipBytes = 22;
+  for (const e of keptEntries) {
+    runningRepackedZipBytes += 76 + e.nameBuf.length * 2 + e.compSlice.length;
+  }
   const outputEntries = [];
   for (const e of keptEntries) {
     const isWsRels = /^xl\/worksheets\/_rels\/sheet\d+\.xml\.rels$/.test(e.name);
     const isWbRels = e.name === "xl/_rels/workbook.xml.rels";
     const isRootRels = e.name === "_rels/.rels";
     const isContentTypes = e.name === "[Content_Types].xml";
+    const metaCap = Math.min(maxEntryInflatedBytes, MAX_METADATA_XML_BYTES);
 
     if (isWsRels || isWbRels || isRootRels) {
       const xml = inflateMetadataText(e, MAX_METADATA_XML_BYTES);
@@ -824,6 +1608,7 @@ export async function sanitizeXlsxZipForTablePreview(
         expectedRootLocal: "Relationships",
         expectedNsUri: OPC_RELS_NS,
         targetChildLocal: "Relationship",
+        maxOutputBytes: metaCap,
         shouldDrop: shouldFilter
           ? (attrs) => {
               if ((attrs.get("TargetMode") || "").toLowerCase() === "external") return false;
@@ -840,11 +1625,16 @@ export async function sanitizeXlsxZipForTablePreview(
       });
       if (res.changed) {
         const rawOut = Buffer.from(res.xml, "utf8");
-        const metaCap = Math.min(maxEntryInflatedBytes, MAX_METADATA_XML_BYTES);
         if (rawOut.length > metaCap) {
           throw new Error(`重写后的表格元数据 XML 超过安全大小限制（${Math.round(metaCap / 1024 / 1024)} MB）。`);
         }
         const deflated = zlib.deflateRawSync(rawOut);
+        const maxCompForEntry = maxRepackedBytes - (runningRepackedZipBytes - e.compSlice.length);
+        if (deflated.length > maxCompForEntry) {
+          throw new Error(`表格重打包体积超过安全上限（${Math.round(maxRepackedBytes / 1024 / 1024)} MB）。`);
+        }
+        runningEmittedTotal += rawOut.length - e.uncompSize;
+        runningRepackedZipBytes += deflated.length - e.compSlice.length;
         outputEntries.push({
           ...e,
           method: 8,
@@ -862,6 +1652,7 @@ export async function sanitizeXlsxZipForTablePreview(
         expectedRootLocal: "Types",
         expectedNsUri: OPC_CONTENT_TYPES_NS,
         targetChildLocal: "Override",
+        maxOutputBytes: metaCap,
         shouldDrop:
           removedNormalized.size > 0
             ? (attrs) => {
@@ -872,11 +1663,16 @@ export async function sanitizeXlsxZipForTablePreview(
       });
       if (res.changed) {
         const rawOut = Buffer.from(res.xml, "utf8");
-        const metaCap = Math.min(maxEntryInflatedBytes, MAX_METADATA_XML_BYTES);
         if (rawOut.length > metaCap) {
           throw new Error(`重写后的表格元数据 XML 超过安全大小限制（${Math.round(metaCap / 1024 / 1024)} MB）。`);
         }
         const deflated = zlib.deflateRawSync(rawOut);
+        const maxCompForEntry = maxRepackedBytes - (runningRepackedZipBytes - e.compSlice.length);
+        if (deflated.length > maxCompForEntry) {
+          throw new Error(`表格重打包体积超过安全上限（${Math.round(maxRepackedBytes / 1024 / 1024)} MB）。`);
+        }
+        runningEmittedTotal += rawOut.length - e.uncompSize;
+        runningRepackedZipBytes += deflated.length - e.compSlice.length;
         outputEntries.push({
           ...e,
           method: 8,
@@ -888,6 +1684,29 @@ export async function sanitizeXlsxZipForTablePreview(
         modifiedAny = true;
         continue;
       }
+    } else if (entriesNeedingSpreadsheetMlNorm.has(e.name)) {
+      const perEntryCap = isMetadataEntryName(e.name) ? metaCap : maxEntryInflatedBytes;
+      const rawAllowance = maxTotalInflatedBytes - (runningEmittedTotal - e.uncompSize);
+      if (rawAllowance < 0) {
+        throw new Error("重打包后的表格压缩包总解压体积超过安全上限，已拒绝解析。");
+      }
+      const maxCompBytesForEntry = maxRepackedBytes - (runningRepackedZipBytes - e.compSlice.length);
+      if (maxCompBytesForEntry < 0) {
+        throw new Error(`表格流式标准化阶段剩余压缩包体积超出安全上限（${Math.round(maxRepackedBytes / 1024 / 1024)} MB），已提前中止解析。`);
+      }
+      const isAuxiliary = /^xl\/tables\/table\d+\.xml$/.test(e.name) || e.name === "xl/calcChain.xml";
+      const normalizedEntry = await normalizeSpreadsheetMlEntryStream(e, {
+        perEntryCap,
+        aggregateEntryAllowance: rawAllowance,
+        maxCompBytesForEntry,
+        maxRepackedBytes,
+        isAuxiliary,
+      });
+      runningEmittedTotal += normalizedEntry.uncompSize - e.uncompSize;
+      runningRepackedZipBytes += normalizedEntry.compSize - e.compSlice.length;
+      outputEntries.push(normalizedEntry);
+      modifiedAny = true;
+      continue;
     }
     outputEntries.push(e);
   }

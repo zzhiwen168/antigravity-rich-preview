@@ -17,7 +17,6 @@ import {
   formatByteCount,
   formatOverLimitMessage,
   formatResourceReadFailure,
-  isHostOversizeFailure,
   normalizeResourceError,
   shouldProbeHostLargeFile,
 } from "./resource-error.mjs";
@@ -26,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.4";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.5";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -3485,8 +3484,14 @@ async function readResourceWithSessionFallback(file, myGen) {
     throw new Error("缓存内容缺失");
   } catch (cacheErr) {
     if (myGen !== state.loadGen) return null;
-    const outErr = new Error(formatResourceReadFailure(file, hostReadErr, cacheErr, resolveExtra));
-    outErr._showLocalPicker = isHostOversizeFailure(file, hostReadErr);
+    const showLocalPicker = !resolveExtra?.overLocalCapBytes;
+    const outErr = new Error(
+      formatResourceReadFailure(file, hostReadErr, cacheErr, {
+        ...resolveExtra,
+        allowLocalPicker: showLocalPicker,
+      })
+    );
+    outErr._showLocalPicker = showLocalPicker;
     outErr._confirmCandidate = confirmCandidate;
     throw outErr;
   }

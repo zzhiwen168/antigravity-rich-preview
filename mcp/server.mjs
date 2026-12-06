@@ -58,7 +58,7 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.4";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.5";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;

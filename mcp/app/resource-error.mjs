@@ -186,6 +186,10 @@ export function formatResourceReadFailure(file, hostErr, cacheErr, extra = {}) {
     : "";
   const hostDisplay = hostMsg || parsed.matchedDisplay || parsed.errCodeStr || statusFallback;
 
+  const effectiveAllowPicker =
+    !extra?.overLocalCapBytes &&
+    (extra?.allowLocalPicker !== undefined ? Boolean(extra.allowLocalPicker) : kind === "oversize");
+
   if (hostDisplay) {
     if (kind === "oversize") {
       let extraHint = "";
@@ -194,11 +198,14 @@ export function formatResourceReadFailure(file, hostErr, cacheErr, extra = {}) {
         const mtimeStr = extra.candidateMtime ? ` · 修改于 ${extra.candidateMtime}` : "";
         extraHint =
           `已授权工作区匹配到唯一候选文件：${extra.candidateHint}（${sizeStr}${mtimeStr}）。\n` +
-          `请核对文件名与目录后，点击下方「确认并直接渲染该工作区文件」一键加载；若非目标文件，请点击「选择本地文件直接渲染」。\n`;
+          `请核对文件名与目录后，点击下方「确认并直接渲染该工作区文件」一键加载` +
+          (effectiveAllowPicker ? `；若非目标文件，请点击「选择本地文件直接渲染」。\n` : `。\n`);
       } else if (extra?.ambiguousCount >= 2) {
         extraHint = `说明：在已注册工作区中发现 ${extra.ambiguousCount} 个同名且同体积的文件，为避免误读未自动匹配。\n`;
       } else if (extra?.scanIncomplete) {
-        extraHint = `说明：工作区目录过大或部分子目录不可读，无法确认候选文件唯一性，请手动选择本地文件。\n`;
+        extraHint = effectiveAllowPicker
+          ? `说明：工作区目录过大或部分子目录不可读，无法确认候选文件唯一性，请手动选择本地文件。\n`
+          : `说明：工作区目录过大或部分子目录不可读，无法确认候选文件唯一性。\n`;
       } else if (extra?.overLocalCapBytes) {
         extraHint = `说明：该文件约 ${(Math.ceil((extra.overLocalCapBytes / (1024 * 1024)) * 100) / 100).toFixed(2)} MiB，超出内置 50 MiB 预览上限。\n`;
       }
@@ -208,25 +215,35 @@ export function formatResourceReadFailure(file, hostErr, cacheErr, extra = {}) {
         extraHint +
         (extra?.candidateHint
           ? ""
-          : `\n建议：请点击下方「选择本地文件直接渲染」（或拖拽文件到此处，支持最大 50 MiB），或改用侧边栏「File Preview」面板打开。`)
+          : effectiveAllowPicker
+            ? `\n建议：请点击下方「选择本地文件直接渲染」（或拖拽文件到此处，支持最大 50 MiB），或改用侧边栏「File Preview」面板打开。`
+            : `\n建议：请改用侧边栏「File Preview」面板打开（支持最大 50 MiB 的本地与远端文件）。`)
       );
     }
     if (kind === "expired") {
       return (
         `无法读取「${name}」：宿主文件句柄已失效或已重置（常见于插件更新、热重载或复用旧标签页）。\n` +
         `宿主返回：${hostDisplay}\n\n` +
-        `建议：请重新从文件树或对话链接点击该文件打开，或改用侧边栏「File Preview」面板。`
+        (effectiveAllowPicker
+          ? `建议：请重新从文件树或对话链接点击该文件打开；也可点击下方「选择本地文件直接渲染」（支持最大 50 MiB）或改用侧边栏「File Preview」面板。`
+          : `建议：请重新从文件树或对话链接点击该文件打开，或改用侧边栏「File Preview」面板。`)
       );
     }
     return (
       `宿主读取「${name}」失败：${hostDisplay}\n` +
       (cacheMsg ? `（会话缓存无可用副本：${cacheMsg}）\n\n` : "\n") +
-      `建议：请重新点击该文件打开；若文件体积大于 10 MiB，请点击下方「选择本地文件直接渲染」或改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
+      `常见原因：原文件可能已被重命名、移动或删除，或旧标签页读取会话已随服务重启重置。\n` +
+      (effectiveAllowPicker
+        ? `建议：请确认文件仍在原路径并从文件树重新点击打开；也可点击下方「选择本地文件直接渲染」（支持最大 50 MiB）或改用侧边栏「File Preview」面板。`
+        : `建议：请确认文件仍在原路径并从文件树重新点击打开，或改用侧边栏「File Preview」面板（支持最大 50 MiB）。`)
     );
   }
   return (
     `无法读取「${name}」：宿主未返回文件内容，且会话缓存无可用副本` +
     (cacheMsg ? `（${cacheMsg}）` : "") +
-    `。\n\n建议：请重新点击文件打开；若文件体积大于 10 MiB，请点击下方「选择本地文件直接渲染」或改用侧边栏「File Preview」面板（支持最大 50 MiB）。`
+    `。\n\n` +
+    (effectiveAllowPicker
+      ? `建议：请重新从文件树点击文件打开；也可点击下方「选择本地文件直接渲染」（支持最大 50 MiB）或改用侧边栏「File Preview」面板。`
+      : `建议：请重新从文件树点击文件打开，或改用侧边栏「File Preview」面板（支持最大 50 MiB）。`)
   );
 }

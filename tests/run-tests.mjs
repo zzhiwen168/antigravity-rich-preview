@@ -419,7 +419,23 @@ function buildForgedHeaderDeflateBombXlsx({
   // so UTF-8/CRC checks pass cleanly and the EXACT targeted ZIP security gate is exercised!
   const rawLen = entryBytes !== null ? entryBytes : entryMb * 1024 * 1024;
   const rawBuf = Buffer.alloc(rawLen, 0x20);
-  if (rawLen >= 7) {
+  if (rawLen >= 14) {
+    // Pad using chunked <= 512 KiB XML comments so every single comment obeys the 1 MiB token cap while
+    // reaching exact rawLen bytes to exercise the targeted per-entry/aggregate ZIP inflation gates!
+    rawBuf.write("<w>", 0, "ascii");
+    let pos = 3;
+    const endPos = rawLen - 4;
+    const MAX_CMT_CHUNK = 512 * 1024;
+    while (endPos - pos >= 7) {
+      const rem = endPos - pos;
+      let segLen = rem <= MAX_CMT_CHUNK ? rem : MAX_CMT_CHUNK;
+      if (rem > MAX_CMT_CHUNK && rem - segLen < 7) segLen = rem - 7;
+      rawBuf.write("<!--", pos, "ascii");
+      rawBuf.write("-->", pos + segLen - 3, "ascii");
+      pos += segLen;
+    }
+    rawBuf.write("</w>", endPos, "ascii");
+  } else if (rawLen >= 7) {
     rawBuf.write("<w>", 0, "ascii");
     rawBuf.write("</w>", rawLen - 4, "ascii");
   }
@@ -478,9 +494,10 @@ function startMcpClient(env) {
   let nextId = 1;
   let buf = "";
   const pending = new Map();
+  const stdoutDecoder = new TextDecoder("utf-8");
 
   proc.stdout.on("data", (chunk) => {
-    buf += chunk.toString("utf8");
+    buf += stdoutDecoder.decode(chunk, { stream: true });
     const lines = buf.split(/\r?\n/);
     buf = lines.pop() || "";
     for (const line of lines) {
@@ -922,6 +939,53 @@ try {
     assert.ok(overMsg.includes("精确 52,428,801 字节"), `Expected literal '精确 52,428,801 字节', got: ${overMsg}`);
     assert.ok(overMsg.includes("50 MiB（52,428,800 字节）"), `Expected literal '50 MiB（52,428,800 字节）', got: ${overMsg}`);
     assert.equal(formatByteCount(52428801), "52,428,801");
+
+    // 7. Generic host read failure (e.g. renamed/moved/deleted file or restarted handle) MUST explain likely cause
+    //    AND NEVER advertise a nonexistent "选择本地文件直接渲染" button unless allowLocalPicker is actually true!
+    const failedToReadErr = new Error(
+      "MCP error -32603: Failed to read antigravity-file://649f4b9a-f60c-4959-8be2-8490e36654f8/Supplementary_Table_S9_Subgroup_Performance.xlsx"
+    );
+    const genericNoPicker = formatResourceReadFailure(
+      { name: "Supplementary_Table_S9_Subgroup_Performance.xlsx" },
+      failedToReadErr,
+      miss
+    );
+    assert.ok(genericNoPicker.includes("原文件可能已被重命名、移动或删除"), `Got: ${genericNoPicker}`);
+    assert.ok(!genericNoPicker.includes("选择本地文件直接渲染"), `Ghost button text on default generic failure: ${genericNoPicker}`);
+
+    const genericWithPicker = formatResourceReadFailure(
+      { name: "Supplementary_Table_S9_Subgroup_Performance.xlsx" },
+      failedToReadErr,
+      miss,
+      { allowLocalPicker: true }
+    );
+    assert.ok(genericWithPicker.includes("原文件可能已被重命名、移动或删除"), `Got: ${genericWithPicker}`);
+    assert.ok(genericWithPicker.includes("点击下方「选择本地文件直接渲染」"), `Expected picker hint when button rendered: ${genericWithPicker}`);
+
+    const over50WithPickerFlag = formatResourceReadFailure(
+      f,
+      new Error(`is ${MAX_MCP_APP_BYTES + 1024} bytes, exceeds limit of ${HOST_RESOURCE_READ_LIMIT_BYTES}`),
+      miss,
+      { overLocalCapBytes: MAX_MCP_APP_BYTES + 1024, allowLocalPicker: true }
+    );
+    assert.ok(over50WithPickerFlag.includes("超出内置 50 MiB 预览上限"));
+    assert.ok(!over50WithPickerFlag.includes("选择本地文件直接渲染"), `Over-50MiB error MUST NOT advertise local picker: ${over50WithPickerFlag}`);
+
+    const expiredNoPicker = formatResourceReadFailure(f, new Error("antigravity-file://reports/doc.xlsx: expired"), miss);
+    assert.ok(!expiredNoPicker.includes("选择本地文件直接渲染"));
+    const expiredWithPicker = formatResourceReadFailure(f, new Error("antigravity-file://reports/doc.xlsx: expired"), miss, {
+      allowLocalPicker: true,
+    });
+    assert.ok(expiredWithPicker.includes("点击下方「选择本地文件直接渲染」"));
+
+    // scanIncomplete advice MUST also obey allowLocalPicker gating!
+    const scanIncNoPicker = formatResourceReadFailure(f, realHostErr, miss, {
+      scanIncomplete: true,
+      allowLocalPicker: false,
+    });
+    assert.ok(scanIncNoPicker.includes("无法确认候选文件唯一性"));
+    assert.ok(!scanIncNoPicker.includes("请手动选择本地文件"), `scanIncomplete leaked picker advice: ${scanIncNoPicker}`);
+    assert.ok(!scanIncNoPicker.includes("选择本地文件直接渲染"), `scanIncomplete leaked picker button hint: ${scanIncNoPicker}`);
   });
 
   await test("SSH remote parser, path security guards, config parser & remote HTML asset confinement", () => {
@@ -2660,7 +2724,7 @@ try {
         [
           "unrec-decl",
           [{ name: "xl/worksheets/sheet1.xml", data: `<?xml version="1.0" encoding="UTF-8"?><!FOO bar><worksheet/>` }],
-          /格式不符合规范/,
+          /被禁止的 DTD\/ENTITY 声明|格式不符合规范/,
         ],
         [
           "multi-root",
@@ -2714,7 +2778,15 @@ try {
       // 15. Strict single-entry workbook cache admission (>48 MiB inflated served uncached & released)
       //     AND rewritten metadata per-part 4 MiB inflation cap!
       assert.equal(rMcp.result.structuredContent.cacheRetained, true, "Small workbook should be admitted to cache");
-      const pad50Mb = " ".repeat(50 * 1024 * 1024);
+      const makeChunkedComments = (totalBytes) => {
+        const segPayload = " ".repeat(512 * 1024 - 7);
+        const seg = `<!--${segPayload}-->`;
+        const fullCount = Math.floor(totalBytes / seg.length);
+        const rem = totalBytes - fullCount * seg.length;
+        const tail = rem >= 7 ? `<!--${" ".repeat(rem - 7)}-->` : " ".repeat(rem);
+        return seg.repeat(fullCount) + tail;
+      };
+      const pad50Mb = makeChunkedComments(50 * 1024 * 1024);
       const bigUncachedBuf = makeStoredZip([
         {
           name: "[Content_Types].xml",
@@ -2738,7 +2810,7 @@ try {
         },
         {
           name: "xl/worksheets/sheet1.xml",
-          data: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Uncached50MB</t></is></c></row></sheetData><!--${pad50Mb}--></worksheet>`,
+          data: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Uncached50MB</t></is></c></row></sheetData>${pad50Mb}</worksheet>`,
           deflate: true,
         },
       ]);
@@ -2754,9 +2826,14 @@ try {
         "Single workbook exceeding 48 MiB MAX_WORKBOOK_CACHE_INFLATED_BYTES MUST bypass cache admission"
       );
 
-      // Rewritten metadata inflation expansion check: single-quote attribute value containing many `"` chars
-      // expands 6x (`"` -> `&quot;`) during canonical XML serialization past 4 MiB MAX_METADATA_XML_BYTES!
-      const quotesPayload = '"'.repeat(900_000); // ~0.9 MB input (<4 MiB), expands to ~5.4 MB (>4 MiB) when escaped as &quot;!
+      // Rewritten metadata inflation expansion check: single-quote attribute values containing `"` chars
+      // expand 6x (`"` -> `&quot;`) across multiple tags (<1 MiB each!) past 4 MiB MAX_METADATA_XML_BYTES!
+      const quotesSeg = '"'.repeat(90_000); // ~90 KB input -> ~540 KB emitted (<1 MiB single-tag cap!)
+      const relExpand10 = Array.from(
+        { length: 10 },
+        (_, i) =>
+          `<Relationship Id="rIdBig${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${quotesSeg}' TargetMode="External"/>`
+      ).join("");
       const expandMetaBuf = makeStoredZip([
         {
           name: "[Content_Types].xml",
@@ -2770,7 +2847,7 @@ try {
         },
         {
           name: "xl/worksheets/_rels/sheet1.xml.rels",
-          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="/xl/drawings/drawing1.xml"/><Relationship Id="rIdBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${quotesPayload}' TargetMode="External"/></Relationships>`,
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="/xl/drawings/drawing1.xml"/>${relExpand10}</Relationships>`,
           deflate: true,
         },
       ]);
@@ -2781,12 +2858,16 @@ try {
       assert.equal(rMetaExpand.result.isError, true, "Rewritten metadata expanding past 4 MiB cap MUST be rejected");
       assert.ok(/重写后的表格元数据 XML 超过安全大小限制/.test(JSON.stringify(rMetaExpand.result)), `Got: ${JSON.stringify(rMetaExpand.result)}`);
 
-      // Aggregate post-rewrite inflation check: every individual part stays within its own cap
-      // (sheet1=124.5 MiB < 128 MiB, sheet2=124.5 MiB < 128 MiB, rewritten rels=~3.0 MiB < 4 MiB, input total=249.5 MiB < 250 MiB),
-      // yet canonical XML escaping pushes emitted aggregate to ~252.0 MiB > 250 MiB!
-      const wsPad124_5Mb = " ".repeat(Math.floor(124.5 * 1024 * 1024));
-      const ws124_5Xml = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/><!--${wsPad124_5Mb}--></worksheet>`;
-      const aggQuotesPayload = '"'.repeat(500_000); // ~0.5 MiB input -> ~3.0 MiB rewritten (<4 MiB part cap, pushes aggregate >250 MiB!)
+      // Aggregate post-rewrite inflation check: every individual part & tag stays within its own cap
+      // (sheet1=124.5 MiB < 128 MiB, sheet2=124.5 MiB < 128 MiB, rewritten rels=6x540 KB=~3.24 MiB < 4 MiB, input total=~249.5 MiB < 250 MiB),
+      // yet canonical XML escaping pushes emitted aggregate to ~252.2 MiB > 250 MiB!
+      const wsPad124_5Mb = makeChunkedComments(Math.floor(124.5 * 1024 * 1024));
+      const ws124_5Xml = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/>${wsPad124_5Mb}</worksheet>`;
+      const relExpand6 = Array.from(
+        { length: 6 },
+        (_, i) =>
+          `<Relationship Id="rIdBig${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${quotesSeg}' TargetMode="External"/>`
+      ).join("");
       const expandAggBuf = makeStoredZip([
         {
           name: "[Content_Types].xml",
@@ -2802,7 +2883,7 @@ try {
         { name: "xl/worksheets/sheet2.xml", data: ws124_5Xml, deflate: true },
         {
           name: "xl/worksheets/_rels/sheet1.xml.rels",
-          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="/xl/drawings/drawing1.xml"/><Relationship Id="rIdBig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${aggQuotesPayload}' TargetMode="External"/></Relationships>`,
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="/xl/drawings/drawing1.xml"/>${relExpand6}</Relationships>`,
           deflate: true,
         },
       ]);
@@ -2814,6 +2895,771 @@ try {
       assert.ok(
         /重打包后的表格压缩包总解压体积超过安全上限/.test(JSON.stringify(rAggExpand.result)),
         `Expected aggregate post-rewrite diagnostic, got: ${JSON.stringify(rAggExpand.result)}`
+      );
+
+      // 16. OpenXML SDK / officecli prefixed SpreadsheetML (<x:workbook>, <x:worksheet>, <x:styleSheet>, <x:sst>),
+      //     ISO-Strict OOXML + non-r rels prefix (ns1:id), prefixed OPC metadata (<rel:Relationships>, <ct:Types>),
+      //     and streaming post-normalization per-part & aggregate byte caps!
+      const bomBuf = Buffer.from([0xef, 0xbb, 0xbf]);
+      const officeCliPrefixedBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: Buffer.concat([
+            bomBuf,
+            Buffer.from(
+              `<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+              "utf8"
+            ),
+          ]),
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: Buffer.concat([
+            bomBuf,
+            Buffer.from(
+              `<?xml version="1.0" encoding="utf-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/xl/workbook.xml" Id="Rd09cb23629184089" /></Relationships>`,
+              "utf8"
+            ),
+          ]),
+          deflate: false,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version='1.0' encoding='UTF-8'?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="Internal validation" sheetId="1" r:id="R76e395a917cf42cc"/></x:sheets></x:workbook>`,
+          deflate: true,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: Buffer.concat([
+            bomBuf,
+            Buffer.from(
+              `<?xml version="1.0" encoding="utf-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="/xl/styles.xml" Id="Rstyles"/><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="/xl/sharedStrings.xml" Id="Rsst"/><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml" Id="R76e395a917cf42cc"/></Relationships>`,
+              "utf8"
+            ),
+          ]),
+          deflate: true,
+        },
+        {
+          name: "xl/styles.xml",
+          data: `<?xml version='1.0' encoding='UTF-8'?><x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:fonts count="1"><x:font><x:sz val="11"/><x:name val="Calibri"/></x:font></x:fonts><x:fills count="1"><x:fill><x:patternFill patternType="none"/></x:fill></x:fills><x:borders count="1"><x:border/></x:borders><x:cellXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></x:cellXfs></x:styleSheet>`,
+          deflate: true,
+        },
+        {
+          name: "xl/sharedStrings.xml",
+          data: `<?xml version="1.0" encoding="utf-8"?><x:sst xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><x:si><x:t>Metric</x:t></x:si><x:si><x:t xml:space="preserve">  SpacedGene  </x:t></x:si></x:sst>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version='1.0' encoding='UTF-8'?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="1"><x:c r="A1" t="s"><x:v>0</x:v></x:c><x:c r="B1" t="inlineStr"><x:is><x:t>Score</x:t></x:is></x:c></x:row><x:row r="2"><x:c r="A2" t="s"><x:v>1</x:v></x:c><x:c r="B2"><x:v>99</x:v></x:c></x:row><x:row r="3"><x:c r="A3" t="inlineStr"><x:is><x:t>Sum</x:t></x:is></x:c><x:c r="B3"><x:f>SUM(B2:B2)</x:f><x:v>99</x:v></x:c></x:row><x:row r="4"><x:c r="A4" t="inlineStr"><x:is><x:t>PrefixedMerge</x:t></x:is></x:c></x:row></x:sheetData><x:mergeCells count="1"><x:mergeCell ref="A4:B4"/></x:mergeCells></x:worksheet>`,
+          deflate: true,
+        },
+      ]);
+      const rOfficeCli = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "OfficeCliPrefixed.xlsx", base64: officeCliPrefixedBuf.toString("base64"), hasHeader: true },
+      });
+      assert.notEqual(rOfficeCli.result.isError, true, `officecli prefixed workbook MUST render, got: ${JSON.stringify(rOfficeCli.result)}`);
+      const scOc = rOfficeCli.result.structuredContent;
+      assert.deepEqual(scOc.sheetNames, ["Internal validation"]);
+      assert.equal(scOc.rows[0].cells[0].w, "  SpacedGene  ", "Must preserve xml:space='preserve' inside prefixed <x:sst>");
+      assert.equal(scOc.rows[1].cells[1].f, "=SUM(B2:B2)");
+      assert.equal(scOc.rows[1].cells[1].w, "99");
+      assert.deepEqual(scOc.merges, [{ s: { r: 2, c: 0 }, e: { r: 2, c: 1 } }]);
+
+      // 16b. FULL ISO-Strict OOXML (both XML namespaces AND Strict relationship Type URIs!) + non-r rels prefix (ns1:id)
+      //      + prefixed OPC metadata (<rel:Relationships>, <ct:Types>) + foreign unprefixed & custom-NS children
+      //      + attribute tab/LF/CR & text CR round-trip preservation!
+      const strictPrefixedBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><ct:Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types"><ct:Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><ct:Default Extension="xml" ContentType="application/xml"/><ct:Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><ct:Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></ct:Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><rel:Relationships xmlns:rel="http://schemas.openxmlformats.org/package/2006/relationships"><rel:Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="xl/workbook.xml"/></rel:Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><ss:workbook xmlns:ss="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:ns1="http://purl.oclc.org/ooxml/officeDocument/relationships"><ss:sheets><ss:sheet name="Strict&#x9;Sheet" sheetId="1" ns1:id="rId1"/></ss:sheets></ss:workbook>`,
+          deflate: true,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><rel:Relationships xmlns:rel="http://schemas.openxmlformats.org/package/2006/relationships"><rel:Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="worksheets/sheet1.xml"/></rel:Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><ss:worksheet xmlns:ss="http://purl.oclc.org/ooxml/spreadsheetml/main"><ss:sheetData><ss:row r="1"><ss:c r="A1" t="inlineStr"><ss:is><ss:t xml:space="preserve">Line1&#xD;&#xA;Line2&#xD;End</ss:t></ss:is></ss:c></ss:row></ss:sheetData><ss:extLst><ss:ext uri="{0000}&#xA;&#xD;&#x9;"><plainForeign/><customExt xmlns="http://example.org/ext"><ss:ignoredNested/><innerCustom/></customExt></ss:ext></ss:extLst></ss:worksheet>`,
+          deflate: true,
+        },
+      ]);
+      const rStrict = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "StrictPrefixed.xlsx", base64: strictPrefixedBuf.toString("base64"), hasHeader: false },
+      });
+      assert.notEqual(rStrict.result.isError, true, `Full ISO-Strict prefixed workbook MUST render, got: ${JSON.stringify(rStrict.result)}`);
+      assert.deepEqual(rStrict.result.structuredContent.sheetNames, ["Strict\tSheet"], "Must preserve &#x9; tab in attribute round-trip!");
+      assert.equal(
+        rStrict.result.structuredContent.rows[0].cells[0].w,
+        "Line1\r\nLine2\rEnd",
+        "Must preserve &#xD; CR in text round-trip without turning CR into LF!"
+      );
+
+      // 16b-2. Explicit fail-closed on foreign xmlns:r prefix conflict when canonicalizing rels alias (ns1:id)
+      const rConflictBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://example.org/foreign-r" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><x:sheets><x:sheet name="Conflict" sheetId="1" rel:id="rId1"/></x:sheets></x:workbook>`,
+          deflate: true,
+        },
+      ]);
+      const rConflictRes = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "ForeignRConflict.xlsx", base64: rConflictBuf.toString("base64") },
+      });
+      assert.equal(rConflictRes.result.isError, true, "Foreign xmlns:r conflict MUST fail closed explicitly");
+      assert.ok(/命名空间前缀 r 冲突/.test(JSON.stringify(rConflictRes.result)), `Got: ${JSON.stringify(rConflictRes.result)}`);
+
+      // 16b-3. Exact raw UTF-8 byte token boundaries (limit-1=1,048,575, limit=1,048,576, limit+1=1,048,577) with
+      //        DETERMINISTIC 64 KiB (Pass 3) & 16 KiB (Pass 4) closing-delimiter splits via STORE (method=0) on shipped
+      //        MCP bundle for ALL 4 token classes: open-tag (`/`|`<`), PI (`?`|`>`), text (`lastByte`|`<`), CDATA (`]`|`]>`)
+      //        (with trailing literal `]` before `]]>`), PLUS unprefixed & prefixed xsi:type QName rebinding checks!
+      const TOKEN_LIMIT = 1024 * 1024;
+      const makeExactUtf8Multibyte = (targetBytes, suffix = "") => {
+        const sufBytes = Buffer.byteLength(suffix, "utf8");
+        const rem = targetBytes - sufBytes;
+        assert.ok(rem >= 0);
+        const cjk = Math.floor(rem / 3);
+        const pad = rem - cjk * 3;
+        const s = "中".repeat(cjk) + "a".repeat(pad) + suffix;
+        assert.equal(Buffer.byteLength(s, "utf8"), targetBytes);
+        return s;
+      };
+      const padCommentForSplit = (xmlHead, afterCommentBeforeDelimLen, wantMod64k) => {
+        const baseLen = Buffer.byteLength(xmlHead, "utf8") + 7 + afterCommentBeforeDelimLen; // 7 = "<!---->"
+        const padLen = ((wantMod64k - (baseLen % 65536)) + 65536) % 65536;
+        return `${xmlHead}<!--${"p".repeat(padLen)}-->`;
+      };
+      const buildTokenBoundaryZip = (kind, targetBytes) => {
+        const xmlHead = `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`;
+        let wsXml;
+        let delimOff;
+        if (kind === "open-tag") {
+          const overhead = Buffer.byteLength(`<x:ext uri=""/>`, "utf8");
+          const payload = makeExactUtf8Multibyte(targetBytes - overhead);
+          const tok = `<x:ext uri="${payload}"/>`;
+          assert.equal(Buffer.byteLength(tok, "utf8"), targetBytes);
+          const mid = `<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>OK_${kind}_${targetBytes}</x:t></x:is></x:c></x:row></x:sheetData><x:extLst>`;
+          const pre = padCommentForSplit(xmlHead, Buffer.byteLength(mid, "utf8") + targetBytes - 2, 65535);
+          wsXml = `${pre}${mid}${tok}</x:extLst></x:worksheet>`;
+          delimOff = Buffer.byteLength(pre + mid, "utf8") + targetBytes - 2;
+          const wsBuf = Buffer.from(wsXml, "utf8");
+          assert.equal(wsBuf[delimOff], 0x2f, "MCP open-tag '/' byte mismatch");
+          assert.equal(wsBuf[delimOff + 1], 0x3e, "MCP open-tag '>' byte mismatch");
+          assert.equal(delimOff % 65536, 65535, "MCP open-tag '/>' MUST straddle 64 KiB boundary");
+          assert.equal(delimOff % 16384, 16383, "MCP open-tag '/>' MUST straddle 16 KiB boundary");
+        } else if (kind === "pi") {
+          const overhead = Buffer.byteLength(`<?rp ?>`, "utf8");
+          const payload = makeExactUtf8Multibyte(targetBytes - overhead);
+          const tok = `<?rp ${payload}?>`;
+          assert.equal(Buffer.byteLength(tok, "utf8"), targetBytes);
+          const pre = padCommentForSplit(xmlHead, targetBytes - 2, 65535);
+          wsXml = `${pre}${tok}<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>OK_${kind}_${targetBytes}</x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>`;
+          delimOff = Buffer.byteLength(pre, "utf8") + targetBytes - 2;
+          const wsBuf = Buffer.from(wsXml, "utf8");
+          assert.equal(wsBuf[delimOff], 0x3f, "MCP PI '?' byte mismatch");
+          assert.equal(wsBuf[delimOff + 1], 0x3e, "MCP PI '>' byte mismatch");
+          assert.equal(delimOff % 65536, 65535, "MCP PI '?>' MUST straddle 64 KiB boundary");
+          assert.equal(delimOff % 16384, 16383, "MCP PI '?>' MUST straddle 16 KiB boundary");
+        } else if (kind === "text") {
+          const payload = makeExactUtf8Multibyte(targetBytes);
+          const mid = `<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>`;
+          const pre = padCommentForSplit(xmlHead, Buffer.byteLength(mid, "utf8") + targetBytes, 0);
+          wsXml = `${pre}${mid}${payload}</x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>`;
+          delimOff = Buffer.byteLength(pre + mid, "utf8") + targetBytes;
+          const wsBuf = Buffer.from(wsXml, "utf8");
+          assert.equal(wsBuf[delimOff], 0x3c, "MCP text closing '<' byte mismatch");
+          assert.equal(delimOff % 65536, 0, "MCP text->'<' transition MUST straddle 64 KiB boundary");
+          assert.equal(delimOff % 16384, 0, "MCP text->'<' transition MUST straddle 16 KiB boundary");
+        } else if (kind === "cdata") {
+          // CDATA payload ends with literal `]` right before closing `]]>` AND closing `]]>` straddles BOTH 64 KiB & 16 KiB!
+          const payload = makeExactUtf8Multibyte(targetBytes, "]");
+          const mid = `<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t><![CDATA[`;
+          const pre = padCommentForSplit(xmlHead, Buffer.byteLength(mid, "utf8") + targetBytes, 65535);
+          wsXml = `${pre}${mid}${payload}]]></x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>`;
+          delimOff = Buffer.byteLength(pre + mid, "utf8") + targetBytes;
+          const wsBuf = Buffer.from(wsXml, "utf8");
+          assert.equal(wsBuf[delimOff - 1], 0x5d, "MCP CDATA trailing literal ']' byte mismatch");
+          assert.equal(wsBuf[delimOff], 0x5d, "MCP CDATA closing ']' #1 byte mismatch");
+          assert.equal(wsBuf[delimOff + 1], 0x5d, "MCP CDATA closing ']' #2 byte mismatch");
+          assert.equal(wsBuf[delimOff + 2], 0x3e, "MCP CDATA closing '>' byte mismatch");
+          assert.equal(delimOff % 65536, 65535, "MCP CDATA ']]>' MUST straddle 64 KiB boundary");
+          assert.equal(delimOff % 16384, 16383, "MCP CDATA ']]>' MUST straddle 16 KiB boundary");
+        } else {
+          // Comment payload contains an internal single `-` (valid XML 1.0) AND closing `-->` straddles BOTH 64 KiB & 16 KiB!
+          const payload = makeExactUtf8Multibyte(targetBytes, "-x");
+          const mid = `<!--`;
+          const pre = padCommentForSplit(xmlHead, Buffer.byteLength(mid, "utf8") + targetBytes, 65535);
+          wsXml = `${pre}${mid}${payload}--><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>OK_${kind}_${targetBytes}</x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>`;
+          delimOff = Buffer.byteLength(pre + mid, "utf8") + targetBytes;
+          const wsBuf = Buffer.from(wsXml, "utf8");
+          assert.equal(wsBuf[delimOff - 2], 0x2d, "MCP comment internal '-' byte mismatch");
+          assert.equal(wsBuf[delimOff], 0x2d, "MCP comment closing '-' #1 byte mismatch");
+          assert.equal(wsBuf[delimOff + 1], 0x2d, "MCP comment closing '-' #2 byte mismatch");
+          assert.equal(wsBuf[delimOff + 2], 0x3e, "MCP comment closing '>' byte mismatch");
+          assert.equal(delimOff % 65536, 65535, "MCP comment '-->' MUST straddle 64 KiB boundary");
+          assert.equal(delimOff % 16384, 16383, "MCP comment '-->' MUST straddle 16 KiB boundary");
+        }
+        return makeStoredZip([
+          {
+            name: "[Content_Types].xml",
+            data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+            deflate: false,
+          },
+          {
+            name: "_rels/.rels",
+            data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+            deflate: false,
+          },
+          {
+            name: "xl/workbook.xml",
+            data: `<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="TokBound" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`,
+            deflate: false,
+          },
+          {
+            name: "xl/_rels/workbook.xml.rels",
+            data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+            deflate: false,
+          },
+          { name: "xl/worksheets/sheet1.xml", data: wsXml, deflate: false },
+        ]);
+      };
+
+      let mcpTokCount = 0;
+      for (const [kind, errRe] of [
+        ["open-tag", /单个标签或属性超过安全大小限制/],
+        ["pi", /单个标签或属性超过安全大小限制/],
+        ["text", /单个文本或 CDATA 节点超过安全大小限制/],
+        ["cdata", /单个文本或 CDATA 节点超过安全大小限制/],
+        ["comment", /单个注释节点超过安全大小限制/],
+      ]) {
+        for (const [label, targetBytes, shouldPass] of [
+          ["limit-1", TOKEN_LIMIT - 1, true],
+          ["limit", TOKEN_LIMIT, true],
+          ["limit+1", TOKEN_LIMIT + 1, false],
+        ]) {
+          const zBuf = buildTokenBoundaryZip(kind, targetBytes);
+          const res = await mcp.rpc("tools/call", {
+            name: "app_render_excel_bytes",
+            arguments: { filename: `Tok_${kind}_${label}.xlsx`, base64: zBuf.toString("base64"), hasHeader: false },
+          });
+          if (shouldPass) {
+            assert.notEqual(
+              res.result.isError,
+              true,
+              `MCP ${kind} at ${label} (${targetBytes} UTF-8 bytes) MUST succeed, got: ${JSON.stringify(res.result)}`
+            );
+            const cellText = res.result.structuredContent.rows[0].cells[0].w;
+            if (kind === "text" || kind === "cdata") {
+              assert.equal(Buffer.byteLength(cellText, "utf8"), targetBytes, `MCP ${kind} ${label} byte length mismatch`);
+              if (kind === "cdata") assert.ok(cellText.endsWith("]"), `MCP cdata ${label} trailing ']' lost`);
+            } else {
+              assert.equal(cellText, `OK_${kind}_${targetBytes}`);
+            }
+          } else {
+            assert.equal(res.result.isError, true, `MCP ${kind} at ${label} (${targetBytes} UTF-8 bytes) MUST reject`);
+            const errTxt = res.result.structuredContent?.error || res.result.content?.[0]?.text || "";
+            assert.ok(errRe.test(errTxt), `MCP ${kind} ${label} error mismatch: ${errTxt}`);
+          }
+          mcpTokCount++;
+        }
+      }
+      assert.equal(mcpTokCount, 15);
+      console.log(
+        "    [MCP-TOKEN-BOUNDARIES] 15/15 exact UTF-8 STORE cases passed with asserted 64 KiB & 16 KiB closing-delimiter splits (open-tag, PI, text, CDATA w/ trailing ']', comment w/ internal '-' at 1048575/1048576/1048577)!"
+      );
+
+      // Unprefixed AND prefixed xsi:type QName conflict checks (both MUST fail closed); valid prefixed & unchanged-NS xsi:type MUST succeed!
+      const xsiRebindBadBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><x:sheetData/><x:extLst><x:ext xsi:type="UnprefixedType"/></x:extLst></x:worksheet>`,
+          deflate: true,
+        },
+      ]);
+      const rXsiBad = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "UnprefixedXsiTypeRebind.xlsx", base64: xsiRebindBadBuf.toString("base64") },
+      });
+      assert.equal(rXsiBad.result.isError, true, "Unprefixed xsi:type under rebound default NS MUST fail closed");
+      const xsiBadErr = rXsiBad.result.structuredContent?.error || rXsiBad.result.content?.[0]?.text || "";
+      assert.ok(/QName 属性（xsi:type="UnprefixedType"）/.test(xsiBadErr), `Got: ${xsiBadErr}`);
+
+      const xsiPrefixedBadBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><x:sheetData/><x:extLst><x:ext rel:id="rId1" xsi:type="r:NewlyBoundRType"/></x:extLst></x:worksheet>`,
+          deflate: true,
+        },
+      ]);
+      const rXsiPrefBad = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "PrefixedXsiTypeRebind.xlsx", base64: xsiPrefixedBadBuf.toString("base64") },
+      });
+      assert.equal(rXsiPrefBad.result.isError, true, "Prefixed xsi:type whose prefix binding changes MUST fail closed");
+      const xsiPrefBadErr = rXsiPrefBad.result.structuredContent?.error || rXsiPrefBad.result.content?.[0]?.text || "";
+      assert.ok(
+        /受命名空间前缀变更影响的 QName 属性（xsi:type="r:NewlyBoundRType"）/.test(xsiPrefBadErr),
+        `Got: ${xsiPrefBadErr}`
+      );
+
+      const xsiSafeBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="XsiSafe" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`,
+          deflate: true,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>XsiSafeOK</x:t></x:is></x:c></x:row></x:sheetData><x:extLst><x:ext xsi:type="x:PrefixedType"><custom xmlns="http://example.org/ext" xsi:type="LocalUnchangedNsType"/></x:ext></x:extLst></x:worksheet>`,
+          deflate: true,
+        },
+      ]);
+      const rXsiSafe = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "SafeXsiType.xlsx", base64: xsiSafeBuf.toString("base64"), hasHeader: false },
+      });
+      assert.notEqual(rXsiSafe.result.isError, true, `Prefixed & unchanged-NS xsi:type MUST succeed, got: ${JSON.stringify(rXsiSafe.result)}`);
+      assert.equal(rXsiSafe.result.structuredContent.rows[0].cells[0].w, "XsiSafeOK");
+
+      // 16b-3b. FRESH shipped mcp/dist/server.mjs process: reject 64 MiB XML comment bombs (BOTH prefixed & unprefixed)
+      //         fast (<1s) via the 1 MiB comment token guard BEFORE saxes accumulates parser.text, with mandatory valid OS
+      //         PeakWorkingSet64 samples (no prior workbook runs masking peak)!
+      const comment64Mb = "c".repeat(64 * 1024 * 1024);
+      const freshMcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: dataDir });
+      try {
+        await freshMcp.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "cmt64", version: "1" } });
+        const sampleFreshMcpOs = () => {
+          const out = spawnSync(
+            "powershell",
+            [
+              "-NoProfile",
+              "-Command",
+              `$p=Get-Process -Id ${freshMcp.proc.pid}; @{ ws=[math]::Round($p.WorkingSet64/1MB,1); peak=[math]::Round($p.PeakWorkingSet64/1MB,1) } | ConvertTo-Json -Compress`,
+            ],
+            { encoding: "utf8" }
+          );
+          assert.equal(out.status, 0, `Fresh MCP OS memory probe failed: ${out.stderr}`);
+          const parsed = JSON.parse(String(out.stdout || "").trim());
+          assert.ok(Number.isFinite(parsed.ws) && Number.isFinite(parsed.peak), `Invalid OS memory sample: ${out.stdout}`);
+          return parsed;
+        };
+        const mem0 = process.platform === "win32" ? sampleFreshMcpOs() : null;
+        for (const [label, wsXml] of [
+          [
+            "Prefixed64MBCommentBomb.xlsx",
+            `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><!--${comment64Mb}--><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>Unreachable</x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>`,
+          ],
+          [
+            "Unprefixed64MBCommentBomb.xlsx",
+            `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><!--${comment64Mb}--><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Unreachable</t></is></c></row></sheetData></worksheet>`,
+          ],
+        ]) {
+          const c64Buf = makeStoredZip([
+            {
+              name: "[Content_Types].xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+              deflate: true,
+            },
+            {
+              name: "_rels/.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+              deflate: true,
+            },
+            {
+              name: "xl/workbook.xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="C64" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+              deflate: true,
+            },
+            {
+              name: "xl/_rels/workbook.xml.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+              deflate: true,
+            },
+            { name: "xl/worksheets/sheet1.xml", data: wsXml, deflate: true },
+          ]);
+          const t0 = performance.now();
+          const rC64 = await freshMcp.rpc("tools/call", {
+            name: "app_render_excel_bytes",
+            arguments: { filename: label, base64: c64Buf.toString("base64"), hasHeader: false },
+          });
+          const elapsedMs = performance.now() - t0;
+          assert.equal(rC64.result.isError, true, `${label} MUST be rejected by 1 MiB comment guard`);
+          const errText = rC64.result.structuredContent?.error || rC64.result.content?.[0]?.text || "";
+          assert.ok(/单个注释节点超过安全大小限制/.test(errText), `${label} error mismatch: ${errText}`);
+          assert.ok(elapsedMs < 1000, `${label} rejection too slow: ${elapsedMs.toFixed(1)}ms`);
+          const memNow = process.platform === "win32" ? sampleFreshMcpOs() : null;
+          if (mem0 && memNow) {
+            assert.ok(memNow.peak < 200, `Fresh MCP peak too high on ${label}: ${memNow.peak} MB`);
+            assert.ok(memNow.peak - mem0.peak < 48, `Fresh MCP peak delta too high on ${label}: ${mem0.peak} -> ${memNow.peak} MB`);
+          }
+          console.log(
+            `    [MCP-FRESH-64MB-COMMENT-BOMB] ${label}: REJECTED in ${elapsedMs.toFixed(1)}ms (${errText})${memNow ? ` | freshMcpOsPeak=${mem0.peak}->${memNow.peak} MB (ws=${memNow.ws} MB, delta=${(memNow.peak - mem0.peak).toFixed(1)} MB)` : ""}`
+          );
+        }
+      } finally {
+        freshMcp.close();
+      }
+
+      // 16b-3c. Combined OUTPUT-token byte cap regressions directly on shipped mcp/dist/server.mjs:
+      //         Every input token is <= ~512 KiB (passes Pass 3 & input guard!), yet normalization merges adjacent
+      //         CDATA/text or expands `&quot;` into a single emitted token -> exact 1,048,576 B passes, 1,048,577 B rejects!
+      {
+        const halfA = makeExactUtf8Multibyte(524_288);
+        const halfBExact = makeExactUtf8Multibyte(524_288);
+        const halfBOver = makeExactUtf8Multibyte(524_289);
+        const mkCombinedZip = (wsInner) =>
+          makeStoredZip([
+            {
+              name: "[Content_Types].xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+              deflate: true,
+            },
+            {
+              name: "_rels/.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+              deflate: true,
+            },
+            {
+              name: "xl/workbook.xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="OutTok" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`,
+              deflate: true,
+            },
+            {
+              name: "xl/_rels/workbook.xml.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+              deflate: true,
+            },
+            {
+              name: "xl/worksheets/sheet1.xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${wsInner}</x:worksheet>`,
+              deflate: true,
+            },
+          ]);
+
+        // Adjacent CDATA coalesced to EXACT 1,048,576 UTF-8 bytes -> ACCEPTED
+        const rAdjExact = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: {
+            filename: "OutAdjCdataExact1MiB.xlsx",
+            base64: mkCombinedZip(`<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t><![CDATA[${halfA}]]><![CDATA[${halfBExact}]]></x:t></x:is></x:c></x:row></x:sheetData>`).toString("base64"),
+            hasHeader: false,
+          },
+        });
+        assert.notEqual(rAdjExact.result.isError, true, `Adjacent CDATA exact 1 MiB MUST pass: ${JSON.stringify(rAdjExact.result)}`);
+        assert.equal(Buffer.byteLength(rAdjExact.result.structuredContent.rows[0].cells[0].w, "utf8"), TOKEN_LIMIT);
+
+        // Adjacent CDATA coalesced to 1,048,577 UTF-8 bytes -> REJECTED by output byte guard BEFORE verifyParser/repack!
+        const rAdjOver = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: {
+            filename: "OutAdjCdataOver1MiB.xlsx",
+            base64: mkCombinedZip(`<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t><![CDATA[${halfA}]]><![CDATA[${halfBOver}]]></x:t></x:is></x:c></x:row></x:sheetData>`).toString("base64"),
+            hasHeader: false,
+          },
+        });
+        assert.equal(rAdjOver.result.isError, true, "Adjacent CDATA coalescing to 1 MiB + 1 B MUST reject");
+        assert.ok(/单个文本或 CDATA 节点超过安全大小限制/.test(rAdjOver.result.structuredContent?.error || ""));
+
+        // Text + stripped comment + text coalescing to 1,048,577 UTF-8 bytes -> REJECTED!
+        const rTxtCmtOver = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: {
+            filename: "OutTextCommentMergeOver1MiB.xlsx",
+            base64: mkCombinedZip(`<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>${halfA}<!--cut-->${halfBOver}</x:t></x:is></x:c></x:row></x:sheetData>`).toString("base64"),
+            hasHeader: false,
+          },
+        });
+        assert.equal(rTxtCmtOver.result.isError, true, "Text+comment+text coalescing to 1 MiB + 1 B MUST reject");
+        assert.ok(/单个文本或 CDATA 节点超过安全大小限制/.test(rTxtCmtOver.result.structuredContent?.error || ""));
+
+        // Single-quoted `"` attribute (<200 KB input) expanding via `&quot;` to >1 MiB emitted open-tag -> REJECTED!
+        const rQuoteTagOver = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: {
+            filename: "OutQuoteExpandTagOver1MiB.xlsx",
+            base64: mkCombinedZip(`<x:sheetData/><x:extLst><x:ext uri='${'"'.repeat(180_000)}'/></x:extLst>`).toString("base64"),
+            hasHeader: false,
+          },
+        });
+        assert.equal(rQuoteTagOver.result.isError, true, "Attribute quote expansion >1 MiB emitted tag MUST reject");
+        assert.ok(/单个标签或属性超过安全大小限制/.test(rQuoteTagOver.result.structuredContent?.error || ""));
+
+        console.log(
+          "    [MCP-COMBINED-OUT-TOKEN] 4/4 output-token guard cases passed (adjacent CDATA 1048576 PASS, adjacent CDATA 1048577 REJECT, text+comment+text 1048577 REJECT, &quot; tag expansion >1 MiB REJECT)!"
+        );
+
+        // OPC-specific deferred output-token guard regression:
+        // 1st <Relationship> is External with 180K single-quoted `"` (~180 KB input < 1 MiB, expands to ~1.08 MB > 1 MiB on rewrite)
+        // while `changed` is still false!
+        //   - Case A (no later change): unchanged OPC XML returns verbatim -> PASSES!
+        //   - Case B (2nd <Relationship> drops drawing -> markChanged() runs): deferred outTokenErr MUST throw!
+        const opcExpQuotes = '"'.repeat(180_000);
+        const mkOpcDeferredZip = (includeDroppedRel) =>
+          makeStoredZip([
+            {
+              name: "[Content_Types].xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+              deflate: true,
+            },
+            {
+              name: "_rels/.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+              deflate: true,
+            },
+            {
+              name: "xl/workbook.xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="OpcDef" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+              deflate: true,
+            },
+            {
+              name: "xl/_rels/workbook.xml.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+              deflate: true,
+            },
+            {
+              name: "xl/worksheets/sheet1.xml",
+              data: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>OpcDeferredOK</t></is></c></row></sheetData></worksheet>`,
+              deflate: true,
+            },
+            {
+              name: "xl/worksheets/_rels/sheet1.xml.rels",
+              data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdExp" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target='https://example.org/?q=${opcExpQuotes}' TargetMode="External"/>${includeDroppedRel ? '<Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>' : ""}</Relationships>`,
+              deflate: true,
+            },
+          ]);
+        const rOpcUnchanged = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: { filename: "OpcDeferredUnchanged.xlsx", base64: mkOpcDeferredZip(false).toString("base64"), hasHeader: false },
+        });
+        assert.notEqual(rOpcUnchanged.result.isError, true, `Unchanged OPC XML MUST pass verbatim: ${JSON.stringify(rOpcUnchanged.result)}`);
+        assert.equal(rOpcUnchanged.result.structuredContent.rows[0].cells[0].w, "OpcDeferredOK");
+
+        const rOpcMarkChanged = await mcp.rpc("tools/call", {
+          name: "app_render_excel_bytes",
+          arguments: { filename: "OpcDeferredMarkChanged.xlsx", base64: mkOpcDeferredZip(true).toString("base64"), hasHeader: false },
+        });
+        assert.equal(rOpcMarkChanged.result.isError, true, "OPC markChanged() MUST surface deferred output-token limit error!");
+        assert.ok(/单个标签或属性超过安全大小限制/.test(rOpcMarkChanged.result.structuredContent?.error || ""));
+        console.log(
+          "    [MCP-OPC-DEFERRED-OUT-TOKEN] 2/2 OPC deferred output-token cases passed (unchanged verbatim PASS, later markChanged() surfaced deferred >1 MiB tag REJECT)!"
+        );
+
+        // Fresh-process 64 MiB internal-subset DTD bomb (128 x 512 KiB <!ENTITY> declarations + split <!DOCTYPE across 64 KiB boundary):
+        // MUST be rejected BEFORE saxes buffers the DTD, with tiny fresh-process OS peak!
+        const dtdEnt512k = `<!ENTITY e "${"x".repeat(512 * 1024 - 16)}">`;
+        const dtd64MbSubset = dtdEnt512k.repeat(128); // ~64 MiB internal DTD subset!
+        const dtdXmlHead = `<?xml version="1.0" encoding="UTF-8"?>`;
+        const dtdPadLen = ((65535 - ((Buffer.byteLength(dtdXmlHead, "utf8") + 7) % 65536)) + 65536) % 65536;
+        const dtdSplitXml = `${dtdXmlHead}<!--${"p".repeat(dtdPadLen)}--><!DOCTYPE worksheet [${dtd64MbSubset}]><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>`;
+        const dtdOff = Buffer.byteLength(`${dtdXmlHead}<!--${"p".repeat(dtdPadLen)}-->`, "utf8");
+        assert.equal(dtdOff % 65536, 65535, "MCP DTD '<!DOCTYPE' MUST straddle 64 KiB boundary ('<' at 65535, '!D' at 0..1)");
+        const dtd64Buf = makeStoredZip([
+          { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`, deflate: true },
+          { name: "_rels/.rels", data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`, deflate: true },
+          { name: "xl/worksheets/sheet1.xml", data: dtdSplitXml, deflate: true },
+        ]);
+        const freshDtdMcp = startMcpClient({ RICH_PREVIEW_DATA_DIR: dataDir });
+        try {
+          await freshDtdMcp.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "dtd64", version: "1" } });
+          const sampleDtdMcpOs = () => {
+            const out = spawnSync(
+              "powershell",
+              [
+                "-NoProfile",
+                "-Command",
+                `$p=Get-Process -Id ${freshDtdMcp.proc.pid}; @{ ws=[math]::Round($p.WorkingSet64/1MB,1); peak=[math]::Round($p.PeakWorkingSet64/1MB,1) } | ConvertTo-Json -Compress`,
+              ],
+              { encoding: "utf8" }
+            );
+            assert.equal(out.status, 0);
+            const parsed = JSON.parse(String(out.stdout || "").trim());
+            assert.ok(Number.isFinite(parsed.ws) && Number.isFinite(parsed.peak));
+            return parsed;
+          };
+          const dMem0 = process.platform === "win32" ? sampleDtdMcpOs() : null;
+          const tD0 = performance.now();
+          const rDtd64 = await freshDtdMcp.rpc("tools/call", {
+            name: "app_render_excel_bytes",
+            arguments: { filename: "Split64MBDtdBomb.xlsx", base64: dtd64Buf.toString("base64") },
+          });
+          const dtD = performance.now() - tD0;
+          assert.equal(rDtd64.result.isError, true, "64 MiB internal-subset DTD bomb MUST be rejected early before saxes");
+          const dtdErr = rDtd64.result.structuredContent?.error || rDtd64.result.content?.[0]?.text || "";
+          assert.ok(/被禁止的 DTD\/ENTITY 声明/.test(dtdErr), `DTD bomb error mismatch: ${dtdErr}`);
+          assert.ok(dtD < 1000, `64 MiB DTD bomb rejection too slow: ${dtD.toFixed(1)}ms`);
+          const dMem1 = process.platform === "win32" ? sampleDtdMcpOs() : null;
+          if (dMem0 && dMem1) {
+            assert.ok(dMem1.peak < 200, `Fresh MCP DTD peak too high: ${dMem1.peak} MB`);
+            assert.ok(dMem1.peak - dMem0.peak < 48, `Fresh MCP DTD peak delta too high: ${dMem0.peak} -> ${dMem1.peak} MB`);
+          }
+          console.log(
+            `    [MCP-FRESH-64MB-DTD-BOMB] Split64MBDtdBomb.xlsx: REJECTED pre-parser in ${dtD.toFixed(1)}ms (${dtdErr})${dMem1 ? ` | freshMcpOsPeak=${dMem0.peak}->${dMem1.peak} MB (ws=${dMem1.ws} MB, delta=${(dMem1.peak - dMem0.peak).toFixed(1)} MB)` : ""}`
+          );
+        } finally {
+          freshDtdMcp.close();
+        }
+      }
+
+      // 16b-4. Large STORE (method=0) prefixed worksheet rewrite (8 MiB uncompressed) exercises async STORE backpressure cleanly
+      const storeRows = [];
+      for (let r = 1; r <= 500; r++) {
+        storeRows.push(`<x:row r="${r}"><x:c r="A${r}" t="inlineStr"><x:is><x:t>StoreRow_${r}_${"S".repeat(16_000)}</x:t></x:is></x:c></x:row>`);
+      }
+      const bigStorePrefixedBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+          deflate: false,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: false,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="BigStore" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`,
+          deflate: false,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+          deflate: false,
+        },
+        {
+          name: "xl/worksheets/sheet1.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData>${storeRows.join("")}</x:sheetData></x:worksheet>`,
+          deflate: false,
+        },
+      ]);
+      const rBigStore = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "BigStorePrefixed.xlsx", base64: bigStorePrefixedBuf.toString("base64"), hasHeader: false },
+      });
+      assert.notEqual(rBigStore.result.isError, true, `Large STORE prefixed workbook MUST render cleanly, got: ${JSON.stringify(rBigStore.result)}`);
+      assert.deepEqual(rBigStore.result.structuredContent.sheetNames, ["BigStore"]);
+      assert.equal(rBigStore.result.structuredContent.totalRows, 500);
+      assert.ok(rBigStore.result.structuredContent.rows[0].cells[0].w.startsWith("StoreRow_1_"));
+
+      // 16c. Prefixed xl/workbook.xml post-normalization 4 MiB per-part cap rejection (10 tags x ~540 KB < 1 MiB each!)
+      const prefSheets10 = Array.from({ length: 10 }, (_, i) => `<x:sheet name='S${i}_${quotesSeg}' sheetId="${i + 1}"/>`).join("");
+      const prefMetaExpandBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets>${prefSheets10}</x:sheets></x:workbook>`,
+          deflate: true,
+        },
+      ]);
+      const rPrefMetaExpand = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "PrefixedWbOver4MB.xlsx", base64: prefMetaExpandBuf.toString("base64") },
+      });
+      assert.equal(rPrefMetaExpand.result.isError, true, "Prefixed xl/workbook.xml expanding past 4 MiB MUST be rejected");
+      assert.ok(/重写后的表格元数据 XML 超过安全大小限制/.test(JSON.stringify(rPrefMetaExpand.result)), `Got: ${JSON.stringify(rPrefMetaExpand.result)}`);
+
+      // 16d. Prefixed worksheet post-normalization aggregate >250 MiB cap rejection
+      // (sheet1=124.5 MiB untouched + sheet2=124.5 MiB prefixed using 140 x 910 KiB text nodes (<1 MiB token cap)
+      //  plus 6 x 90K single-quoted `"` attrs (<1 MiB each!) expanding to ~3.24 MiB -> ~252.2 MiB > 250 MiB!)
+      const chunk910Kb = " ".repeat(910 * 1024);
+      const prefRows124Mb = [];
+      for (let r = 1; r <= 140; r++) {
+        prefRows124Mb.push(`<x:row r="${r}"><x:c r="A${r}" t="inlineStr"><x:is><x:t>${chunk910Kb}</x:t></x:is></x:c></x:row>`);
+      }
+      const prefExts6 = Array.from({ length: 6 }, () => `<x:ext uri='${quotesSeg}'/>`).join("");
+      const prefWsExpandXml = `<?xml version="1.0" encoding="UTF-8"?><x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData>${prefRows124Mb.join("")}</x:sheetData><x:extLst>${prefExts6}</x:extLst></x:worksheet>`;
+      const prefAggExpandBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+          deflate: true,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          deflate: true,
+        },
+        { name: "xl/worksheets/sheet1.xml", data: ws124_5Xml, deflate: true },
+        { name: "xl/worksheets/sheet2.xml", data: prefWsExpandXml, deflate: true },
+      ]);
+      const rPrefAggExpand = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "PrefixedWsAggOver250MB.xlsx", base64: prefAggExpandBuf.toString("base64") },
+      });
+      assert.equal(rPrefAggExpand.result.isError, true, "Prefixed worksheet expanding aggregate past 250 MiB MUST be rejected");
+      assert.ok(
+        /重打包后的表格压缩包总解压体积超过安全上限/.test(JSON.stringify(rPrefAggExpand.result)),
+        `Got: ${JSON.stringify(rPrefAggExpand.result)}`
       );
     });
 
