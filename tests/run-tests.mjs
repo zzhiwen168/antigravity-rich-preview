@@ -1189,6 +1189,60 @@ try {
     assert.ok(rendered.blockedAssets >= 2);
   });
 
+  await test("HTML horizontal overflow guards, sticky bottom dock, flex-start sizing & presentation protection work across MCP App and Sidecar", () => {
+    const viewerCss = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.css"), "utf8");
+    const sidecarCss = fs.readFileSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "styles.css"), "utf8");
+    const viewerJs = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.mjs"), "utf8");
+    const sidecarAppJs = fs.readFileSync(path.join(REPO_ROOT, "sidecars", "file_preview", "ui", "app.js"), "utf8");
+
+    // 1. Scroll containers must NEVER use flexbox justify-content: center (which clips left edge on overflow)
+    assert.match(viewerCss, /\.rp-html-outer\s*\{[^}]*justify-content:\s*flex-start/, ".rp-html-outer must use justify-content: flex-start");
+    assert.doesNotMatch(viewerCss, /\.rp-html-outer\s*\{[^}]*justify-content:\s*center/, ".rp-html-outer must NOT use justify-content: center");
+    assert.match(viewerCss, /\.rp-html-sizer\s*\{/, ".rp-html-sizer wrapper missing from viewer.css");
+    assert.match(viewerCss, /\.rp-html-outer::-webkit-scrollbar/, ".rp-html-outer scrollbar styling missing");
+
+    assert.match(sidecarCss, /\.html-viewport-wrap\s*\{[^}]*justify-content:\s*flex-start/, ".html-viewport-wrap must use justify-content: flex-start");
+    assert.doesNotMatch(sidecarCss, /\.html-viewport-wrap\s*\{[^}]*justify-content:\s*center/, ".html-viewport-wrap must NOT use justify-content: center");
+    assert.match(sidecarCss, /\.html-iframe-sizer\s*\{/, ".html-iframe-sizer wrapper missing from styles.css");
+    assert.match(sidecarCss, /\.html-viewport-wrap::-webkit-scrollbar/, ".html-viewport-wrap scrollbar styling missing");
+
+    // 2. Both viewers provide Safe Static table-flow/scroll classification, separate guard <style>, Interactive sticky dock, and 1:1 desktop zoom
+    assert.ok(viewerJs.includes('data-rp-table-flow') && viewerJs.includes('data-rp-table-scroll'), "MCP App Safe Static must distinguish safe table-flow vs clipping-ancestor table-scroll");
+    assert.ok(viewerJs.includes('[data-rp-table-scroll="1"] { overflow: auto !important; }'), "MCP App Safe Static must enforce overflow: auto !important on bounded table-scroll wrappers to prevent vertical truncation on overflow:hidden cards");
+    assert.ok(viewerJs.includes('<style data-rp-overflow-guard="1">'), "MCP App Safe Static must isolate overflow guard in its own <style> block");
+    assert.ok(viewerJs.includes("__rp_hscroll_host__") && viewerJs.includes("rp-hscroll-host"), "MCP App interactive shim must inject custom-tag Shadow-DOM horizontal scroll dock");
+    assert.ok(viewerJs.includes('querySelectorAll("table,pre,pre > code")'), "MCP App scanScrollers must exclude bare inline <code> tags to prevent scan starvation");
+    assert.ok(viewerJs.includes("rpStaticZoom100") && viewerJs.includes("hudZoom100"), "MCP App must expose 1:1 scrollable desktop zoom in both Safe Static and Interactive modes");
+    assert.ok(sidecarAppJs.includes('data-rp-table-flow') && sidecarAppJs.includes('data-rp-table-scroll'), "Sidecar Safe Remote Static must distinguish safe table-flow vs clipping-ancestor table-scroll");
+    assert.ok(sidecarAppJs.includes('[data-rp-table-scroll="1"] { overflow: auto !important; }'), "Sidecar Safe Remote Static must enforce overflow: auto !important on bounded table-scroll wrappers");
+    assert.ok(sidecarAppJs.includes('<style data-rp-overflow-guard="1">'), "Sidecar Safe Remote Static must isolate overflow guard in its own <style> block");
+    assert.ok(sidecarAppJs.includes('data-hz="100"'), "Sidecar must expose 1:1 scrollable desktop zoom");
+
+    // 3. html-renderer shim & scriptless overflow guard respect presentation vs standard scrolling reports (incl. hyphenated classes, @media print & descendant CSS selectors)
+    const wideReport = `<!doctype html><html><head><style>html{height:100%;overflow-y:scroll}@media print{body{overflow:hidden}}.modal-open body{overflow:hidden}body{margin:0}.table-wrap{overflow-x:auto}</style></head><body><div class="slide-in scroll-reveal card-deck"><div class="table-wrap"><table><tr><td>Wide</td></tr></table></div></div></body></html>`;
+    const localInteractive = rewriteHtmlSrcdocHead(wideReport, { isRemote: false, allowScripts: true });
+    assert.ok(localInteractive.includes("__rp_hscroll_host__"), "Local interactive HTML must include sticky horizontal scrollbar dock");
+    assert.ok(localInteractive.includes('querySelectorAll("table,pre,pre > code")'), "Sidecar scanScrollers must exclude bare inline <code> tags");
+    assert.ok(!localInteractive.includes('data-rp-overflow-guard="1"'), "Interactive HTML relies on runtime dock rather than static overflow guard");
+
+    const localStatic = rewriteHtmlSrcdocHead(wideReport, { isRemote: false, allowScripts: false });
+    assert.ok(localStatic.includes('data-rp-overflow-guard="1"'), "Non-presentation HTML with hyphenated classes (slide-in/scroll-reveal/card-deck), @media print, and .modal-open body must receive overflow guard");
+    assert.ok(localStatic.includes(") { overflow: auto !important; }"), "Local scriptless overflow guard must enforce overflow: auto !important so overflow:hidden table cards never vertically truncate");
+    assert.ok(localStatic.indexOf('data-rp-overflow-guard="1"') > localStatic.indexOf("</style>"), "Local scriptless overflow guard must be emitted AFTER author styles");
+    assert.ok(!localStatic.includes('data-rp-shim="1"'), "Scriptless local HTML must not inject script shim");
+
+    const slideDeck = `<!doctype html><html><head><style>html,body{height:100vh;overflow:hidden}</style></head><body><div class="slide-stage"><div class="slide">1</div></div></body></html>`;
+    const deckStatic = rewriteHtmlSrcdocHead(slideDeck, { isRemote: false, allowScripts: false });
+    assert.ok(!deckStatic.includes('data-rp-overflow-guard="1"'), "Presentation slide decks must NOT receive overflow-x:auto override");
+
+    const splitOverflowDeck = `<!doctype html><html><head><style>html,body{height:100svh;overflow-x:hidden;overflow-y:hidden}</style></head><body><div>Deck</div></body></html>`;
+    assert.ok(!rewriteHtmlSrcdocHead(splitOverflowDeck, { isRemote: false, allowScripts: false }).includes('data-rp-overflow-guard="1"'), "100svh + overflow-y:hidden deck must be recognized as presentation");
+
+    const remoteStatic = rewriteHtmlSrcdocHead(wideReport, { isRemote: true, allowScripts: false });
+    assert.ok(!remoteStatic.includes('data-rp-shim="1"'), "Remote scriptless HTML must never inject scripts");
+    assert.ok(remoteStatic.includes("script-src 'none'"), "Remote scriptless HTML must enforce script-src 'none'");
+  });
+
   await test("cross-process sync and async file locks use OS-kernel crash-released mutexes with zero lost updates", async () => {
     const r1 = withSyncFileLock("unit_sync", () => 42);
     assert.equal(r1, 42);

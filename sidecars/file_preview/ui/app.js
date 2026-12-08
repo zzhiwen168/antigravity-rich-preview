@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.5" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.6" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -534,7 +534,7 @@ function syncSettingsUi() {
   els.btnSetLayoutSplit.classList.toggle("active", layout === "split");
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.5";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.6";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -645,6 +645,7 @@ function createTabSession(filePath, mode = "auto") {
     loadingEl,
     state: {
       htmlViewMode: "fill",
+      htmlZoom: "fit",
       // Remote SSH HTML defaults to scriptless zero-network sandbox (per-document 1-click opt-in JS toggle in toolbar)
       htmlAllowScripts: !isRemote,
       remoteJsOptInKey: null,
@@ -1267,7 +1268,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.5")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.6")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -1871,7 +1872,136 @@ function buildSafeRemoteStaticHtmlDoc(rawHtml) {
       a.setAttribute("title", "远程安全静态模式已禁用外链跳转");
     }
   });
+  const isFullViewportPresentationHtml = (html) => {
+    const sample = String(html || "").slice(0, 120000);
+    if (
+      /class\s*=\s*["'](?:[^"']*\s)?(?:slide|slides|deck|reveal|presentation|swiper-slide|slide-stage|slide-container)(?:\s[^"']*)?["']/i.test(sample) ||
+      /id\s*=\s*["']deck-stage["']/i.test(sample) ||
+      /<(?:script|link)\b[^>]*(?:reveal\.js|swiper)/i.test(sample) ||
+      /\bdata-guizang\b|\bguizang-ppt\b|class\s*=\s*["'](?:[^"']*\s)?speaker-notes(?:\s[^"']*)?["']/i.test(sample)
+    ) {
+      return true;
+    }
+    let hasVpH = false;
+    let hasOvH = false;
+    const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+    let sm;
+    while ((sm = styleRe.exec(sample)) !== null) {
+      const css = sm[1]
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/@media\s+print\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi, "");
+      const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+      let rm;
+      while ((rm = ruleRe.exec(css)) !== null) {
+        const sels = rm[1].split(",").map((s) => s.trim()).filter(Boolean);
+        if (!sels.length || !sels.every((s) => /^(?:html|body|:root)$/i.test(s))) continue;
+        const body = rm[2];
+        if (/(?:^|;)\s*height\s*:\s*100(?:%|vh|dvh|svh|lvh)\b/i.test(body)) hasVpH = true;
+        if (/(?:^|;)\s*(?:overflow|overflow-y)\s*:\s*(?:hidden|clip)\b/i.test(body)) hasOvH = true;
+      }
+    }
+    return hasVpH && hasOvH;
+  };
+  const collectCssTraits = (cssText) => {
+    const cleaned = String(cssText || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const clipping = new Set();
+    const heightBounded = new Set();
+    const multiCol = new Set();
+    const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+    let m;
+    while ((m = ruleRe.exec(cleaned)) !== null) {
+      const selList = m[1];
+      const body = m[2];
+      const isClip = /(?:^|;)\s*overflow(?:-[xy])?\s*:\s*(?:hidden|clip|auto|scroll)\b/i.test(body);
+      const isHBound = /(?:^|;)\s*(?:max-height|height)\s*:|(?:^|;)\s*overflow-y\s*:\s*(?:auto|scroll)\b/i.test(body);
+      const isMultiCol =
+        /(?:^|;)\s*display\s*:\s*(?:flex|inline-flex|grid|inline-grid)\b/i.test(body) &&
+        !/(?:^|;)\s*flex-direction\s*:\s*column(?:-reverse)?\b/i.test(body);
+      if (!isClip && !isHBound && !isMultiCol) continue;
+      for (const rawSel of selList.split(",")) {
+        const sel = rawSel.trim();
+        if (!sel) continue;
+        const parts = sel.split(/[\s>+~]+/).filter(Boolean);
+        const subj = parts[parts.length - 1] || "";
+        const tokens = [];
+        for (const cm of subj.matchAll(/\.([A-Za-z_-][A-Za-z0-9_-]*)/g)) tokens.push(`.${cm[1].toLowerCase()}`);
+        for (const im of subj.matchAll(/#([A-Za-z_-][A-Za-z0-9_-]*)/g)) tokens.push(`#${im[1].toLowerCase()}`);
+        if (tokens.length === 0) {
+          const tagM = subj.match(/^([A-Za-z][A-Za-z0-9-]*)/);
+          if (tagM && !/^(?:html|body|:root)$/i.test(tagM[1])) tokens.push(tagM[1].toLowerCase());
+        }
+        for (const t of tokens) {
+          if (isClip) clipping.add(t);
+          if (isHBound) heightBounded.add(t);
+          if (isMultiCol) multiCol.add(t);
+        }
+      }
+    }
+    return { clipping, heightBounded, multiCol };
+  };
+  const matchesTrait = (el, set) => {
+    if (!el || !set || set.size === 0) return false;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag && set.has(tag)) return true;
+    const id = (el.getAttribute?.("id") || "").trim().toLowerCase();
+    if (id && set.has(`#${id}`)) return true;
+    const cls = (el.getAttribute?.("class") || "").trim();
+    if (cls) {
+      for (const c of cls.split(/\s+/)) {
+        if (c && set.has(`.${c.toLowerCase()}`)) return true;
+      }
+    }
+    return false;
+  };
+  const isPresentation = isFullViewportPresentationHtml(rawHtml);
+  if (!isPresentation) {
+    const traits = collectCssTraits(combinedCss);
+    bodyEl.querySelectorAll("div").forEach((div) => {
+      const kids = Array.from(div.children);
+      if (!kids.some((ch) => ch.tagName === "TABLE")) return;
+      if (kids.length > 3 || kids.some((ch) => /^(?:SECTION|ARTICLE|MAIN|HEADER|FOOTER|NAV|H1|H2)$/.test(ch.tagName))) {
+        return;
+      }
+      const ownStyle = (div.getAttribute("style") || "").toLowerCase();
+      const isHeightBounded =
+        /(?:^|;)\s*(?:max-height|height)\s*:/i.test(ownStyle) ||
+        /(?:^|;)\s*overflow-y\s*:\s*(?:auto|scroll)\b/i.test(ownStyle) ||
+        matchesTrait(div, traits.heightBounded);
+      if (isHeightBounded) return;
+      let hasUnsafeAncestor = false;
+      let anc = div.parentElement;
+      while (anc && anc !== bodyEl && anc.tagName !== "BODY" && anc.tagName !== "HTML") {
+        const ast = (anc.getAttribute("style") || "").toLowerCase();
+        if (
+          /(?:^|;)\s*overflow(?:-[xy])?\s*:\s*(?:hidden|clip|auto|scroll)\b/i.test(ast) ||
+          (/(?:^|;)\s*display\s*:\s*(?:flex|inline-flex|grid|inline-grid)\b/i.test(ast) &&
+            !/(?:^|;)\s*flex-direction\s*:\s*column(?:-reverse)?\b/i.test(ast)) ||
+          matchesTrait(anc, traits.clipping) ||
+          matchesTrait(anc, traits.multiCol)
+        ) {
+          hasUnsafeAncestor = true;
+          break;
+        }
+        anc = anc.parentElement;
+      }
+      div.setAttribute(hasUnsafeAncestor ? "data-rp-table-scroll" : "data-rp-table-flow", "1");
+    });
+  }
   const safeStyle = combinedCss.replace(/<\/style/gi, "<\\/style");
+  const safeOverflowGuardTag = isPresentation
+    ? ""
+    : `\n  <style data-rp-overflow-guard="1">
+    :root:root { overflow-x: auto !important; }
+    :root:root > body { overflow-x: visible !important; }
+    [data-rp-table-flow="1"] { overflow-x: visible !important; overflow-y: visible !important; }
+    :where([data-rp-table-flow="1"] > table) { position: relative; z-index: 1; background: inherit; }
+    :where([data-rp-table-scroll="1"]) { max-height: min(72vh, 560px); }
+    [data-rp-table-scroll="1"] { overflow: auto !important; }
+    html::-webkit-scrollbar, [data-rp-table-scroll="1"]::-webkit-scrollbar { height: 11px; width: 11px; }
+    html::-webkit-scrollbar-track, [data-rp-table-scroll="1"]::-webkit-scrollbar-track { background: rgba(148, 163, 184, 0.16); }
+    html::-webkit-scrollbar-thumb, [data-rp-table-scroll="1"]::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.6); border-radius: 6px; border: 2px solid transparent; background-clip: content-box; }
+    html::-webkit-scrollbar-thumb:hover, [data-rp-table-scroll="1"]::-webkit-scrollbar-thumb:hover { background: rgba(71, 85, 105, 0.85); }
+  </style>`;
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1883,7 +2013,7 @@ function buildSafeRemoteStaticHtmlDoc(rawHtml) {
     html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
     img, svg, video { max-width: 100%; }
     ${safeStyle}
-  </style>
+  </style>${safeOverflowGuardTag}
 </head>
 <body>${bodyEl.innerHTML}</body>
 </html>`;
@@ -1910,21 +2040,45 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   if (!isRefresh) {
     const stageW = tab.mountEl.clientWidth || els.stage.clientWidth || 500;
     st.htmlViewMode = data.isPresentation && stageW < 920 ? "deck" : "fill";
+    st.htmlZoom = "fit";
   }
+
+  let applyScaleRef = null;
+  let lastScale = 1;
+  const syncZoomUi = () => {
+    const pctEl = tab.toolbarEl.querySelector("[data-role='html-zoom-pct']");
+    if (pctEl) pctEl.textContent = `${Math.round(lastScale * 100)}%`;
+    tab.toolbarEl.querySelector("[data-hz='fit']")?.classList.toggle("active", st.htmlZoom === "fit");
+    tab.toolbarEl
+      .querySelector("[data-hz='100']")
+      ?.classList.toggle("active", typeof st.htmlZoom === "number" && Math.abs(st.htmlZoom - 1) < 0.01);
+  };
 
   const updateToolbar = () => {
     const m = st.htmlViewMode;
+    const hasVpZoom = m === "deck" || m === "desktop" || m === "mobile";
+    const isFit = st.htmlZoom === "fit";
+    const isOneToOne = typeof st.htmlZoom === "number" && Math.abs(st.htmlZoom - 1) < 0.01;
     tab.toolbarEl.classList.remove("hidden");
     const jsToggleHtml = hasClassificationConflict
       ? `<span class="tb-label" title="来源分类不一致，已锁定零脚本安全沙箱">JS: 锁定关</span>`
       : `<button class="tb-btn ${effectiveAllowScripts ? "active" : ""}" data-role="js-toggle" title="切换隔离沙箱内是否允许执行页面脚本">JS: ${effectiveAllowScripts ? "开" : "关"}</button>`;
     tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
-        <button class="tb-btn ${m === "fill" ? "active" : ""}" data-hm="fill">自适应</button>
+        <button class="tb-btn ${m === "fill" ? "active" : ""}" data-hm="fill" title="自适应宽度并保留宽表底部横向滚动条">自适应</button>
         <button class="tb-btn ${m === "deck" ? "active" : ""}" data-hm="deck" title="将 1280×720 演示页等比缩放至窗格宽度">16:9</button>
-        <button class="tb-btn ${m === "desktop" ? "active" : ""}" data-hm="desktop">1440</button>
+        <button class="tb-btn ${m === "desktop" ? "active" : ""}" data-hm="desktop" title="按 1440px 桌面宽度预览（可切适应或 1:1 横向滚动）">1440</button>
         <button class="tb-btn ${m === "mobile" ? "active" : ""}" data-hm="mobile">移动</button>
         <button class="tb-btn ${m === "source" ? "active" : ""}" data-hm="source">源码</button>
+        ${
+          hasVpZoom
+            ? `<button class="tb-btn" data-hz="out" title="缩小">−</button>
+        <button class="tb-btn ${isFit ? "active" : ""}" data-hz="fit" title="按窗格宽度等比缩放">适应</button>
+        <button class="tb-btn ${isOneToOne ? "active" : ""}" data-hz="100" title="1:1 原尺寸并通过底部滑轨横向滚动">1:1</button>
+        <button class="tb-btn" data-hz="in" title="放大">+</button>
+        <span class="tb-label" data-role="html-zoom-pct"></span>`
+            : ""
+        }
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
@@ -1937,9 +2091,25 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
     tab.toolbarEl.querySelectorAll("[data-hm]").forEach((btn) => {
       btn.addEventListener("click", () => {
         st.htmlViewMode = btn.dataset.hm;
+        st.htmlZoom = "fit";
         if (tab.data && tab.meta) {
           renderHtmlViewer(tab, tab.data, tab.meta, true);
         }
+      });
+    });
+    tab.toolbarEl.querySelectorAll("[data-hz]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.hz;
+        if (act === "fit") {
+          st.htmlZoom = "fit";
+        } else if (act === "100") {
+          st.htmlZoom = 1;
+        } else {
+          const cur = typeof st.htmlZoom === "number" ? st.htmlZoom : lastScale;
+          const delta = act === "in" ? 0.15 : -0.15;
+          st.htmlZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+        }
+        if (applyScaleRef) applyScaleRef();
       });
     });
     tab.toolbarEl.querySelector("[data-role='js-toggle']")?.addEventListener("click", () => {
@@ -1987,6 +2157,9 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   const wrap = document.createElement("div");
   wrap.className = "html-viewport-wrap" + (st.htmlViewMode === "fill" ? " fill-mode" : "");
 
+  const sizer = document.createElement("div");
+  sizer.className = "html-iframe-sizer";
+
   const host = document.createElement("div");
   host.className = "html-iframe-host";
 
@@ -2026,47 +2199,78 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   }
 
   host.appendChild(iframe);
-  wrap.appendChild(host);
+  sizer.appendChild(host);
+  wrap.appendChild(sizer);
   tab.mountEl.appendChild(wrap);
 
   const applyScale = () => {
     const mode = st.htmlViewMode;
     if (mode === "fill") {
+      sizer.style.width = "100%";
+      sizer.style.height = "100%";
+      sizer.style.margin = "0";
+      host.style.position = "static";
       host.style.width = "100%";
       host.style.height = "100%";
       host.style.transform = "none";
-      host.style.margin = "0";
+      lastScale = 1;
       return;
     }
 
     const availW = Math.max(220, wrap.clientWidth - 16);
+    const fullH = Math.max(180, wrap.offsetHeight - 16);
     const availH = Math.max(180, wrap.clientHeight - 16);
+    const hScrollTaken = wrap.offsetHeight - wrap.clientHeight >= 6;
 
     let virtualW = 1280;
     let virtualH = 720;
     if (mode === "desktop") {
       virtualW = 1440;
-      virtualH = Math.max(900, Math.round(availH / Math.min(1, availW / 1440)));
     } else if (mode === "mobile") {
       virtualW = 390;
-      virtualH = 844;
     }
 
-    const scale =
+    const fitScale =
       mode === "deck"
-        ? Math.min(1, availW / virtualW, availH / virtualH)
+        ? Math.min(1, availW / virtualW, fullH / 720)
         : Math.min(1, availW / virtualW);
+    const scale =
+      typeof st.htmlZoom === "number" && Number.isFinite(st.htmlZoom)
+        ? Math.min(2, Math.max(0.1, st.htmlZoom))
+        : fitScale;
+    lastScale = scale;
 
+    const scaledW = Math.round(virtualW * scale);
+    const overflowsX = scaledW > availW;
+    const effAvailH = overflowsX
+      ? (hScrollTaken ? availH : Math.max(180, availH - 14))
+      : fullH;
+    if (mode === "desktop") {
+      virtualH = Math.max(720, Math.round(effAvailH / scale));
+    } else if (mode === "mobile") {
+      virtualH = Math.max(844, Math.round(effAvailH / scale));
+    } else {
+      virtualH = 720;
+    }
+    const scaledH = Math.round(virtualH * scale);
+    const marginTop = mode === "deck" ? Math.max(8, Math.floor(((overflowsX ? wrap.clientHeight : wrap.offsetHeight) - scaledH) / 2)) : 8;
+
+    sizer.style.width = `${scaledW}px`;
+    sizer.style.height = `${scaledH}px`;
+    sizer.style.marginTop = `${marginTop}px`;
+    sizer.style.marginBottom = "8px";
+    sizer.style.marginLeft = overflowsX ? "8px" : "auto";
+    sizer.style.marginRight = overflowsX ? "8px" : "auto";
+
+    host.style.position = "absolute";
+    host.style.top = "0";
+    host.style.left = "0";
     host.style.width = `${virtualW}px`;
     host.style.height = `${virtualH}px`;
     host.style.transform = `scale(${scale})`;
-    const scaledW = Math.round(virtualW * scale);
-    const scaledH = Math.round(virtualH * scale);
-    host.style.marginRight = `${-(virtualW - scaledW)}px`;
-    host.style.marginBottom = `${-(virtualH - scaledH)}px`;
-    host.style.marginTop =
-      mode === "deck" ? `${Math.max(8, Math.floor((wrap.clientHeight - scaledH) / 2))}px` : "8px";
+    syncZoomUi();
   };
+  applyScaleRef = applyScale;
 
   applyScale();
   const ro = new ResizeObserver(applyScale);
@@ -3732,7 +3936,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.5"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.6"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;

@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.5";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.6";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -77,12 +77,15 @@ const state = {
   // and enters isolated sandbox="allow-scripts" ONLY via explicit per-document/per-version user click!
   htmlInteractive: false,
   htmlStaticMode: "auto", // auto | w1440 | mobile | source
+  htmlStaticZoom: "fit", // "fit" | numeric scale (0.1..2.0)
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
+  htmlInteractiveZoom: "fit", // "fit" | numeric scale (0.1..2.0)
   htmlAutoTargetW: null,
   htmlHudCollapsed: true,
   htmlHudUserCollapsed: false,
   htmlMounted: false,
   htmlStageHost: null,
+  htmlStageSizer: null,
   htmlSandboxFrame: null,
   htmlHudHost: null,
   htmlHudShadow: null,
@@ -383,11 +386,130 @@ function applyTheme(ctx) {
 // =========================================================================
 
 function isFullViewportAppHtml(html) {
-  const sample = html.slice(0, 120000);
-  return (
-    /(?:html|body)[^{]*\{[^}]*(?:height\s*:\s*100(?:%|vh|dvh)|overflow\s*:\s*hidden)/i.test(sample) ||
-    /class\s*=\s*["'][^"']*\b(slide|slides|deck|reveal|presentation|swiper-slide|slide-stage|slide-container)\b/i.test(sample)
-  );
+  const sample = String(html || "").slice(0, 120000);
+  if (
+    /class\s*=\s*["'](?:[^"']*\s)?(?:slide|slides|deck|reveal|presentation|swiper-slide|slide-stage|slide-container)(?:\s[^"']*)?["']/i.test(sample) ||
+    /id\s*=\s*["']deck-stage["']/i.test(sample) ||
+    /<(?:script|link)\b[^>]*(?:reveal\.js|swiper)/i.test(sample) ||
+    /\bdata-guizang\b|\bguizang-ppt\b|class\s*=\s*["'](?:[^"']*\s)?speaker-notes(?:\s[^"']*)?["']/i.test(sample)
+  ) {
+    return true;
+  }
+  // Inspect only top-level html/body/:root CSS blocks inside <style> tags (ignores descendant rules like `.modal-open body`)
+  let hasViewportHeight = false;
+  let hasOverflowHidden = false;
+  const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+  let sm;
+  while ((sm = styleRe.exec(sample)) !== null) {
+    const css = sm[1]
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/@media\s+print\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi, "");
+    const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+    let rm;
+    while ((rm = ruleRe.exec(css)) !== null) {
+      const sels = rm[1].split(",").map((s) => s.trim()).filter(Boolean);
+      if (!sels.length || !sels.every((s) => /^(?:html|body|:root)$/i.test(s))) continue;
+      const body = rm[2];
+      if (/(?:^|;)\s*height\s*:\s*100(?:%|vh|dvh|svh|lvh)\b/i.test(body)) hasViewportHeight = true;
+      if (/(?:^|;)\s*(?:overflow|overflow-y)\s*:\s*(?:hidden|clip)\b/i.test(body)) hasOverflowHidden = true;
+    }
+  }
+  return hasViewportHeight && hasOverflowHidden;
+}
+
+function collectStaticCssTraitSets(cssText) {
+  const cleaned = String(cssText || "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const clipping = new Set();
+  const heightBounded = new Set();
+  const multiCol = new Set();
+  const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+  let m;
+  while ((m = ruleRe.exec(cleaned)) !== null) {
+    const selList = m[1];
+    const body = m[2];
+    const isClip = /(?:^|;)\s*overflow(?:-[xy])?\s*:\s*(?:hidden|clip|auto|scroll)\b/i.test(body);
+    const isHBound = /(?:^|;)\s*(?:max-height|height)\s*:|(?:^|;)\s*overflow-y\s*:\s*(?:auto|scroll)\b/i.test(body);
+    const isMultiCol =
+      /(?:^|;)\s*display\s*:\s*(?:flex|inline-flex|grid|inline-grid)\b/i.test(body) &&
+      !/(?:^|;)\s*flex-direction\s*:\s*column(?:-reverse)?\b/i.test(body);
+    if (!isClip && !isHBound && !isMultiCol) continue;
+    for (const rawSel of selList.split(",")) {
+      const sel = rawSel.trim();
+      if (!sel) continue;
+      const parts = sel.split(/[\s>+~]+/).filter(Boolean);
+      const subj = parts[parts.length - 1] || "";
+      const tokens = [];
+      for (const cm of subj.matchAll(/\.([A-Za-z_-][A-Za-z0-9_-]*)/g)) tokens.push(`.${cm[1].toLowerCase()}`);
+      for (const im of subj.matchAll(/#([A-Za-z_-][A-Za-z0-9_-]*)/g)) tokens.push(`#${im[1].toLowerCase()}`);
+      if (tokens.length === 0) {
+        const tagM = subj.match(/^([A-Za-z][A-Za-z0-9-]*)/);
+        if (tagM && !/^(?:html|body|:root)$/i.test(tagM[1])) tokens.push(tagM[1].toLowerCase());
+      }
+      for (const t of tokens) {
+        if (isClip) clipping.add(t);
+        if (isHBound) heightBounded.add(t);
+        if (isMultiCol) multiCol.add(t);
+      }
+    }
+  }
+  return { clipping, heightBounded, multiCol };
+}
+
+function elMatchesTraitSet(el, traitSet) {
+  if (!el || !traitSet || traitSet.size === 0) return false;
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag && traitSet.has(tag)) return true;
+  const id = (el.getAttribute?.("id") || "").trim().toLowerCase();
+  if (id && traitSet.has(`#${id}`)) return true;
+  const cls = (el.getAttribute?.("class") || "").trim();
+  if (cls) {
+    for (const c of cls.split(/\s+/)) {
+      if (c && traitSet.has(`.${c.toLowerCase()}`)) return true;
+    }
+  }
+  return false;
+}
+
+function markSafeStaticTableWrappers(bodyEl, cssText) {
+  const traits = collectStaticCssTraitSets(cssText);
+  bodyEl.querySelectorAll("div").forEach((div) => {
+    const kids = Array.from(div.children);
+    const hasDirectTable = kids.some((ch) => ch.tagName === "TABLE");
+    if (!hasDirectTable) return;
+    // Allow sole <table> OR small table wrappers (e.g. <table> + empty-state/caption) while excluding full page/section containers
+    const isPageContainer =
+      kids.length > 3 || kids.some((ch) => /^(?:SECTION|ARTICLE|MAIN|HEADER|FOOTER|NAV|H1|H2)$/.test(ch.tagName));
+    if (isPageContainer) return;
+    const ownStyle = (div.getAttribute("style") || "").toLowerCase();
+    const isHeightBounded =
+      /(?:^|;)\s*(?:max-height|height)\s*:/i.test(ownStyle) ||
+      /(?:^|;)\s*overflow-y\s*:\s*(?:auto|scroll)\b/i.test(ownStyle) ||
+      elMatchesTraitSet(div, traits.heightBounded);
+    if (isHeightBounded) return;
+
+    let hasUnsafeAncestor = false;
+    let anc = div.parentElement;
+    while (anc && anc !== bodyEl && anc.tagName !== "BODY" && anc.tagName !== "HTML") {
+      const ast = (anc.getAttribute("style") || "").toLowerCase();
+      if (
+        /(?:^|;)\s*overflow(?:-[xy])?\s*:\s*(?:hidden|clip|auto|scroll)\b/i.test(ast) ||
+        (/(?:^|;)\s*display\s*:\s*(?:flex|inline-flex|grid|inline-grid)\b/i.test(ast) &&
+          !/(?:^|;)\s*flex-direction\s*:\s*column(?:-reverse)?\b/i.test(ast)) ||
+        elMatchesTraitSet(anc, traits.clipping) ||
+        elMatchesTraitSet(anc, traits.multiCol)
+      ) {
+        hasUnsafeAncestor = true;
+        break;
+      }
+      anc = anc.parentElement;
+    }
+    if (hasUnsafeAncestor) {
+      // Preserve local horizontal scrollbar inside clipping/multi-column cards and bound height so scrollbar stays on-screen
+      div.setAttribute("data-rp-table-scroll", "1");
+    } else {
+      div.setAttribute("data-rp-table-flow", "1");
+    }
+  });
 }
 
 // Strict fail-closed policy for MCP App HTML interactive mode:
@@ -429,7 +551,259 @@ function decodeMinimalViewerEntities(str) {
 }
 
 function buildOpaqueInteractiveShim() {
-  return `<script data-rp-shim="1">(function(){for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a[href],area[href]"):null;if(!el)return;var raw=(el.getAttribute("href")||"").trim();if(!raw){e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}e.preventDefault()},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);})();<\\/script>`.replace(
+  return `<script data-rp-shim="1">(function(){for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a[href],area[href]"):null;if(!el)return;var raw=(el.getAttribute("href")||"").trim();if(!raw){e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}e.preventDefault()},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);
+  /* Viewport-bottom sticky horizontal scrollbar dock & overflow-x:hidden safety guard */
+  (function initRpHScroll(){
+    var _now=Date.now,_raf=window.requestAnimationFrame.bind(window),_setT=window.setTimeout.bind(window),_clrT=window.clearTimeout.bind(window),_getCS=window.getComputedStyle.bind(window),_createEl=document.createElement.bind(document),_attachShadow=Element.prototype.attachShadow;
+    var scrollers=[],bound=typeof WeakSet==="function"?new WeakSet():null,dockHost=null,dockBar=null,dockSpacer=null,activeEl=null,syncSrc="",syncUntil=0,lastElWritten=-1,lastDockWritten=-1,rafId=0,scanTimer=0,lastDockKey="",mutatingSelf=false,wheelBound=false;
+    function setScrollXInstant(el,x){
+      try{if(typeof el.scrollTo==="function"){el.scrollTo({left:x,top:el.scrollTop,behavior:"instant"});return;}}catch{}
+      el.scrollLeft=x;
+    }
+    function ensureDock(){
+      try{
+        if(dockBar&&dockHost&&dockHost.isConnected)return;
+        if(dockBar&&dockHost){document.documentElement.appendChild(dockHost);return;}
+        dockHost=_createEl("rp-hscroll-host");
+        dockHost.id="__rp_hscroll_host__";
+        dockHost.style.cssText="all:initial!important;position:fixed!important;left:0!important;bottom:0!important;width:0!important;height:0!important;z-index:2147483640!important;pointer-events:none!important;display:block!important;visibility:visible!important;opacity:1!important;transform:none!important;";
+        var sr=_attachShadow.call(dockHost,{mode:"open"});
+        sr.innerHTML='<style>:host{all:initial;}#bar{position:fixed;bottom:0;left:0;height:16px;overflow-x:scroll;overflow-y:hidden;display:none;pointer-events:auto;background:rgba(148,163,184,0.22);border-top:1px solid rgba(148,163,184,0.45);box-shadow:0 -2px 8px rgba(15,23,42,0.12);box-sizing:border-box;backdrop-filter:blur(6px);}#bar::-webkit-scrollbar{height:12px;}#bar::-webkit-scrollbar-track{background:transparent;}#bar::-webkit-scrollbar-thumb{background:rgba(100,116,139,0.72);border-radius:6px;border:2px solid transparent;background-clip:content-box;}#bar::-webkit-scrollbar-thumb:hover{background:rgba(71,85,105,0.92);}#sp{height:1px;pointer-events:none;}</style><div id="bar" aria-label="横向滚动条"><div id="sp"></div></div>';
+        dockBar=sr.getElementById("bar");
+        dockSpacer=sr.getElementById("sp");
+        dockBar.addEventListener("scroll",function(){
+          if(!activeEl)return;
+          var now=_now();
+          if(syncSrc==="el"&&now<syncUntil)return;
+          if(lastDockWritten>=0&&Math.abs(dockBar.scrollLeft-lastDockWritten)<=1){lastDockWritten=-1;return;}
+          var maxDock=dockBar.scrollWidth-dockBar.clientWidth;
+          var maxEl=activeEl.scrollWidth-activeEl.clientWidth;
+          if(maxDock>0&&maxEl>0){
+            var next=Math.round((dockBar.scrollLeft/maxDock)*maxEl);
+            if(Math.abs(activeEl.scrollLeft-next)>=1){
+              syncSrc="dock";syncUntil=now+120;lastElWritten=next;
+              setScrollXInstant(activeEl,next);
+            }
+          }
+        },{passive:true});
+        document.documentElement.appendChild(dockHost);
+      }catch{}
+    }
+    function isPresDoc(){
+      try{
+        if(document.querySelector(".reveal,.swiper-slide,.slide-stage,.slide-container,#deck-stage,.slide,.slides"))return true;
+        var de=document.documentElement,b=document.body;
+        if(!de||!b)return false;
+        var dOvY=_getCS(de).overflowY,bOvY=_getCS(b).overflowY;
+        return dOvY==="hidden"||dOvY==="clip"||bOvY==="hidden"||bOvY==="clip";
+      }catch{return true;}
+    }
+    function checkRootOverflowClip(){
+      try{
+        if(isPresDoc())return;
+        var de=document.documentElement,b=document.body;
+        if(!de||!b)return;
+        var dSt=_getCS(de),bSt=_getCS(b);
+        var dClip=dSt.overflowX==="hidden"||dSt.overflowX==="clip";
+        var bClip=bSt.overflowX==="hidden"||bSt.overflowX==="clip";
+        if(!dClip&&!bClip)return;
+        var vw=de.clientWidth||window.innerWidth;
+        // Require overshoot strictly beyond Windows scrollbar delta so width:100vw / Tailwind w-screen never false-positives
+        var threshold=Math.max(vw+24,window.innerWidth+8);
+        var groups=[
+          document.querySelectorAll("table,pre,pre > code,svg,canvas,img"),
+          document.querySelectorAll("main,section,article,div")
+        ];
+        for(var g=0;g<groups.length;g++){
+          var nodes=groups[g],limit=Math.min(nodes.length,300);
+          for(var i=0;i<limit;i++){
+            var el=nodes[i];
+            if(el.id==="__rp_hscroll_host__")continue;
+            var r=el.getBoundingClientRect();
+            if(r.width<24||r.height<16||r.right<=threshold)continue;
+            var st=_getCS(el);
+            if(st.position==="fixed"||st.position==="absolute"||st.pointerEvents==="none"||st.visibility==="hidden"||st.visibility==="collapse"||st.opacity==="0"||st.transform!=="none")continue;
+            var anc=el.parentElement,trapped=false;
+            while(anc&&anc!==b&&anc!==de){
+              var ast=_getCS(anc);
+              var ao=ast.overflowX;
+              if(ao==="auto"||ao==="scroll"||ao==="overlay"||ao==="hidden"||ao==="clip"||ast.visibility==="hidden"||ast.opacity==="0"||ast.transform!=="none"){trapped=true;break;}
+              anc=anc.parentElement;
+            }
+            if(!trapped){
+              mutatingSelf=true;
+              try{
+                de.style.setProperty("overflow-x","auto","important");
+                if(bClip)b.style.setProperty("overflow-x","visible","important");
+              }finally{_setT(function(){mutatingSelf=false;},0);}
+              return;
+            }
+          }
+        }
+      }catch{}
+    }
+    function getVisibleRect(el,vw,vh){
+      var est=_getCS(el);
+      if(est.display==="none"||est.visibility==="hidden"||est.visibility==="collapse"||est.opacity==="0")return null;
+      var r=el.getBoundingClientRect();
+      var top=r.top,bottom=r.bottom,left=r.left,right=r.right;
+      var anc=el.parentElement,b=document.body,de=document.documentElement;
+      while(anc&&anc!==b&&anc!==de){
+        var ast=_getCS(anc);
+        if(ast.display==="none"||ast.visibility==="hidden"||ast.visibility==="collapse"||ast.opacity==="0")return null;
+        var ovy=ast.overflowY,ovx=ast.overflowX;
+        if(ovy==="hidden"||ovy==="clip"||ovy==="auto"||ovy==="scroll"||ovy==="overlay"){
+          var ar=anc.getBoundingClientRect();
+          top=Math.max(top,ar.top);bottom=Math.min(bottom,ar.bottom);
+        }
+        if(ovx==="hidden"||ovx==="clip"||ovx==="auto"||ovx==="scroll"||ovx==="overlay"){
+          var ar2=anc.getBoundingClientRect();
+          left=Math.max(left,ar2.left);right=Math.min(right,ar2.right);
+        }
+        if(bottom-top<24||right-left<48)return null;
+        anc=anc.parentElement;
+      }
+      return {top:top,bottom:bottom,left:left,right:right,rawBottom:r.bottom};
+    }
+    function scanScrollers(){
+      checkRootOverflowClip();
+      var list=[],seen=typeof Set==="function"?new Set():null;
+      try{
+        var groups=[
+          document.querySelectorAll("table,pre,pre > code"),
+          document.querySelectorAll("div,section,article,main,aside,figure,details")
+        ];
+        for(var g=0;g<groups.length;g++){
+          var els=groups[g],limit=Math.min(els.length,g===0?600:2000);
+          for(var i=0;i<limit;i++){
+            var el=els[i];
+            if(el.id==="__rp_hscroll_host__")continue;
+            if(seen&&seen.has(el))continue;
+            if(el.clientWidth<100||el.clientHeight<32)continue;
+            if(el.scrollWidth<=el.clientWidth+4)continue;
+            var ovx=_getCS(el).overflowX;
+            if(ovx==="auto"||ovx==="scroll"||ovx==="overlay"){
+              if(seen)seen.add(el);
+              list.push(el);
+              if(bound&&!bound.has(el)){
+                bound.add(el);
+                el.addEventListener("scroll",function(ev){
+                  var t=ev.currentTarget;
+                  if(t!==activeEl||!dockBar)return;
+                  var now=_now();
+                  if(syncSrc==="dock"&&now<syncUntil)return;
+                  if(lastElWritten>=0&&Math.abs(t.scrollLeft-lastElWritten)<=1){lastElWritten=-1;return;}
+                  var maxEl=t.scrollWidth-t.clientWidth,maxDock=dockBar.scrollWidth-dockBar.clientWidth;
+                  if(maxEl>0&&maxDock>0){
+                    var next=Math.round((t.scrollLeft/maxEl)*maxDock);
+                    if(Math.abs(dockBar.scrollLeft-next)>=1){
+                      syncSrc="el";syncUntil=now+120;lastDockWritten=next;
+                      setScrollXInstant(dockBar,next);
+                    }
+                  }
+                },{passive:true});
+              }
+            }
+          }
+        }
+      }catch{}
+      scrollers=list;
+      scheduleSync();
+    }
+    function syncDock(){
+      rafId=0;
+      try{
+        if(!scrollers.length){if(dockBar){dockBar.style.display="none";lastDockKey="";}activeEl=null;return;}
+        var vh=window.innerHeight,vw=document.documentElement.clientWidth||window.innerWidth;
+        var best=null,bestScore=-1,bestRect=null;
+        for(var i=0;i<scrollers.length;i++){
+          var el=scrollers[i];
+          if(!el.isConnected||el.scrollWidth<=el.clientWidth+4)continue;
+          var vr=getVisibleRect(el,vw,vh);
+          if(!vr)continue;
+          if(vr.top>=vh-28||vr.bottom<=48||vr.right<=24||vr.left>=vw-24)continue;
+          // Show dock only when the clipped visible bottom actually reaches the viewport bottom while the real scrollbar lies below the fold
+          if(vr.bottom<vh-2||vr.rawBottom<=vh-2)continue;
+          var visH=Math.min(vr.bottom,vh)-Math.max(vr.top,0);
+          if(!best){best=el;bestScore=visH;bestRect=vr;}
+          else if(best.contains(el)){best=el;bestScore=visH;bestRect=vr;}
+          else if(!el.contains(best)&&visH>bestScore){best=el;bestScore=visH;bestRect=vr;}
+        }
+        if(!best||!bestRect){if(dockBar){dockBar.style.display="none";lastDockKey="";}activeEl=null;return;}
+        ensureDock();
+        if(!dockBar||!dockSpacer)return;
+        var changedEl=activeEl!==best;
+        activeEl=best;
+        var left=Math.max(0,Math.floor(bestRect.left));
+        var right=Math.min(vw,Math.ceil(bestRect.right));
+        var dockW=Math.max(120,right-left);
+        if(left+dockW>vw)left=Math.max(0,vw-dockW);
+        var ratio=best.clientWidth>0?best.scrollWidth/best.clientWidth:1;
+        var spW=Math.max(dockW+16,Math.round(dockW*ratio));
+        var key=left+"|"+dockW+"|"+spW;
+        if(key!==lastDockKey){
+          lastDockKey=key;
+          dockBar.style.left=left+"px";
+          dockBar.style.width=dockW+"px";
+          dockSpacer.style.width=spW+"px";
+          dockBar.style.display="block";
+        }
+        if(changedEl||!(syncSrc==="dock"&&_now()<syncUntil)){
+          var maxEl=best.scrollWidth-best.clientWidth,maxDock=dockBar.scrollWidth-dockBar.clientWidth;
+          if(maxEl>0&&maxDock>0){
+            var next=Math.round((best.scrollLeft/maxEl)*maxDock);
+            if(Math.abs(dockBar.scrollLeft-next)>=1){
+              syncSrc="el";syncUntil=_now()+120;lastDockWritten=next;
+              setScrollXInstant(dockBar,next);
+            }
+          }
+        }
+      }catch{}
+    }
+    function scheduleSync(){if(!rafId)rafId=_raf(syncDock);}
+    function scheduleScan(delay){_clrT(scanTimer);scanTimer=_setT(scanScrollers,typeof delay==="number"?delay:240);}
+    window.addEventListener("scroll",function(ev){
+      if(ev&&ev.target&&(ev.target===dockHost||ev.target===dockBar||ev.target===activeEl))return;
+      scheduleSync();
+    },{passive:true,capture:true});
+    window.addEventListener("resize",function(){scheduleScan(180);},{passive:true});
+    document.addEventListener("toggle",function(){scheduleScan(80);},true);
+    function onShiftWheel(e){
+      if(!e.shiftKey||!e.deltaY)return;
+      try{
+        var cur=e.target&&e.target.nodeType===1?e.target:null;
+        while(cur&&cur!==document.documentElement){
+          if(cur.scrollWidth>cur.clientWidth+4){
+            var o=_getCS(cur).overflowX;
+            if(o==="auto"||o==="scroll"||o==="overlay"){setScrollXInstant(cur,cur.scrollLeft+e.deltaY);e.preventDefault();return;}
+          }
+          cur=cur.parentElement;
+        }
+        if(activeEl&&activeEl.scrollWidth>activeEl.clientWidth+4){setScrollXInstant(activeEl,activeEl.scrollLeft+e.deltaY);e.preventDefault();}
+      }catch{}
+    }
+    // Attach non-passive wheel listener ONLY while Shift is held so Chromium keeps 60fps compositor-thread scrolling during normal browsing
+    window.addEventListener("keydown",function(e){if(e.key==="Shift"&&!wheelBound){wheelBound=true;document.addEventListener("wheel",onShiftWheel,{passive:false});}},{passive:true});
+    function releaseShiftWheel(){if(wheelBound){wheelBound=false;document.removeEventListener("wheel",onShiftWheel,{passive:false});}}
+    window.addEventListener("keyup",function(e){if(e.key==="Shift")releaseShiftWheel();},{passive:true});
+    window.addEventListener("blur",releaseShiftWheel,{passive:true});
+    if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",scanScrollers,{once:true});}else{_setT(scanScrollers,40);}
+    window.addEventListener("load",scanScrollers,{once:true});
+    try{
+      var mo=new MutationObserver(function(muts){
+        if(mutatingSelf)return;
+        var structural=false;
+        for(var i=0;i<muts.length;i++){
+          var mt=muts[i];
+          if(mt.target&&mt.target.id==="__rp_hscroll_host__")continue;
+          if(mt.type==="childList"||mt.attributeName==="open"||mt.attributeName==="hidden"){structural=true;break;}
+        }
+        scheduleScan(structural?220:800);
+      });
+      var startObs=function(){if(document.body)mo.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:["style","class","hidden","open"]});};
+      if(document.body)startObs();else document.addEventListener("DOMContentLoaded",startObs,{once:true});
+    }catch{}
+  })();})();<\\/script>`.replace(
     "<\\/script>",
     "</" + "script>"
   );
@@ -749,6 +1123,7 @@ function ensureHtmlHud() {
         }
         state.htmlSourceOpen = false;
         state.htmlStaticMode = "auto";
+        state.htmlStaticZoom = "fit";
         renderHtmlSafeStatic();
         showNotice(
           hostWriteVerified
@@ -787,15 +1162,27 @@ function updateHtmlHud() {
   const m = state.htmlMode;
   const pct = virtualViewport ? `${Math.round(virtualViewport.scale * 100)}%` : "100%";
   const dim = virtualViewport ? `${virtualViewport.width}×${virtualViewport.height} (${pct})` : `${getRealWindowWidth()}×${getRealWindowHeight()}`;
+  const hasVpZoom = Boolean(computeHtmlTargetWidth());
+  const isFitZoom = state.htmlInteractiveZoom === "fit";
+  const isOneToOne = typeof state.htmlInteractiveZoom === "number" && Math.abs(state.htmlInteractiveZoom - 1) < 0.01;
 
   wrap.className = "hud-wrap";
   wrap.innerHTML = `
     <div class="hud-row">
-      <button class="hud-btn ${m === "auto" || m === "native" ? "active" : ""}" data-m="auto" title="原生 1:1 自适应渲染（交互控件与翻页按钮保持清晰原尺寸）">自适应</button>
-      <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口等比缩放">1440</button>
-      <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口等比缩放">1600</button>
-      <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口等比缩放">1920</button>
+      <button class="hud-btn ${m === "auto" || m === "native" ? "active" : ""}" data-m="auto" title="原生 1:1 自适应渲染（含宽表底部横向滚动条）">自适应</button>
+      <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口浏览（可切适应或 1:1 横向滚动）">1440</button>
+      <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口浏览">1600</button>
+      <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口浏览">1920</button>
       <button class="hud-btn ${m === "mobile" ? "active" : ""}" data-m="mobile" title="390px 移动端视口">移动</button>
+      ${
+        hasVpZoom
+          ? `<span class="hud-sep"></span>
+      <button class="hud-btn" id="hudZoomOut" title="缩小">−</button>
+      <button class="hud-btn ${isFitZoom ? "active" : ""}" id="hudZoomFit" title="按窗格宽度等比缩放">适应</button>
+      <button class="hud-btn ${isOneToOne ? "active" : ""}" id="hudZoom100" title="1:1 原尺寸浏览并通过底部滑轨横向滚动">1:1</button>
+      <button class="hud-btn" id="hudZoomIn" title="放大">+</button>`
+          : ""
+      }
       <span class="hud-sep"></span>
       <span class="hud-info">${dim}</span>
       <span class="hud-sep"></span>
@@ -808,6 +1195,7 @@ function updateHtmlHud() {
   wrap.querySelectorAll("[data-m]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.htmlMode = btn.dataset.m;
+      state.htmlInteractiveZoom = "fit";
       if (state.htmlMode === "auto") {
         recomputeAutoFit();
       } else {
@@ -815,6 +1203,28 @@ function updateHtmlHud() {
         updateHtmlHud();
       }
     });
+  });
+
+  const stepInteractiveZoom = (delta) => {
+    const cur =
+      typeof state.htmlInteractiveZoom === "number"
+        ? state.htmlInteractiveZoom
+        : virtualViewport?.scale || 1;
+    state.htmlInteractiveZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+    applyHtmlViewportMode();
+    updateHtmlHud();
+  };
+  state.htmlHudShadow.getElementById("hudZoomOut")?.addEventListener("click", () => stepInteractiveZoom(-0.15));
+  state.htmlHudShadow.getElementById("hudZoomIn")?.addEventListener("click", () => stepInteractiveZoom(0.15));
+  state.htmlHudShadow.getElementById("hudZoomFit")?.addEventListener("click", () => {
+    state.htmlInteractiveZoom = "fit";
+    applyHtmlViewportMode();
+    updateHtmlHud();
+  });
+  state.htmlHudShadow.getElementById("hudZoom100")?.addEventListener("click", () => {
+    state.htmlInteractiveZoom = 1;
+    applyHtmlViewportMode();
+    updateHtmlHud();
   });
 
   state.htmlHudShadow.getElementById("hudSrc")?.addEventListener("click", () => {
@@ -867,28 +1277,32 @@ function recomputeAutoFit() {
 
 function applyHtmlViewportMode() {
   const stage = state.htmlStageHost;
+  const sizer = state.htmlStageSizer;
   const iframe = state.htmlSandboxFrame;
-  if (!stage || !iframe) return;
+  if (!stage || !sizer || !iframe) return;
 
-  const realW = Math.max(240, getRealWindowWidth());
-  const realH = Math.max(200, getRealWindowHeight());
+  const realW = Math.max(240, stage.clientWidth || getRealWindowWidth());
+  const fullStageH = Math.max(200, stage.offsetHeight || getRealWindowHeight());
+  const clientH = Math.max(200, stage.clientHeight || fullStageH);
+  const hScrollTaken = stage.offsetHeight - stage.clientHeight >= 6;
   const targetW = computeHtmlTargetWidth();
 
   let targetVp = null;
   if (targetW) {
-    if (state.htmlMode === "mobile") {
-      const s = Math.min(1, realW / 390);
-      targetVp = {
-        width: 390,
-        height: Math.max(760, Math.round(realH / s)),
-        scale: s,
-        mobile: true,
-      };
-    } else if (realW < targetW) {
-      const scale = realW / targetW;
-      const vh = Math.max(360, Math.round(realH / scale));
-      targetVp = { width: targetW, height: vh, scale, mobile: false };
-    }
+    const isMobile = state.htmlMode === "mobile";
+    const fitScale = Math.min(1, (isMobile ? Math.max(240, realW - 16) : realW) / targetW);
+    const scale =
+      typeof state.htmlInteractiveZoom === "number" && Number.isFinite(state.htmlInteractiveZoom)
+        ? Math.min(2, Math.max(0.1, state.htmlInteractiveZoom))
+        : fitScale;
+    const willScrollX = Math.round(targetW * scale) > realW;
+    const availH = willScrollX
+      ? (hScrollTaken ? clientH : Math.max(200, clientH - 14))
+      : fullStageH;
+    const vh = isMobile
+      ? Math.max(760, Math.round(availH / scale))
+      : Math.max(200, Math.round(availH / scale));
+    targetVp = { width: targetW, height: vh, scale, mobile: isMobile };
   }
 
   virtualViewport = targetVp;
@@ -896,17 +1310,29 @@ function applyHtmlViewportMode() {
   if (targetVp) {
     const scaledW = Math.round(targetVp.width * targetVp.scale);
     const scaledH = Math.round(targetVp.height * targetVp.scale);
-    const leftOffset = targetVp.mobile ? Math.max(0, Math.floor((realW - scaledW) / 2)) : 0;
+    const overflowsX = scaledW > realW;
+    sizer.style.position = "relative";
+    sizer.style.flexShrink = "0";
+    sizer.style.overflow = "hidden";
+    sizer.style.width = `${scaledW}px`;
+    sizer.style.height = `${scaledH}px`;
+    sizer.style.margin = overflowsX ? "0" : "0 auto";
     iframe.style.position = "absolute";
     iframe.style.top = "0";
-    iframe.style.left = `${leftOffset}px`;
+    iframe.style.left = "0";
     iframe.style.width = `${targetVp.width}px`;
     iframe.style.height = `${targetVp.height}px`;
     iframe.style.transformOrigin = "top left";
     iframe.style.transform = `scale(${targetVp.scale})`;
-    stage.style.overflow = targetVp.mobile ? "auto" : "hidden";
+    stage.style.overflow = "auto";
     stage.dataset.scaledSize = `${scaledW}x${scaledH}`;
   } else {
+    sizer.style.position = "relative";
+    sizer.style.flexShrink = "0";
+    sizer.style.overflow = "hidden";
+    sizer.style.width = "100%";
+    sizer.style.height = "100%";
+    sizer.style.margin = "0";
     iframe.style.position = "static";
     iframe.style.top = "";
     iframe.style.left = "";
@@ -1272,7 +1698,26 @@ function buildSafeStaticHtmlDoc(rawHtml) {
     }
   });
 
+  const isPresentation = isFullViewportAppHtml(rawHtml);
+  if (!isPresentation) {
+    markSafeStaticTableWrappers(bodyEl, combinedCss);
+  }
+
   const safeStyle = combinedCss.replace(/<\/style/gi, "<\\/style");
+  const safeOverflowGuardTag = isPresentation
+    ? ""
+    : `\n  <style data-rp-overflow-guard="1">
+    :root:root { overflow-x: auto !important; }
+    :root:root > body { overflow-x: visible !important; }
+    [data-rp-table-flow="1"] { overflow-x: visible !important; overflow-y: visible !important; }
+    :where([data-rp-table-flow="1"] > table) { position: relative; z-index: 1; background: inherit; }
+    :where([data-rp-table-scroll="1"]) { max-height: min(72vh, 560px); }
+    [data-rp-table-scroll="1"] { overflow: auto !important; }
+    html::-webkit-scrollbar, [data-rp-table-scroll="1"]::-webkit-scrollbar { height: 11px; width: 11px; }
+    html::-webkit-scrollbar-track, [data-rp-table-scroll="1"]::-webkit-scrollbar-track { background: rgba(148, 163, 184, 0.16); }
+    html::-webkit-scrollbar-thumb, [data-rp-table-scroll="1"]::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.6); border-radius: 6px; border: 2px solid transparent; background-clip: content-box; }
+    html::-webkit-scrollbar-thumb:hover, [data-rp-table-scroll="1"]::-webkit-scrollbar-thumb:hover { background: rgba(71, 85, 105, 0.85); }
+  </style>`;
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1284,7 +1729,7 @@ function buildSafeStaticHtmlDoc(rawHtml) {
     html, body { margin: 0; padding: 0; min-height: 100%; background: #ffffff; color: #111827; box-sizing: border-box; }
     img, svg, video { max-width: 100%; }
     ${safeStyle}
-  </style>
+  </style>${safeOverflowGuardTag}
 </head>
 <body>${bodyEl.innerHTML}</body>
 </html>`;
@@ -1315,6 +1760,7 @@ function teardownInteractiveHtml() {
     state.htmlStageHost.remove();
     state.htmlStageHost = null;
   }
+  state.htmlStageSizer = null;
   if (state.htmlHudHost) {
     state.htmlHudHost.remove();
     state.htmlHudHost = null;
@@ -1336,15 +1782,27 @@ function renderHtmlSafeStatic() {
 
   const hasScripts = /<script\b/i.test(state.rawText || "");
   const m = state.htmlStaticMode;
+  const hasStaticZoom = m === "w1440" || m === "mobile";
+  const isStaticFit = state.htmlStaticZoom === "fit";
+  const isStaticOneToOne = typeof state.htmlStaticZoom === "number" && Math.abs(state.htmlStaticZoom - 1) < 0.01;
 
   const canOptInInteractive = isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer);
   els.controls.innerHTML = `
     <div class="rp-group">
       <span class="rp-safe-pill" title="已通过无脚本沙箱 iframe + CSP + DOMPurify 彻底禁止脚本执行">安全静态</span>
-      <button class="rp-btn ${m === "auto" ? "active" : ""}" data-sm="auto">自适应</button>
-      <button class="rp-btn ${m === "w1440" ? "active" : ""}" data-sm="w1440">1440</button>
+      <button class="rp-btn ${m === "auto" ? "active" : ""}" data-sm="auto" title="自适应宽度并保留宽表底部横向滚动条">自适应</button>
+      <button class="rp-btn ${m === "w1440" ? "active" : ""}" data-sm="w1440" title="按 1440px 桌面宽度预览（可切适应或 1:1 横向滚动）">1440</button>
       <button class="rp-btn ${m === "mobile" ? "active" : ""}" data-sm="mobile">移动</button>
       <button class="rp-btn ${m === "source" ? "active" : ""}" data-sm="source">源码</button>
+      ${
+        hasStaticZoom
+          ? `<button class="rp-btn" id="rpStaticZoomOut" title="缩小">−</button>
+      <button class="rp-btn ${isStaticFit ? "active" : ""}" id="rpStaticZoomFit" title="按窗格宽度等比缩放">适应</button>
+      <button class="rp-btn ${isStaticOneToOne ? "active" : ""}" id="rpStaticZoom100" title="1:1 原尺寸并通过底部滑轨横向滚动">1:1</button>
+      <button class="rp-btn" id="rpStaticZoomIn" title="放大">+</button>
+      <span class="rp-label" id="rpStaticZoomPct"></span>`
+          : ""
+      }
     </div>
     <div class="rp-spacer"></div>
     <div class="rp-group">
@@ -1360,6 +1818,7 @@ function renderHtmlSafeStatic() {
   els.controls.querySelectorAll("[data-sm]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.htmlStaticMode = btn.dataset.sm;
+      state.htmlStaticZoom = "fit";
       renderHtmlSafeStatic();
     });
   });
@@ -1528,6 +1987,7 @@ function renderHtmlSafeStatic() {
           invalidateAndRecacheHtml(snapFileObj, snapshotText, saveGen, { hostWriteVerified });
           state.htmlSourceOpen = false;
           state.htmlStaticMode = "auto";
+          state.htmlStaticZoom = "fit";
           renderHtmlSafeStatic();
           showNotice(
             hostWriteVerified
@@ -1550,6 +2010,8 @@ function renderHtmlSafeStatic() {
   // Render sanitized static document inside a strictly scriptless sandbox="" iframe (zero JS execution possible)
   const outer = document.createElement("div");
   outer.className = "rp-html-outer" + (m === "auto" ? " fill-mode" : "");
+  const sizer = document.createElement("div");
+  sizer.className = "rp-html-sizer";
   const frame = document.createElement("iframe");
   frame.className = "rp-html-frame";
   frame.setAttribute("sandbox", "");
@@ -1557,29 +2019,78 @@ function renderHtmlSafeStatic() {
   frame.style.border = "none";
   frame.srcdoc = buildSafeStaticHtmlDoc(state.rawText || "");
 
-  outer.appendChild(frame);
+  sizer.appendChild(frame);
+  outer.appendChild(sizer);
   els.mount.appendChild(outer);
+
+  let lastScale = 1;
+  const syncStaticZoomButtons = () => {
+    const pctEl = document.getElementById("rpStaticZoomPct");
+    if (pctEl) pctEl.textContent = `${Math.round(lastScale * 100)}%`;
+    document.getElementById("rpStaticZoomFit")?.classList.toggle("active", state.htmlStaticZoom === "fit");
+    document
+      .getElementById("rpStaticZoom100")
+      ?.classList.toggle("active", typeof state.htmlStaticZoom === "number" && Math.abs(state.htmlStaticZoom - 1) < 0.01);
+  };
 
   const applyStaticScale = () => {
     if (m === "auto") {
+      sizer.style.width = "100%";
+      sizer.style.height = "100%";
+      sizer.style.margin = "0";
+      frame.style.position = "static";
       frame.style.width = "100%";
       frame.style.height = "100%";
       frame.style.transform = "none";
-      frame.style.margin = "0";
+      lastScale = 1;
       return;
     }
     const availW = Math.max(240, outer.clientWidth - 16);
+    const fullH = Math.max(200, outer.offsetHeight - 16);
     const availH = Math.max(200, outer.clientHeight - 16);
+    const hScrollTaken = outer.offsetHeight - outer.clientHeight >= 6;
     const vw = m === "mobile" ? 390 : 1440;
-    const scale = Math.min(1, availW / vw);
-    const vh = m === "mobile" ? 844 : Math.max(900, Math.round(availH / scale));
+    const fitScale = Math.min(1, availW / vw);
+    const scale =
+      typeof state.htmlStaticZoom === "number" && Number.isFinite(state.htmlStaticZoom)
+        ? Math.min(2, Math.max(0.1, state.htmlStaticZoom))
+        : fitScale;
+    lastScale = scale;
+    const scaledW = Math.round(vw * scale);
+    const overflowsX = scaledW > availW;
+    const effAvailH = overflowsX
+      ? (hScrollTaken ? availH : Math.max(200, availH - 14))
+      : fullH;
+    const vh = m === "mobile" ? Math.max(844, Math.round(effAvailH / scale)) : Math.max(720, Math.round(effAvailH / scale));
+    const scaledH = Math.round(vh * scale);
+
+    sizer.style.width = `${scaledW}px`;
+    sizer.style.height = `${scaledH}px`;
+    sizer.style.margin = overflowsX ? "8px" : "8px auto";
+    frame.style.position = "absolute";
+    frame.style.top = "0";
+    frame.style.left = "0";
     frame.style.width = `${vw}px`;
     frame.style.height = `${vh}px`;
     frame.style.transform = `scale(${scale})`;
-    frame.style.marginRight = `${-(vw - Math.round(vw * scale))}px`;
-    frame.style.marginBottom = `${-(vh - Math.round(vh * scale))}px`;
-    frame.style.marginTop = "8px";
+    syncStaticZoomButtons();
   };
+
+  const stepStaticZoom = (delta) => {
+    const cur = typeof state.htmlStaticZoom === "number" ? state.htmlStaticZoom : lastScale;
+    state.htmlStaticZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+    applyStaticScale();
+  };
+  document.getElementById("rpStaticZoomOut")?.addEventListener("click", () => stepStaticZoom(-0.15));
+  document.getElementById("rpStaticZoomIn")?.addEventListener("click", () => stepStaticZoom(0.15));
+  document.getElementById("rpStaticZoomFit")?.addEventListener("click", () => {
+    state.htmlStaticZoom = "fit";
+    applyStaticScale();
+  });
+  document.getElementById("rpStaticZoom100")?.addEventListener("click", () => {
+    state.htmlStaticZoom = 1;
+    applyStaticScale();
+  });
 
   applyStaticScale();
   const ro = new ResizeObserver(applyStaticScale);
@@ -1631,12 +2142,18 @@ async function mountNativeHtmlDocument(isReload = false) {
     const stage = document.createElement("div");
     stage.id = "rp-interactive-stage";
     stage.style.cssText =
-      "position:fixed;inset:0;width:100vw;height:100vh;background:#0b1020;overflow:hidden;z-index:1;";
+      "position:fixed;inset:0;width:100vw;height:100vh;background:#0b1020;overflow:hidden;z-index:1;display:flex;align-items:flex-start;justify-content:flex-start;";
     document.body.appendChild(stage);
     state.htmlStageHost = stage;
-  } else if (isReload) {
+  } else {
     state.htmlStageHost.innerHTML = "";
   }
+
+  const sizer = document.createElement("div");
+  sizer.id = "rp-interactive-sizer";
+  sizer.style.cssText = "position:relative;flex-shrink:0;overflow:hidden;width:100%;height:100%;background:#ffffff;";
+  state.htmlStageHost.appendChild(sizer);
+  state.htmlStageSizer = sizer;
 
   // Minimal opaque sandbox iframe: ONLY allow-scripts (blocks same-origin host access, top-level navigation,
   // forms, popups, modals, and downloads; CSP restricts subresources/Fetch; iframe self-navigation remains possible
@@ -1654,7 +2171,7 @@ async function mountNativeHtmlDocument(isReload = false) {
       // ignore
     }
   });
-  state.htmlStageHost.appendChild(iframe);
+  sizer.appendChild(iframe);
   state.htmlSandboxFrame = iframe;
 
   ensureHtmlHud();
@@ -3547,6 +4064,9 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   state.category = category;
   state.htmlInteractive = false;
   state.htmlStaticMode = "auto";
+  state.htmlStaticZoom = "fit";
+  state.htmlMode = "auto";
+  state.htmlInteractiveZoom = "fit";
   state.pptBlobKey = null;
   state.pptSlideIdx = 0;
   state.sessionBlobKey = null;
