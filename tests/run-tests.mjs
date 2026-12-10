@@ -30,6 +30,7 @@ import {
 import { renderHtmlFile, rewriteHtmlSrcdocHead } from "../sidecars/file_preview/lib/html-renderer.mjs";
 import {
   getDataPaths,
+  parseSafeExternalHttpUrl,
   pruneMcpBlobs,
   publishTempContentAddressedFile,
   saveUploadedFileFromFd,
@@ -713,12 +714,14 @@ try {
     assert.match(viewerCss, /\.rp-pdf-page\s*\{[^}]*flex-shrink:\s*0/, ".rp-pdf-page must set flex-shrink: 0");
   });
 
-  await test("MCP App bundle defaults to scriptless Safe Static, gates restricted allow-scripts on explicit per-version user click, & drops redundant HUD tabs", () => {
+  await test("MCP App bundle defaults host-verified local HTML to isolated interactive mode (configurable), bridges links & clipboard safely, & preserves Safe Static fallback", () => {
     const src = fs.readFileSync(path.join(REPO_ROOT, "mcp", "app", "viewer.mjs"), "utf8");
     const srcNoComments = src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-    assert.ok(srcNoComments.includes("htmlInteractive: false"), "MCP App HTML viewer must default to scriptless Safe Static");
+    assert.ok(srcNoComments.includes("defaultTrustHtmlInteractive: true"), "MCP App HTML viewer must default defaultTrustHtmlInteractive to true");
+    assert.ok(srcNoComments.includes("canEnterInteractiveHtml"), "Host-verified + configurable interactive gate missing");
+    assert.ok(srcNoComments.includes("isCurrentLoadHostVerified"), "Interactive execution must still require direct host read verification");
     assert.ok(!srcNoComments.includes("trustedLocal"), "MCP App viewer must NOT rely on unverified server trustedLocal heuristics");
-    assert.ok(!srcNoComments.includes("preserveOptIn"), "Saving edited HTML must always revoke prior interactive opt-in");
+    assert.ok(!srcNoComments.includes("preserveOptIn"), "Saving edited HTML must always re-verify via hostWriteVerified");
     assert.ok(!srcNoComments.includes("与外网完全隔离"), "Interactive opt-in tooltip must not overclaim full outbound network isolation");
     assert.ok(srcNoComments.includes("hasExplicitUserInteractiveOptIn"), "Explicit per-doc user opt-in guard missing");
     assert.ok(srcNoComments.includes("e.isTrusted"), "Interactive opt-in click must verify event.isTrusted");
@@ -729,14 +732,23 @@ try {
     assert.ok(!srcNoComments.includes("allow-downloads"), "MCP App viewer must NEVER grant allow-downloads");
     assert.ok(
       srcNoComments.includes('sandbox", "allow-scripts"'),
-      "User-opted-in interactive HTML must run inside minimal sandbox='allow-scripts'"
+      "Interactive HTML must run inside minimal sandbox='allow-scripts'"
+    );
+    assert.ok(
+      srcNoComments.includes('allow", "clipboard-write"'),
+      "Interactive HTML iframe must request clipboard-write feature policy"
     );
     assert.ok(
       srcNoComments.includes('sandbox", ""'),
       "Safe static HTML must run inside scriptless sandbox='' iframe"
     );
     assert.ok(srcNoComments.includes("connect-src 'none'"), "Interactive MCP App HTML must restrict subresource/Fetch CSP");
-    assert.ok(srcNoComments.includes("injectInteractiveOpaqueShim"), "Opaque storage/history shim missing");
+    assert.ok(srcNoComments.includes("injectInteractiveOpaqueShim"), "Opaque storage/history/link/clipboard shim missing");
+    assert.ok(srcNoComments.includes("app.openLink") && srcNoComments.includes("app_open_external_url"), "External link bridge (host openLink + fallback) missing");
+    assert.ok(srcNoComments.includes("app_write_clipboard") && srcNoComments.includes("copyTextReliably"), "3-tier clipboard bridge missing");
+    assert.ok(srcNoComments.includes("__rpReply") && srcNoComments.includes("document.activeElement === iframe"), "One-way replyToken isolation & iframe focus guard missing");
+    assert.ok(srcNoComments.includes("if (!state.settingsHydrated) return false"), "Settings hydration must fail closed before auto-enabling Interactive");
+    assert.ok(srcNoComments.includes("parseSafeExternalHttpUrl"), "Parent external URL validator missing");
     assert.ok(srcNoComments.includes("formatResourceReadFailure"), "MCP App viewer must preserve and surface real host resource-read errors");
     assert.ok(srcNoComments.includes("normalizeResourceError"), "MCP App viewer must preserve structured host rejection objects");
     assert.equal(MAX_MCP_INLINE_BYTES, 12 * 1024 * 1024, "MCP App inline base64 limit must stay at 12 MiB");
@@ -749,6 +761,7 @@ try {
     const bundle = fs.readFileSync(path.join(REPO_ROOT, "mcp", "dist", "file-viewer.html"), "utf8");
     assert.ok(bundle.includes("安全静态"), "Safe static HTML toggle missing from MCP App bundle");
     assert.ok(bundle.includes("信任并启用交互"), "Explicit per-doc interactive opt-in button missing");
+    assert.ok(bundle.includes("默认交互:"), "Persistent defaultTrustHtmlInteractive toggle missing from MCP App bundle");
     assert.ok(bundle.includes("隔离沙箱打开"), "Sidecar isolated sandbox handoff button missing");
     assert.ok(bundle.includes("rp-xl-canvas"), "Scrollable Excel canvas missing");
     assert.ok(bundle.includes("50行/页"), "50-row pagination option missing");
@@ -757,6 +770,19 @@ try {
     assert.ok(bundle.includes("rp-col-resizer"), "Drag column resizer missing");
     assert.ok(!bundle.includes('id="rp-tabbar"'), "Redundant #rp-tabbar must be removed from MCP App bundle");
     assert.ok(!bundle.includes("hud-tabs-row"), "Redundant HUD tab strip must be removed from MCP App bundle");
+
+    // Verify parseSafeExternalHttpUrl strictly allows http/https and rejects dangerous protocols/credentials
+    assert.equal(
+      parseSafeExternalHttpUrl("https://docs.google.com/document/d/abc123/edit?tab=t.m8o83z11bb7o#heading=h.1"),
+      "https://docs.google.com/document/d/abc123/edit?tab=t.m8o83z11bb7o#heading=h.1"
+    );
+    assert.equal(parseSafeExternalHttpUrl("javascript:alert(1)"), null);
+    assert.equal(parseSafeExternalHttpUrl("file:///C:/Windows/win.ini"), null);
+    assert.equal(parseSafeExternalHttpUrl("data:text/html,<script>alert(1)</script>"), null);
+    assert.equal(parseSafeExternalHttpUrl("vbscript:msgbox(1)"), null);
+    assert.equal(parseSafeExternalHttpUrl("https://docs.google.com@evil.example/"), null);
+    assert.equal(parseSafeExternalHttpUrl("https://example.com/\r\nbad"), null);
+    assert.equal(parseSafeExternalHttpUrl("https://example.com/" + "a".repeat(5000)), null);
   });
 
   await test("MCP App resource-error classifier preserves structured objects, prioritizes status codes over text, and blocks filename false positives", () => {
@@ -2305,16 +2331,45 @@ try {
       assert.equal(st0.status, 200);
       assert.equal(st0.json.settings.maxOpenTabs, 3);
       assert.equal(st0.json.settings.layoutMode, "tabs");
+      assert.equal(st0.json.settings.defaultTrustHtmlInteractive, true);
 
       const hi = await httpRequest(sidecar.port, {
         method: "POST",
         reqPath: "/api/settings",
         headers,
-        body: { maxOpenTabs: 99, layoutMode: "split" },
+        body: { maxOpenTabs: 99, layoutMode: "split", defaultTrustHtmlInteractive: false },
       });
       assert.equal(hi.status, 200);
       assert.equal(hi.json.settings.maxOpenTabs, 8);
       assert.equal(hi.json.settings.layoutMode, "split");
+      assert.equal(hi.json.settings.defaultTrustHtmlInteractive, false);
+
+      // Verify /api/open-url and /api/clipboard enforce auth, protocol allowlist, and size cap
+      const unauthUrl = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/open-url",
+        headers: { "Content-Type": "application/json" },
+        body: { url: "https://docs.google.com/" },
+      });
+      assert.equal(unauthUrl.status, 401);
+
+      for (const badUrl of ["javascript:alert(1)", "file:///C:/Windows/win.ini", "https://user:pass@example.com/"]) {
+        const badRes = await httpRequest(sidecar.port, {
+          method: "POST",
+          reqPath: "/api/open-url",
+          headers,
+          body: { url: badUrl },
+        });
+        assert.equal(badRes.status, 400, `/api/open-url must reject ${badUrl}`);
+      }
+
+      const bigClip = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/clipboard",
+        headers,
+        body: { text: "x".repeat(1024 * 1024 + 16) },
+      });
+      assert.equal(bigClip.status, 413, "/api/clipboard must reject >1 MiB text");
 
       const lo = await httpRequest(sidecar.port, {
         method: "POST",
@@ -2325,14 +2380,15 @@ try {
       assert.equal(lo.status, 200);
       assert.equal(lo.json.settings.maxOpenTabs, 1);
 
-      // Restore default 3
+      // Restore defaults
       const reset = await httpRequest(sidecar.port, {
         method: "POST",
         reqPath: "/api/settings",
         headers,
-        body: { maxOpenTabs: 3, layoutMode: "tabs" },
+        body: { maxOpenTabs: 3, layoutMode: "tabs", defaultTrustHtmlInteractive: true },
       });
       assert.equal(reset.json.settings.maxOpenTabs, 3);
+      assert.equal(reset.json.settings.defaultTrustHtmlInteractive, true);
     });
 
     await test("Sidecar /api/files includeAll lists code files while still hiding sensitive .env", async () => {
@@ -2384,6 +2440,27 @@ try {
       const tl = await mcp.rpc("tools/list");
       const viewerTool = tl.result.tools.find((t) => t.name === "open_rich_file_viewer");
       assert.deepEqual(viewerTool._meta.ui.visibility, ["app"], "open_rich_file_viewer must hide from model via visibility: ['app']");
+      for (const appToolName of ["app_write_clipboard", "app_open_external_url"]) {
+        const appTool = tl.result.tools.find((t) => t.name === appToolName);
+        assert.ok(appTool, `${appToolName} must be registered`);
+        assert.deepEqual(appTool._meta.ui.visibility, ["app"], `${appToolName} must be hidden from model via visibility: ['app']`);
+      }
+
+      // Verify app_open_external_url & app_write_clipboard reject unsafe inputs
+      const badOpen = await mcp.rpc("tools/call", {
+        name: "app_open_external_url",
+        arguments: { url: "javascript:alert(1)" },
+      });
+      assert.equal(badOpen.result.isError, true, "app_open_external_url must reject javascript: URLs");
+      const badClip = await mcp.rpc("tools/call", {
+        name: "app_write_clipboard",
+        arguments: { text: "z".repeat(1024 * 1024 + 32) },
+      });
+      assert.equal(badClip.result.isError, true, "app_write_clipboard must reject >1 MiB payloads");
+
+      const rl = await mcp.rpc("resources/list");
+      const viewerRes = rl.result.resources.find((r) => r.uri === "ui://rich-preview/file-viewer.html");
+      assert.ok(viewerRes?._meta?.ui?.permissions?.clipboardWrite, "MCP App viewer resource must declare permissions.clipboardWrite");
       const exts = viewerTool._meta["com.google.antigravity/ui"].entrypoints[0].extensions;
       assert.ok(exts.includes(".html"));
       assert.ok(exts.includes(".xlsx"));

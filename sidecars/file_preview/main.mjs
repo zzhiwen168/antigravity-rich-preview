@@ -10,11 +10,14 @@ import {
   getDataPaths,
   mergeWorkspaceRoots,
   normalizeFilePath,
+  openOsExternalUrl,
+  parseSafeExternalHttpUrl,
   readState,
   recordRecentFile,
   saveUploadedFile,
   setActiveFile,
   updateSettings,
+  writeOsClipboardText,
 } from "./lib/shared-state.mjs";
 import {
   assertReadablePreviewFile,
@@ -79,7 +82,7 @@ function readManifestVersionFallback() {
   } catch {
     // ignore
   }
-  return "1.6.6";
+  return "1.6.7";
 }
 
 const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : readManifestVersionFallback();
@@ -1175,6 +1178,45 @@ function handleUploadChunk(body = {}) {
   };
 }
 
+let lastSidecarOpenUrlAt = 0;
+let lastSidecarClipboardAt = 0;
+
+async function handleOpenUrl(body = {}) {
+  const now = performance.now();
+  if (lastSidecarOpenUrlAt > 0 && now - lastSidecarOpenUrlAt < 300) {
+    return { status: 429, body: { ok: false, error: "外链打开过于频繁，请稍后重试。" } };
+  }
+  const safeHref = parseSafeExternalHttpUrl(body?.url);
+  if (!safeHref) {
+    return { status: 400, body: { ok: false, error: "仅允许打开合法的 http:// 或 https:// 外部链接（禁止凭据及危险协议）。" } };
+  }
+  lastSidecarOpenUrlAt = now;
+  const res = await openOsExternalUrl(safeHref);
+  if (!res.ok) {
+    return { status: 500, body: { ok: false, error: res.error || "打开外部链接失败。" } };
+  }
+  return { status: 200, body: { ok: true, url: safeHref } };
+}
+
+async function handleClipboardWrite(body = {}) {
+  const now = performance.now();
+  if (lastSidecarClipboardAt > 0 && now - lastSidecarClipboardAt < 150) {
+    return { status: 429, body: { ok: false, error: "剪贴板写入过于频繁，请稍后重试。" } };
+  }
+  if (typeof body?.text !== "string") {
+    return { status: 400, body: { ok: false, error: "缺少要复制的文本。" } };
+  }
+  if (body.text.length > 1024 * 1024 || Buffer.byteLength(body.text, "utf8") > 1024 * 1024) {
+    return { status: 413, body: { ok: false, error: "复制文本超过 1 MiB 上限。" } };
+  }
+  lastSidecarClipboardAt = now;
+  const res = await writeOsClipboardText(body.text);
+  if (!res.ok) {
+    return { status: 500, body: { ok: false, error: res.error || "写入系统剪贴板失败。" } };
+  }
+  return { status: 200, body: { ok: true } };
+}
+
 function handleSettings(body = {}) {
   try {
     const st = updateSettings(
@@ -1182,6 +1224,9 @@ function handleSettings(body = {}) {
         ...(body.maxOpenTabs !== undefined ? { maxOpenTabs: body.maxOpenTabs } : {}),
         ...(body.layoutMode !== undefined ? { layoutMode: body.layoutMode } : {}),
         ...(body.autoUpdate !== undefined ? { autoUpdate: Boolean(body.autoUpdate) } : {}),
+        ...(body.defaultTrustHtmlInteractive !== undefined
+          ? { defaultTrustHtmlInteractive: Boolean(body.defaultTrustHtmlInteractive) }
+          : {}),
       },
       { throwOnError: true }
     );
@@ -1330,6 +1375,8 @@ async function startSidecarSdkMode() {
   app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
   app.api("/api/upload-chunk", async (data) => jsonResp(handleUploadChunk(data || {})), "POST");
   app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
+  app.api("/api/open-url", async (data) => jsonResp(await handleOpenUrl(data || {})), "POST");
+  app.api("/api/clipboard", async (data) => jsonResp(await handleClipboardWrite(data || {})), "POST");
   app.api("/api/set-active", async (data) => jsonResp(await handleSetActive(data || {})), "POST");
   app.api("/api/settings", async (data) => jsonResp(handleSettings(data || {})), "POST");
   app.api("/api/ssh/hosts", async () => jsonResp(handleSshHosts()), "GET");
@@ -1531,6 +1578,8 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/upload") return sendJson(handleUpload(body));
         if (pathname === "/api/upload-chunk") return sendJson(handleUploadChunk(body));
         if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
+        if (pathname === "/api/open-url") return sendJson(await handleOpenUrl(body));
+        if (pathname === "/api/clipboard") return sendJson(await handleClipboardWrite(body));
         if (pathname === "/api/set-active") return sendJson(await handleSetActive(body));
         if (pathname === "/api/settings") return sendJson(handleSettings(body));
         if (pathname === "/api/ssh/list") return sendJson(await handleSshList(body));

@@ -9,6 +9,8 @@ import {
   getDataPaths,
   mergeWorkspaceRoots,
   normalizeFilePath,
+  openOsExternalUrl,
+  parseSafeExternalHttpUrl,
   pruneMcpBlobs,
   publishTempContentAddressedFile,
   readState,
@@ -18,6 +20,7 @@ import {
   setActiveFile,
   snapshotFdToContentAddressedFile,
   updateSettings,
+  writeOsClipboardText,
 } from "../sidecars/file_preview/lib/shared-state.mjs";
 import {
   assertReadablePreviewFile,
@@ -58,7 +61,7 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.6";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.7";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
@@ -104,6 +107,9 @@ const CLAIMED_EXTENSIONS = [
 const VIEWER_RESOURCE_META = {
   ui: {
     prefersBorder: false,
+    permissions: {
+      clipboardWrite: {},
+    },
     csp: {
       resourceDomains: [
         "https://www.gstatic.com",
@@ -235,7 +241,7 @@ const TOOLS = [
     name: "configure_preview",
     title: "Configure Preview Settings",
     description:
-      "Get or update Rich File Preview settings such as maximum simultaneous preview tabs/panes (maxOpenTabs, 1-8, default 3), layout mode ('tabs' or 'split'), and autoUpdate (true/false).",
+      "Get or update Rich File Preview settings such as maximum simultaneous preview tabs/panes (maxOpenTabs, 1-8, default 3), layout mode ('tabs' or 'split'), autoUpdate (true/false), and defaultTrustHtmlInteractive (true/false, default true).",
     inputSchema: {
       type: "object",
       properties: {
@@ -251,6 +257,11 @@ const TOOLS = [
         autoUpdate: {
           type: "boolean",
           description: "Whether to automatically check and install newer plugin releases on startup (default true).",
+        },
+        defaultTrustHtmlInteractive: {
+          type: "boolean",
+          description:
+            "Whether host-verified local HTML files automatically open in isolated interactive mode by default (default true; remote SSH HTML always defaults to scriptless Safe Static).",
         },
       },
     },
@@ -439,8 +450,35 @@ const TOOLS = [
         pinned: { type: "boolean" },
         maxOpenTabs: { type: "number" },
         layoutMode: { type: "string", enum: ["tabs", "split"] },
+        defaultTrustHtmlInteractive: { type: "boolean" },
       },
       required: ["action"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "app_write_clipboard",
+    title: "App-only Clipboard Fallback",
+    description: "Internal MCP App helper: writes bounded UTF-8 text to the OS clipboard when nested webview clipboard APIs are blocked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string" },
+      },
+      required: ["text"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "app_open_external_url",
+    title: "App-only External URL Opener Fallback",
+    description: "Internal MCP App helper: opens a strictly validated http/https URL in the system browser if host openLinks is unavailable.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+      },
+      required: ["url"],
     },
     _meta: { ui: { visibility: ["app"] } },
   },
@@ -462,6 +500,8 @@ function nextFenceToken() {
 const sessionTabs = readState().sessionTabs.slice(0, 8).map((t) => ({ ...t, fenceToken: nextFenceToken() }));
 const pendingTabUploads = new Map(); // uploadId -> { resourceUri, fenceToken, chunks: Buffer[], totalChunks, received, totalBytes, isText, createdAt }
 let tabRev = 1;
+let lastAppClipboardAt = 0;
+let lastAppOpenUrlAt = 0;
 
 function clearPendingUploadsForUri(resourceUri) {
   for (const [k, v] of pendingTabUploads.entries()) {
@@ -1372,9 +1412,9 @@ function errResult(msg) {
 
 async function handleToolCall(name, args = {}) {
   if (name === "open_rich_file_viewer") {
-    // Do NOT mint any script-execution trust flag from MCP tool arguments (the MCP transport cannot prove host
-    // script-execution authorization). viewer.mjs always opens HTML in scriptless Safe Static by default and
-    // requires an explicit per-document user click to enable zero-network sandbox="allow-scripts" interactivity.
+    // Do NOT mint any unverified script-execution trust flag from MCP tool arguments. viewer.mjs enforces direct
+    // host resource read verification (`isCurrentLoadHostVerified`) and persists `defaultTrustHtmlInteractive`
+    // (default true, fail-closed until hydrated) inside an isolated opaque sandbox="allow-scripts" + strict CSP.
     const file = args.file ? { name: args.file.name, resourceUri: args.file.resourceUri } : null;
     // Never block opening the viewer on PowerShell COM probe (~430ms saved on cold start!)
     warmOfficeCapabilities();
@@ -1405,12 +1445,15 @@ async function handleToolCall(name, args = {}) {
         ...(args.maxOpenTabs !== undefined ? { maxOpenTabs: args.maxOpenTabs } : {}),
         ...(args.layoutMode !== undefined ? { layoutMode: args.layoutMode } : {}),
         ...(args.autoUpdate !== undefined ? { autoUpdate: Boolean(args.autoUpdate) } : {}),
+        ...(args.defaultTrustHtmlInteractive !== undefined
+          ? { defaultTrustHtmlInteractive: Boolean(args.defaultTrustHtmlInteractive) }
+          : {}),
       },
       { throwOnError: true }
     );
     const evicted = trimSessionTabs(st.settings.maxOpenTabs);
     return okStructured(
-      `Rich File Preview settings updated: maxOpenTabs=${st.settings.maxOpenTabs}, layoutMode=${st.settings.layoutMode}, autoUpdate=${st.settings.autoUpdate}.`,
+      `Rich File Preview settings updated: maxOpenTabs=${st.settings.maxOpenTabs}, layoutMode=${st.settings.layoutMode}, autoUpdate=${st.settings.autoUpdate}, defaultTrustHtmlInteractive=${st.settings.defaultTrustHtmlInteractive}.`,
       {
         ok: true,
         settings: st.settings,
@@ -2303,6 +2346,9 @@ async function handleToolCall(name, args = {}) {
         {
           ...(args.maxOpenTabs !== undefined ? { maxOpenTabs: args.maxOpenTabs } : {}),
           ...(args.layoutMode !== undefined ? { layoutMode: args.layoutMode } : {}),
+          ...(args.defaultTrustHtmlInteractive !== undefined
+            ? { defaultTrustHtmlInteractive: Boolean(args.defaultTrustHtmlInteractive) }
+            : {}),
         },
         { throwOnError: true }
       );
@@ -2318,6 +2364,42 @@ async function handleToolCall(name, args = {}) {
     }
 
     return errResult(`Unknown app_session_tabs action: ${action}`);
+  }
+
+  if (name === "app_write_clipboard") {
+    const now = performance.now();
+    if (lastAppClipboardAt > 0 && now - lastAppClipboardAt < 150) {
+      return errResult("剪贴板写入过于频繁，请稍后重试。");
+    }
+    if (typeof args.text !== "string") {
+      return errResult("缺少要复制的文本。");
+    }
+    if (args.text.length > 1024 * 1024 || Buffer.byteLength(args.text, "utf8") > 1024 * 1024) {
+      return errResult("复制文本超过 1 MiB 限制。");
+    }
+    lastAppClipboardAt = now;
+    const res = await writeOsClipboardText(args.text);
+    if (!res.ok) {
+      return errResult(res.error || "写入系统剪贴板失败。");
+    }
+    return okStructured("Copied to clipboard.", { ok: true });
+  }
+
+  if (name === "app_open_external_url") {
+    const now = performance.now();
+    if (lastAppOpenUrlAt > 0 && now - lastAppOpenUrlAt < 300) {
+      return errResult("外链打开过于频繁，请稍后重试。");
+    }
+    const safeUrl = parseSafeExternalHttpUrl(args.url);
+    if (!safeUrl) {
+      return errResult("仅允许打开合法的 http:// 或 https:// 外部链接（禁止凭据及危险协议）。");
+    }
+    lastAppOpenUrlAt = now;
+    const res = await openOsExternalUrl(safeUrl);
+    if (!res.ok) {
+      return errResult(res.error || "打开外部链接失败。");
+    }
+    return okStructured(`Opened external URL: ${safeUrl}`, { ok: true, url: safeUrl });
   }
 
   return errResult(`Unknown tool: ${name}`);

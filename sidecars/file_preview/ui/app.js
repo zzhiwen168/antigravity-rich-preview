@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.6" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.7" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -30,6 +30,7 @@ const els = {
   btnSetLayoutSplit: document.getElementById("btnSetLayoutSplit"),
   updateCurrentVer: document.getElementById("updateCurrentVer"),
   updateStatusText: document.getElementById("updateStatusText"),
+  chkDefaultTrustHtml: document.getElementById("chkDefaultTrustHtml"),
   chkAutoUpdate: document.getElementById("chkAutoUpdate"),
   btnCheckUpdate: document.getElementById("btnCheckUpdate"),
   btnApplyUpdate: document.getElementById("btnApplyUpdate"),
@@ -83,6 +84,7 @@ const appState = {
     maxOpenTabs: 3,
     layoutMode: "tabs", // "tabs" | "split"
     autoUpdate: true,
+    defaultTrustHtmlInteractive: true,
   },
   updateStatus: null,
   tabs: [], // TabSession[]
@@ -183,7 +185,7 @@ function showToast(msg, ms = 2200) {
   }, ms);
 }
 
-async function copyTextSafe(text) {
+async function copyTextSafe(text, { allowBackendFallback = true } = {}) {
   const val = String(text || "");
   if (!val) return false;
   try {
@@ -195,15 +197,71 @@ async function copyTextSafe(text) {
     // fall back to execCommand below
   }
   try {
+    const prevFocus = document.activeElement;
     const ta = document.createElement("textarea");
     ta.value = val;
     ta.setAttribute("readonly", "true");
-    ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
     document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
     ta.select();
-    const ok = document.execCommand("copy");
+    try {
+      ta.setSelectionRange(0, val.length);
+    } catch {
+      // ignore
+    }
+    const ok = Boolean(document.execCommand && document.execCommand("copy"));
     ta.remove();
-    return ok;
+    try {
+      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus({ preventScroll: true });
+    } catch {
+      // ignore
+    }
+    if (ok) return true;
+  } catch {
+    // fall back to OS backend below
+  }
+  if (allowBackendFallback && new TextEncoder().encode(val).length <= 1024 * 1024) {
+    try {
+      const res = await apiPost("/api/clipboard", { text: val });
+      if (res?.ok) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function parseSafeExternalHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (!u.hostname || u.username || u.password) return null;
+    const href = u.href;
+    if (!href || href.length > 4096 || /[\u0000-\u001f\u007f]/.test(href)) return null;
+    return href;
+  } catch {
+    return null;
+  }
+}
+
+async function openExternalUrlSafe(rawUrl) {
+  const safeUrl = parseSafeExternalHttpUrl(rawUrl);
+  if (!safeUrl) return false;
+  // Prefer OS default browser via authenticated Sidecar backend (deterministic ok/error)
+  try {
+    const res = await apiPost("/api/open-url", { url: safeUrl });
+    if (res?.ok) return true;
+  } catch {
+    // fall back to window.open below
+  }
+  // Last-resort browser window.open (note HTML spec returns null under noopener even when popup opens)
+  try {
+    window.open(safeUrl, "_blank", "noopener,noreferrer");
+    return true;
   } catch {
     return false;
   }
@@ -532,9 +590,12 @@ function syncSettingsUi() {
   els.btnLayoutSplit.textContent = count > 1 ? `分屏 (${count})` : "分屏";
   els.btnSetLayoutTabs.classList.toggle("active", layout === "tabs");
   els.btnSetLayoutSplit.classList.toggle("active", layout === "split");
+  if (els.chkDefaultTrustHtml) {
+    els.chkDefaultTrustHtml.checked = appState.settings.defaultTrustHtmlInteractive !== false;
+  }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.6";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.7";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -553,6 +614,9 @@ async function applySettings(partial, persist = true) {
   }
   if (partial.autoUpdate !== undefined) {
     appState.settings.autoUpdate = Boolean(partial.autoUpdate);
+  }
+  if (partial.defaultTrustHtmlInteractive !== undefined) {
+    appState.settings.defaultTrustHtmlInteractive = Boolean(partial.defaultTrustHtmlInteractive);
   }
 
   // Immediately enforce lowered tab cap to free memory
@@ -573,6 +637,7 @@ async function applySettings(partial, persist = true) {
         maxOpenTabs: appState.settings.maxOpenTabs,
         layoutMode: appState.settings.layoutMode,
         autoUpdate: appState.settings.autoUpdate,
+        defaultTrustHtmlInteractive: appState.settings.defaultTrustHtmlInteractive,
       });
     } catch {
       // ignore offline persist failure
@@ -646,8 +711,8 @@ function createTabSession(filePath, mode = "auto") {
     state: {
       htmlViewMode: "fill",
       htmlZoom: "fit",
-      // Remote SSH HTML defaults to scriptless zero-network sandbox (per-document 1-click opt-in JS toggle in toolbar)
-      htmlAllowScripts: !isRemote,
+      // Remote SSH HTML defaults to scriptless zero-network sandbox; local HTML follows defaultTrustHtmlInteractive (default true)
+      htmlAllowScripts: !isRemote && appState.settings.defaultTrustHtmlInteractive !== false,
       remoteJsOptInKey: null,
       pptSlideIdx: 0,
       pptZoom: "fit",
@@ -1268,7 +1333,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.6")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.7")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -2177,7 +2242,7 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
       : "allow-scripts allow-popups allow-modals allow-downloads"
   );
   if (!isRemoteHtml) {
-    iframe.setAttribute("allow", "fullscreen");
+    iframe.setAttribute("allow", "fullscreen; clipboard-write");
     iframe.setAttribute("allowfullscreen", "true");
     iframe.addEventListener("load", () => {
       try {
@@ -2186,8 +2251,19 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
         // ignore
       }
     });
+  } else if (effectiveAllowScripts) {
+    iframe.setAttribute("allow", "clipboard-write");
   }
   iframe.setAttribute("referrerpolicy", "no-referrer");
+  if (effectiveAllowScripts && typeof data.bridgeToken === "string" && data.bridgeToken) {
+    iframe._rpBridgeToken = data.bridgeToken;
+    iframe._rpReplyToken = typeof data.replyToken === "string" ? data.replyToken : "";
+    iframe._rpIsRemote = isRemoteHtml;
+  } else {
+    iframe._rpBridgeToken = "";
+    iframe._rpReplyToken = "";
+    iframe._rpIsRemote = isRemoteHtml;
+  }
   if (isRemoteHtml && !effectiveAllowScripts) {
     if (typeof window.DOMPurify?.sanitize !== "function") {
       showPaneError(tab, "安全静态消毒引擎（DOMPurify）未就绪，已拒绝渲染远程 HTML。");
@@ -3936,7 +4012,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.6"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.7"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;
@@ -4089,7 +4165,9 @@ async function pollStateAndWatch() {
         const changed =
           st.settings.maxOpenTabs !== appState.settings.maxOpenTabs ||
           st.settings.layoutMode !== appState.settings.layoutMode ||
-          Boolean(st.settings.autoUpdate !== false) !== Boolean(appState.settings.autoUpdate !== false);
+          Boolean(st.settings.autoUpdate !== false) !== Boolean(appState.settings.autoUpdate !== false) ||
+          Boolean(st.settings.defaultTrustHtmlInteractive !== false) !==
+            Boolean(appState.settings.defaultTrustHtmlInteractive !== false);
         if (changed) {
           applySettings(st.settings, false);
         }
@@ -4166,8 +4244,99 @@ els.btnUpdatePill?.addEventListener("click", (e) => {
   toggleSettingsPopover(true);
 });
 
+els.chkDefaultTrustHtml?.addEventListener("change", (e) => {
+  applySettings({ defaultTrustHtmlInteractive: Boolean(e.target.checked) }, true);
+});
+
 els.chkAutoUpdate?.addEventListener("change", (e) => {
   applySettings({ autoUpdate: Boolean(e.target.checked) }, true);
+});
+
+// One-way nonce-authenticated iframe postMessage bridge for HTML clipboard-write and local external http(s) link opening
+let lastSidecarBridgeOpenAt = 0;
+let lastSidecarBridgeCopyAt = 0;
+let lastSidecarBridgeNotifyAt = 0;
+window.addEventListener("message", (ev) => {
+  const d = ev.data;
+  if (!d || typeof d !== "object" || typeof d.__rpBridge !== "string" || !d.__rpBridge) return;
+  // Strictly accept messages ONLY from a currently visible & focused HTML iframe (never background tabs or unfocused panes!)
+  const visibleTabs =
+    appState.settings.layoutMode === "split"
+      ? appState.tabs
+      : appState.tabs.filter((t) => t.id === appState.activeTabId);
+  let matchedIframe = null;
+  for (const t of visibleTabs) {
+    const ifr = t.mountEl?.querySelector("iframe.html-iframe");
+    if (ifr && ifr.contentWindow && ifr.contentWindow === ev.source && ifr._rpBridgeToken === d.__rpBridge) {
+      matchedIframe = ifr;
+      break;
+    }
+  }
+  if (!matchedIframe) return;
+  if (document.activeElement !== matchedIframe) return;
+  const isRemoteFrame = Boolean(matchedIframe._rpIsRemote);
+  const parentUserActive = !navigator.userActivation || Boolean(navigator.userActivation.isActive);
+
+  if (d.type === "clipboard-notify" && d.ok) {
+    if (!d.userActivated || !parentUserActive) return;
+    const now = performance.now();
+    if (lastSidecarBridgeNotifyAt > 0 && now - lastSidecarBridgeNotifyAt < 300) return;
+    lastSidecarBridgeNotifyAt = now;
+    showToast("已复制到剪贴板 ✓", 2200);
+    return;
+  }
+
+  if (d.type === "clipboard-write") {
+    const id = typeof d.id === "string" ? d.id : "";
+    const text = typeof d.text === "string" ? d.text : "";
+    const replyToken = matchedIframe._rpReplyToken || "";
+    const reply = (ok, error = "") => {
+      try {
+        if (matchedIframe.contentWindow && replyToken) {
+          // Strictly use separate replyToken — NEVER echo write-only bridgeToken back into the iframe!
+          matchedIframe.contentWindow.postMessage({ __rpReply: replyToken, type: "clipboard-result", id, ok, error }, "*");
+        }
+      } catch {
+        // ignore
+      }
+    };
+    if (!d.userActivated || !parentUserActive) {
+      reply(false, "需要用户主动点击才能写入剪贴板。");
+      return;
+    }
+    if (!text || text.length > 1024 * 1024 || new TextEncoder().encode(text).length > 1024 * 1024) {
+      reply(false, "复制文本为空或超出 1 MiB 限制。");
+      return;
+    }
+    const now = performance.now();
+    if (lastSidecarBridgeCopyAt > 0 && now - lastSidecarBridgeCopyAt < 150) {
+      reply(false, "操作过于频繁");
+      return;
+    }
+    lastSidecarBridgeCopyAt = now;
+    void (async () => {
+      // Remote SSH HTML NEVER invokes OS backend clipboard fallback; browser clipboard only!
+      const ok = await copyTextSafe(text, { allowBackendFallback: !isRemoteFrame });
+      reply(ok, ok ? "" : "剪贴板写入受限");
+      showToast(ok ? "已复制到剪贴板 ✓" : "复制失败，请手动 Ctrl+C", 2400);
+    })();
+    return;
+  }
+
+  if (d.type === "open-link") {
+    // Strictly block external URL bridge for remote SSH HTML!
+    if (isRemoteFrame) return;
+    if (!d.userActivated || !parentUserActive) return;
+    const now = performance.now();
+    if (lastSidecarBridgeOpenAt > 0 && now - lastSidecarBridgeOpenAt < 300) return;
+    const safeUrl = parseSafeExternalHttpUrl(d.url);
+    if (!safeUrl) return;
+    lastSidecarBridgeOpenAt = now;
+    void (async () => {
+      const ok = await openExternalUrlSafe(safeUrl);
+      showToast(ok ? "已在浏览器中打开外部链接 ↗" : "打开链接失败，请复制 URL 在浏览器中打开", 2600);
+    })();
+  }
 });
 
 els.btnCheckUpdate?.addEventListener("click", () => {

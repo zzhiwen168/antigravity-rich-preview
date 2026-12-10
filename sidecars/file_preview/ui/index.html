@@ -95,9 +95,13 @@
       <div class="settings-divider"></div>
       <div class="settings-title-row">
         <span class="settings-title">插件版本与自动更新</span>
-        <span id="updateCurrentVer" class="settings-usage">v1.6.6</span>
+        <span id="updateCurrentVer" class="settings-usage">v1.6.7</span>
       </div>
       <div id="updateStatusText" class="settings-hint">正在检查更新状态...</div>
+      <label class="settings-check-row" for="chkDefaultTrustHtml">
+        <input id="chkDefaultTrustHtml" type="checkbox" checked />
+        <span>本地 HTML 默认信任并启用交互（远端 SSH 始终安全静态）</span>
+      </label>
       <label class="settings-check-row" for="chkAutoUpdate">
         <input id="chkAutoUpdate" type="checkbox" checked />
         <span>启动时自动检查并静默更新插件</span>

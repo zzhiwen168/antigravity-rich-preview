@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.6";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.7";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -61,8 +61,10 @@ const state = {
   activeAllowLocalPicker: false,
   hostVerifiedRead: null, // { uri, gen, contentVer } bound strictly to the current host-served readServerResource result!
   userInteractiveOptIn: null, // { uri, gen, contentVer } set ONLY on explicit trusted user click for this exact document!
+  userExitedInteractiveForCurrentDoc: false,
   file: null, // { name, resourceUri }
-  settings: { maxOpenTabs: 3, layoutMode: "tabs" },
+  settings: { maxOpenTabs: 3, layoutMode: "tabs", autoUpdate: true, defaultTrustHtmlInteractive: true },
+  settingsHydrated: false,
   sessionTabs: [], // [{ resourceUri, name, ext, pinned, hasCachedBlob }]
   ext: "",
   category: "",
@@ -73,9 +75,17 @@ const state = {
   cleanup: null,
   loadedUri: null,
   objectUrls: [],
-  // Strict fail-closed default: MCP App HTML ALWAYS starts in scriptless Safe Static (sandbox="" + DOMPurify)
-  // and enters isolated sandbox="allow-scripts" ONLY via explicit per-document/per-version user click!
+  // Interactive HTML uses isolated opaque sandbox="allow-scripts" (NEVER allow-same-origin!) + strict subresource CSP.
+  // Automatically enabled for host-verified local HTML when settings.defaultTrustHtmlInteractive !== false (default true);
+  // always fails closed to scriptless Safe Static if unverified, disabled in settings, or downgraded by the user.
   htmlInteractive: false,
+  htmlBridgeToken: "",
+  htmlReplyToken: "",
+  htmlBridgeMsgHandler: null,
+  htmlHudToastTimer: null,
+  lastBridgeOpenUrlAt: 0,
+  lastBridgeClipboardAt: 0,
+  lastBridgeNotifyAt: 0,
   htmlStaticMode: "auto", // auto | w1440 | mobile | source
   htmlStaticZoom: "fit", // "fit" | numeric scale (0.1..2.0)
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
@@ -512,11 +522,11 @@ function markSafeStaticTableWrappers(bodyEl, cssText) {
   });
 }
 
-// Strict fail-closed policy for MCP App HTML interactive mode:
-// The MCP protocol has no host-signed script-execution authorization signal, so HTML ALWAYS starts in Safe Static
-// (sandbox="" + single-pass DOMPurify). Interactive execution in minimal sandbox="allow-scripts" (subresource/Fetch CSP
-// restricted, no same-origin/popups/modals/downloads/forms; note iframe scripts can still self-navigate) is ONLY
-// permitted after an explicit trusted user click bound to THIS exact (uri, loadGen, htmlContentVer) AND direct host read!
+// Policy for MCP App HTML interactive mode:
+// Interactive execution runs inside an opaque sandbox="allow-scripts" (NEVER allow-same-origin; strict CSP blocks
+// network subresources/Fetch/forms/frames/objects). It ALWAYS requires host-verified local read (`isCurrentLoadHostVerified`),
+// and auto-enables when persisted `settings.defaultTrustHtmlInteractive !== false` (default true) unless the user
+// explicitly switched this tab back to Safe Static.
 function isCurrentLoadHostVerified(file = state.file, gen = state.loadGen, contentVer = state.htmlContentVer) {
   return Boolean(
     file?.resourceUri &&
@@ -538,6 +548,223 @@ function hasExplicitUserInteractiveOptIn(file = state.file, gen = state.loadGen,
   );
 }
 
+function canEnterInteractiveHtml(file = state.file, gen = state.loadGen, contentVer = state.htmlContentVer) {
+  if (!isCurrentLoadHostVerified(file, gen, contentVer)) return false;
+  if (hasExplicitUserInteractiveOptIn(file, gen, contentVer)) return true;
+  // Fail closed until persisted settings hydrate from server so defaultTrustHtmlInteractive=false is never bypassed on slow startup
+  if (!state.settingsHydrated) return false;
+  return state.settings?.defaultTrustHtmlInteractive !== false && !state.userExitedInteractiveForCurrentDoc;
+}
+
+function generateBridgeToken() {
+  try {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
+  }
+}
+
+function parseSafeExternalHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (!u.hostname || u.username || u.password) return null;
+    const href = u.href;
+    if (!href || href.length > 4096 || /[\u0000-\u001f\u007f]/.test(href)) return null;
+    return href;
+  } catch {
+    return null;
+  }
+}
+
+function showHtmlFeedbackToast(message, { durationMs = 2600, fallbackText = "", fallbackUrl = "" } = {}) {
+  const msg = String(message || "").trim();
+  if (!msg) return;
+  const shadow = state.htmlHudShadow;
+  if (state.htmlMounted && shadow) {
+    const toastEl = shadow.getElementById("hudToast");
+    if (toastEl) {
+      clearTimeout(state.htmlHudToastTimer);
+      toastEl.innerHTML = "";
+      const span = document.createElement("span");
+      span.textContent = msg;
+      toastEl.appendChild(span);
+      if (fallbackUrl) {
+        const btnCopyUrl = document.createElement("button");
+        btnCopyUrl.className = "hud-btn active";
+        btnCopyUrl.textContent = "复制链接";
+        btnCopyUrl.addEventListener("click", async () => {
+          const ok = await copyTextReliably(fallbackUrl);
+          showHtmlFeedbackToast(ok ? "链接已复制到剪贴板 ✓" : "请手动复制链接", {
+            fallbackText: ok ? "" : fallbackUrl,
+          });
+        });
+        toastEl.appendChild(btnCopyUrl);
+      }
+      if (fallbackText) {
+        const ta = document.createElement("textarea");
+        ta.className = "hud-fallback-ta";
+        ta.readOnly = true;
+        ta.value = fallbackText;
+        ta.rows = 3;
+        toastEl.appendChild(ta);
+        setTimeout(() => {
+          try {
+            ta.focus({ preventScroll: true });
+            ta.select();
+          } catch {
+            // ignore
+          }
+        }, 0);
+      }
+      toastEl.classList.remove("hidden");
+      const ttl = fallbackText || fallbackUrl ? Math.max(durationMs, 8000) : durationMs;
+      state.htmlHudToastTimer = setTimeout(() => {
+        toastEl.classList.add("hidden");
+      }, ttl);
+      return;
+    }
+  }
+  showNotice(msg);
+}
+
+async function copyTextReliably(text, { allowServerFallback = true } = {}) {
+  const val = String(text ?? "");
+  if (!val) return false;
+  // Tier 1: Async Clipboard API (supported once host grants permissions.clipboardWrite)
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(val);
+      return true;
+    }
+  } catch {
+    // Fall through to Tier 2
+  }
+  // Tier 2: Hidden textarea + document.execCommand("copy") inside parent webview frame
+  try {
+    const prevFocus = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.setAttribute("readonly", "true");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
+    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    try {
+      ta.setSelectionRange(0, val.length);
+    } catch {
+      // ignore
+    }
+    const ok = Boolean(document.execCommand && document.execCommand("copy"));
+    ta.remove();
+    try {
+      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus({ preventScroll: true });
+    } catch {
+      // ignore
+    }
+    if (ok) return true;
+  } catch {
+    // Fall through to Tier 3
+  }
+  // Tier 3: App-only OS clipboard fallback via MCP server (UTF-8 lossless stdin pipe, <= 1 MiB)
+  if (allowServerFallback && new TextEncoder().encode(val).length <= 1024 * 1024) {
+    try {
+      const res = await callTool("app_write_clipboard", { text: val });
+      if (res && res.ok !== false && !res.isError) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function openExternalLinkReliably(rawUrl) {
+  const safeUrl = parseSafeExternalHttpUrl(rawUrl);
+  if (!safeUrl) return false;
+  // Tier 1: Official Antigravity MCP Apps host openLink API (ui/open-link)
+  try {
+    if (typeof app.openLink === "function") {
+      const res = await app.openLink({ url: safeUrl });
+      if (!res?.isError) return true;
+    }
+  } catch {
+    // Fall through to Tier 2
+  }
+  // Tier 2: App-only OS default browser fallback via MCP server (deterministic ok/error, avoids noopener double-open)
+  try {
+    const res = await callTool("app_open_external_url", { url: safeUrl });
+    if (res && res.ok !== false && !res.isError) return true;
+  } catch {
+    // Fall through to Tier 3
+  }
+  // Tier 3: Last-resort browser window.open (note HTML spec returns null under noopener even on success)
+  try {
+    window.open(safeUrl, "_blank", "noopener,noreferrer");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function persistDefaultTrustHtml(nextValue) {
+  const target = Boolean(nextValue);
+  state.settings = { ...state.settings, defaultTrustHtmlInteractive: target };
+  markSettingsHydrated();
+  try {
+    const res = await callTool("app_session_tabs", {
+      action: "set_settings",
+      defaultTrustHtmlInteractive: target,
+    });
+    applySessionSnapshot(res, { reconcile: false, skipHtmlAutoTransition: true });
+  } catch {
+    // keep local in-memory preference even if settings persist fails transiently
+  }
+  if (state.category === "html") {
+    if (target && !state.htmlInteractive && isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer)) {
+      state.userExitedInteractiveForCurrentDoc = false;
+      state.htmlInteractive = true;
+      showNotice("");
+      await mountNativeHtmlDocument(false);
+      showHtmlFeedbackToast("已开启默认信任交互");
+      return;
+    }
+    if (state.htmlMounted) {
+      updateHtmlHud();
+      showHtmlFeedbackToast(target ? "已开启默认信任交互" : "已关闭默认信任交互（下次打开将默认安全静态）");
+    } else {
+      renderHtmlSafeStatic();
+      showNotice(target ? "已开启默认信任交互。" : "已关闭默认信任交互（默认进入安全静态模式）。");
+    }
+  }
+}
+
+let resolveSettingsHydrated = null;
+const settingsHydratedPromise = new Promise((resolve) => {
+  resolveSettingsHydrated = resolve;
+});
+function markSettingsHydrated() {
+  if (!state.settingsHydrated) {
+    state.settingsHydrated = true;
+    try {
+      resolveSettingsHydrated?.();
+    } catch {
+      // ignore
+    }
+  }
+}
+async function waitForInitialSettings(timeoutMs = 350) {
+  if (state.settingsHydrated) return;
+  await Promise.race([
+    settingsHydratedPromise,
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 function decodeMinimalViewerEntities(str) {
   return String(str || "")
     .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
@@ -550,8 +777,8 @@ function decodeMinimalViewerEntities(str) {
     });
 }
 
-function buildOpaqueInteractiveShim() {
-  return `<script data-rp-shim="1">(function(){for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a[href],area[href]"):null;if(!el)return;var raw=(el.getAttribute("href")||"").trim();if(!raw){e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}e.preventDefault()},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);
+function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "") {
+  return `<script data-rp-shim="1">(function(){try{if(document.currentScript&&document.currentScript.parentNode)document.currentScript.parentNode.removeChild(document.currentScript);}catch{}var _bt=${JSON.stringify(String(bridgeToken || ""))},_rt=${JSON.stringify(String(replyToken || ""))};var _post=window.parent&&window.parent!==window&&typeof window.parent.postMessage==="function"?window.parent.postMessage.bind(window.parent):null;var _URL=window.URL,_Promise=window.Promise,_setT0=window.setTimeout.bind(window),_clrT0=window.clearTimeout.bind(window),_addW=window.addEventListener.bind(window),_cbSeq=0,_cbPend=new Map();var _uaObj=null,_uaGet=null;try{_uaObj=navigator.userActivation||null;var _uaP=_uaObj&&Object.getPrototypeOf(_uaObj),_uaD=_uaP&&Object.getOwnPropertyDescriptor(_uaP,"isActive");if(_uaD&&typeof _uaD.get==="function")_uaGet=_uaD.get;}catch{}function _isUserAct(){try{if(_uaObj&&_uaGet)return Boolean(_uaGet.call(_uaObj));if(_uaObj)return Boolean(_uaObj.isActive);return false;}catch{return false;}}function _parseHttp(raw){try{if(typeof raw!=="string")return null;var t=raw.trim();if(!t||t.length>4096||/[\\u0000-\\u001f\\u007f]/.test(t))return null;var u=new _URL(t);if(u.protocol!=="https:"&&u.protocol!=="http:")return null;if(!u.hostname||u.username||u.password)return null;var href=u.href;if(!href||href.length>4096||/[\\u0000-\\u001f\\u007f]/.test(href))return null;return href;}catch{return null;}}if(_rt&&_post){_addW("message",function(ev){try{if(ev.source!==window.parent)return;var d=ev.data;if(!d||d.__rpReply!==_rt||d.type!=="clipboard-result")return;var p=_cbPend.get(d.id);if(!p)return;_cbPend.delete(d.id);_clrT0(p.tm);if(d.ok)p.res();else p.rej(new Error(d.error||"Clipboard write failed"));}catch{}});}function _bridgeCopy(str,ua){if(!_bt||!_post)return _Promise.reject(new Error("Clipboard bridge unavailable"));var id="cb_"+(++_cbSeq);return new _Promise(function(res,rej){var tm=_setT0(function(){_cbPend.delete(id);rej(new Error("Clipboard timeout"));},8000);_cbPend.set(id,{res:res,rej:rej,tm:tm});try{_post({__rpBridge:_bt,type:"clipboard-write",id:id,text:str,userActivated:Boolean(ua)},"*");}catch(err){_cbPend.delete(id);_clrT0(tm);rej(err);}});}function _bridgeOpenLink(href,ua){if(!_bt||!_post||!href)return false;try{_post({__rpBridge:_bt,type:"open-link",url:href,userActivated:Boolean(ua)},"*");return true;}catch{return false;}}(function(){try{var origClip=navigator.clipboard;var origWT=origClip&&typeof origClip.writeText==="function"?origClip.writeText.bind(origClip):null;var origW=origClip&&typeof origClip.write==="function"?origClip.write.bind(origClip):null;var wtImpl=function(text){var str=String(text==null?"":text),ua=_isUserAct();if(origWT){return origWT(str).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},function(){return _bridgeCopy(str,ua);});}return _bridgeCopy(str,ua);};var wImpl=function(items){var ua=_isUserAct();var fallback=function(err){try{var arr=Array.from(items||[]);var first=arr.find(function(it){return it&&Array.isArray(it.types)&&it.types.indexOf("text/plain")>=0&&typeof it.getType==="function";});if(first)return first.getType("text/plain").then(function(b){return b.text();}).then(function(t){return _bridgeCopy(t,ua);});}catch{}return _Promise.reject(err||new Error("Clipboard write unavailable"));};if(origW){return origW(items).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},fallback);}return fallback();};var proxy={writeText:wtImpl,write:wImpl,readText:origClip&&typeof origClip.readText==="function"?origClip.readText.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));},read:origClip&&typeof origClip.read==="function"?origClip.read.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));}};var wrapped=false;try{Object.defineProperty(navigator,"clipboard",{configurable:true,get:function(){return proxy;}});wrapped=true;}catch{}if(!wrapped&&origClip){try{Object.defineProperty(origClip,"writeText",{configurable:true,writable:true,value:wtImpl});}catch{}try{Object.defineProperty(origClip,"write",{configurable:true,writable:true,value:wImpl});}catch{}}}catch{}try{var origExec=typeof document.execCommand==="function"?document.execCommand.bind(document):null;document.execCommand=function(cmd,showUI,val){var isCopy=String(cmd||"").toLowerCase()==="copy",selText="",ua=isCopy?_isUserAct():false;if(isCopy){try{var ae=document.activeElement;if(ae&&(ae.tagName==="TEXTAREA"||ae.tagName==="INPUT")&&typeof ae.value==="string"&&typeof ae.selectionStart==="number"&&typeof ae.selectionEnd==="number"&&ae.selectionEnd>ae.selectionStart){selText=ae.value.slice(ae.selectionStart,ae.selectionEnd);}if(!selText&&window.getSelection)selText=String(window.getSelection()||"");}catch{}}var ok=false;try{ok=origExec?Boolean(origExec(cmd,showUI,val)):false;}catch{}if(isCopy&&ua&&_bt&&_post){if(ok){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:true},"*");}catch{}return true;}if(selText){_bridgeCopy(selText,true).catch(function(){});return true;}}return ok;};}catch{}})();try{window.open=function(u){var safeUrl=_parseHttp(typeof u==="string"?u:String(u||""));if(safeUrl&&_isUserAct())_bridgeOpenLink(safeUrl,true);return null;};}catch{}for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();if(!raw){if(el.hasAttribute("href")||el.hasAttribute("xlink:href"))e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}var safeUrl=_parseHttp(raw);e.preventDefault();if(safeUrl){_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("auxclick",function(e){if(e.defaultPrevented||e.button!==1)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();var safeUrl=_parseHttp(raw);if(safeUrl){e.preventDefault();_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);
   /* Viewport-bottom sticky horizontal scrollbar dock & overflow-x:hidden safety guard */
   (function initRpHScroll(){
     var _now=Date.now,_raf=window.requestAnimationFrame.bind(window),_setT=window.setTimeout.bind(window),_clrT=window.clearTimeout.bind(window),_getCS=window.getComputedStyle.bind(window),_createEl=document.createElement.bind(document),_attachShadow=Element.prototype.attachShadow;
@@ -826,12 +1053,12 @@ function findViewerSafeHeadOffset(src) {
 }
 
 // Tag-aware HTML head rewriter for user-opted-in interactive HTML: strips author <base> & <meta http-equiv="refresh"> and injects subresource-restricted CSP + opaque compat shim at verified HTML5 head offset
-function injectInteractiveOpaqueShim(rawHtml) {
+function injectInteractiveOpaqueShim(rawHtml, bridgeToken = "", replyToken = "") {
   const src = String(rawHtml || "");
   const inject =
     `<base href="about:srcdoc" />\n` +
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; base-uri about:; form-action 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';" />\n` +
-    `${buildOpaqueInteractiveShim()}\n`;
+    `${buildOpaqueInteractiveShim(bridgeToken, replyToken)}\n`;
   const RAW_OR_INERT_TAGS = new Set([
     "script",
     "style",
@@ -1051,8 +1278,45 @@ function ensureHtmlHud() {
         line-height: 1.55;
         box-sizing: border-box;
       }
+      .hud-toast {
+        position: fixed;
+        bottom: 24px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: min(460px, calc(100vw - 24px));
+        z-index: 2147483647;
+        pointer-events: auto;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 12px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.94);
+        border: 1px solid rgba(148, 163, 184, 0.38);
+        color: #f8fafc;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 12px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+      }
+      .hud-toast.hidden {
+        display: none;
+      }
+      .hud-fallback-ta {
+        width: 100%;
+        margin-top: 4px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.4);
+        background: #0b1120;
+        color: #e2e8f0;
+        font-family: "Cascadia Code", Consolas, monospace;
+        font-size: 11.5px;
+        box-sizing: border-box;
+      }
     </style>
     <div id="hudWrap" class="hud-wrap"></div>
+    <div id="hudToast" class="hud-toast hidden" role="status" aria-live="polite"></div>
     <div id="srcOverlay" class="src-overlay hidden">
       <div class="src-bar">
         <span id="srcTitle">HTML 源码</span>
@@ -1077,9 +1341,10 @@ function ensureHtmlHud() {
     updateHtmlHud();
   });
 
-  shadow.getElementById("srcCopy")?.addEventListener("click", () => {
+  shadow.getElementById("srcCopy")?.addEventListener("click", async () => {
     const val = shadow.getElementById("srcTa").value;
-    navigator.clipboard?.writeText(val).catch(() => {});
+    const ok = await copyTextReliably(val);
+    showHtmlFeedbackToast(ok ? "源码已复制到剪贴板 ✓" : "复制失败，请手动 Ctrl+C");
   });
 
   shadow.getElementById("srcSave")?.addEventListener("click", async () => {
@@ -1122,14 +1387,21 @@ function ensureHtmlHud() {
           shadow.getElementById("srcOverlay")?.classList.add("hidden");
         }
         state.htmlSourceOpen = false;
-        state.htmlStaticMode = "auto";
-        state.htmlStaticZoom = "fit";
-        renderHtmlSafeStatic();
-        showNotice(
-          hostWriteVerified
-            ? "已保存修改并返回安全静态预览；如需对新版本启用交互，请重新点击右上角「信任并启用交互」。"
-            : "已写入修改并返回安全静态预览（未能复核宿主读回，已锁定静态模式）。"
-        );
+        if (hostWriteVerified && state.settings?.defaultTrustHtmlInteractive !== false) {
+          state.userExitedInteractiveForCurrentDoc = false;
+          state.htmlInteractive = true;
+          await mountNativeHtmlDocument(true);
+          showHtmlFeedbackToast("已保存并刷新 ✓");
+        } else {
+          state.htmlStaticMode = "auto";
+          state.htmlStaticZoom = "fit";
+          renderHtmlSafeStatic();
+          showNotice(
+            hostWriteVerified
+              ? "已保存修改并返回安全静态预览；如需对新版本启用交互，请重新点击右上角「信任并启用交互」。"
+              : "已写入修改并返回安全静态预览（未能复核宿主读回，已锁定静态模式）。"
+          );
+        }
       } else {
         void syncSavedHtmlCrossTab(snapFileObj, snapshotText);
         return;
@@ -1187,6 +1459,7 @@ function updateHtmlHud() {
       <span class="hud-info">${dim}</span>
       <span class="hud-sep"></span>
       <button class="hud-btn ${state.htmlSourceOpen ? "active" : ""}" id="hudSrc">源码</button>
+      <button class="hud-btn ${state.settings?.defaultTrustHtmlInteractive !== false ? "active" : ""}" id="hudDefaultTrust" title="切换本地 HTML 是否默认信任并启用隔离交互模式">默认交互: ${state.settings?.defaultTrustHtmlInteractive !== false ? "开" : "关"}</button>
       <button class="hud-btn" id="hudExitSafe" title="切换到 DOMPurify 安全静态视图">安全静态</button>
       <button class="hud-btn" id="hudCollapse" title="收起控制条">✕</button>
     </div>
@@ -1245,8 +1518,14 @@ function updateHtmlHud() {
     updateHtmlHud();
   });
 
+  state.htmlHudShadow.getElementById("hudDefaultTrust")?.addEventListener("click", () => {
+    const cur = state.settings?.defaultTrustHtmlInteractive !== false;
+    void persistDefaultTrustHtml(!cur);
+  });
+
   state.htmlHudShadow.getElementById("hudExitSafe")?.addEventListener("click", () => {
     state.userInteractiveOptIn = null;
+    state.userExitedInteractiveForCurrentDoc = true;
     state.htmlInteractive = false;
     teardownInteractiveHtml();
     renderHtmlSafeStatic();
@@ -1745,6 +2024,14 @@ function teardownInteractiveHtml() {
     nativeWinRemEvt("resize", state.htmlResizeHandler);
     state.htmlResizeHandler = null;
   }
+  if (state.htmlBridgeMsgHandler) {
+    nativeWinRemEvt("message", state.htmlBridgeMsgHandler);
+    state.htmlBridgeMsgHandler = null;
+  }
+  clearTimeout(state.htmlHudToastTimer);
+  state.htmlHudToastTimer = null;
+  state.htmlBridgeToken = "";
+  state.htmlReplyToken = "";
 
   // Destroying the sandboxed iframe immediately terminates all document timers, WebGL contexts, and listeners!
   if (state.htmlSandboxFrame) {
@@ -1808,7 +2095,8 @@ function renderHtmlSafeStatic() {
     <div class="rp-group">
       ${
         canOptInInteractive
-          ? `<button class="rp-btn warn" id="rpTrustInteractive" title="在异源沙箱（sandbox='allow-scripts'）中启用交互：禁止同源宿主访问、表单、弹窗、下载及子资源/Fetch 请求；注意页面脚本仍可能触发当前框架自身跳转，请仅对可信页面启用">信任并启用交互</button>`
+          ? `<button class="rp-btn warn" id="rpTrustInteractive" title="在异源沙箱（sandbox='allow-scripts'）中启用交互：禁止同源宿主访问、表单、弹窗、下载及子资源/Fetch 请求，支持安全的 http/https 外链与一键复制">信任并启用交互</button>
+      <button class="rp-btn ${state.settings?.defaultTrustHtmlInteractive !== false ? "active" : ""}" id="rpDefaultTrustToggle" title="切换本地 HTML 打开时是否默认信任并自动启用交互模式">默认交互: ${state.settings?.defaultTrustHtmlInteractive !== false ? "开" : "关"}</button>`
           : ""
       }
       <button class="rp-btn" id="rpOpenSidecar" title="推送至 Sidecar 侧边栏独立沙箱预览">隔离沙箱打开</button>
@@ -1826,6 +2114,7 @@ function renderHtmlSafeStatic() {
   document.getElementById("rpTrustInteractive")?.addEventListener("click", (e) => {
     if (!e.isTrusted) return;
     if (!state.file?.resourceUri || !isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer)) return;
+    state.userExitedInteractiveForCurrentDoc = false;
     state.userInteractiveOptIn = {
       uri: state.file.resourceUri,
       gen: state.loadGen,
@@ -1834,6 +2123,12 @@ function renderHtmlSafeStatic() {
     state.htmlInteractive = true;
     showNotice("");
     mountNativeHtmlDocument(false);
+  });
+
+  document.getElementById("rpDefaultTrustToggle")?.addEventListener("click", (e) => {
+    if (!e.isTrusted) return;
+    const cur = state.settings?.defaultTrustHtmlInteractive !== false;
+    void persistDefaultTrustHtml(!cur);
   });
 
   document.getElementById("rpOpenSidecar")?.addEventListener("click", async () => {
@@ -1951,8 +2246,9 @@ function renderHtmlSafeStatic() {
     wrap.appendChild(ta);
     els.mount.appendChild(wrap);
 
-    document.getElementById("rpStaticCopy")?.addEventListener("click", () => {
-      navigator.clipboard?.writeText(ta.value).catch(() => {});
+    document.getElementById("rpStaticCopy")?.addEventListener("click", async () => {
+      const ok = await copyTextReliably(ta.value);
+      showNotice(ok ? "源码已复制到剪贴板 ✓" : "复制失败，请手动 Ctrl+C");
     });
     document.getElementById("rpStaticSave")?.addEventListener("click", async () => {
       const saveBtn = document.getElementById("rpStaticSave");
@@ -2110,9 +2406,9 @@ function renderHtmlSafeStatic() {
 // =========================================================================
 
 async function mountNativeHtmlDocument(isReload = false) {
-  // Strict fail-closed policy: interactive execution requires BOTH direct host read verification AND explicit
-  // per-document user click opt-in bound to THIS exact (uri, loadGen, htmlContentVer). Never auto-enabled!
-  if (!hasExplicitUserInteractiveOptIn(state.file, state.loadGen, state.htmlContentVer)) {
+  // Interactive execution ALWAYS requires host-verified local read AND either defaultTrustHtmlInteractive !== false
+  // (without manual downgrade for this tab) or explicit per-document user click opt-in!
+  if (!canEnterInteractiveHtml(state.file, state.loadGen, state.htmlContentVer)) {
     state.htmlInteractive = false;
     renderHtmlSafeStatic();
     return;
@@ -2128,6 +2424,10 @@ async function mountNativeHtmlDocument(isReload = false) {
   }
 
   // Destroy any previous interactive iframe immediately so old timers/listeners/WebGL terminate cleanly
+  if (state.htmlBridgeMsgHandler) {
+    nativeWinRemEvt("message", state.htmlBridgeMsgHandler);
+    state.htmlBridgeMsgHandler = null;
+  }
   if (state.htmlSandboxFrame) {
     try {
       state.htmlSandboxFrame.srcdoc = "";
@@ -2155,12 +2455,18 @@ async function mountNativeHtmlDocument(isReload = false) {
   state.htmlStageHost.appendChild(sizer);
   state.htmlStageSizer = sizer;
 
-  // Minimal opaque sandbox iframe: ONLY allow-scripts (blocks same-origin host access, top-level navigation,
-  // forms, popups, modals, and downloads; CSP restricts subresources/Fetch; iframe self-navigation remains possible
-  // for trusted user-opted-in documents).
+  const bridgeToken = generateBridgeToken();
+  const replyToken = generateBridgeToken();
+  state.htmlBridgeToken = bridgeToken;
+  state.htmlReplyToken = replyToken;
+
+  // Minimal opaque sandbox iframe: ONLY allow-scripts (NEVER allow-same-origin; blocks top-level navigation,
+  // forms, popups, modals, and downloads; CSP restricts subresources/Fetch). Validated http/https links &
+  // user-gesture clipboard writes are bridged cleanly through the one-way nonce-authenticated parent handler!
   const iframe = document.createElement("iframe");
   iframe.className = "rp-html-sandbox-frame";
   iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.setAttribute("allow", "clipboard-write");
   iframe.setAttribute("referrerpolicy", "no-referrer");
   iframe.style.cssText = "display:block;border:none;width:100%;height:100%;background:#ffffff;";
   iframe.addEventListener("load", () => {
@@ -2174,12 +2480,88 @@ async function mountNativeHtmlDocument(isReload = false) {
   sizer.appendChild(iframe);
   state.htmlSandboxFrame = iframe;
 
+  const onBridgeMessage = (ev) => {
+    if (!state.htmlMounted || state.htmlSandboxFrame !== iframe) return;
+    if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
+    const d = ev.data;
+    if (!d || typeof d !== "object" || d.__rpBridge !== bridgeToken) return;
+    const isIframeFocused = document.activeElement === iframe;
+    const parentUserActive = !navigator.userActivation || Boolean(navigator.userActivation.isActive);
+
+    if (d.type === "clipboard-notify" && d.ok) {
+      if (!isIframeFocused || !d.userActivated || !parentUserActive) return;
+      const now = performance.now();
+      if (state.lastBridgeNotifyAt > 0 && now - state.lastBridgeNotifyAt < 300) return;
+      state.lastBridgeNotifyAt = now;
+      showHtmlFeedbackToast("已复制到剪贴板 ✓");
+      return;
+    }
+
+    if (d.type === "clipboard-write") {
+      const id = typeof d.id === "string" ? d.id : "";
+      const text = typeof d.text === "string" ? d.text : "";
+      const reply = (ok, error = "") => {
+        try {
+          if (state.htmlSandboxFrame === iframe && iframe.contentWindow) {
+            // Strictly use separate replyToken — NEVER echo write-only bridgeToken back into the iframe!
+            iframe.contentWindow.postMessage({ __rpReply: replyToken, type: "clipboard-result", id, ok, error }, "*");
+          }
+        } catch {
+          // ignore
+        }
+      };
+      if (!isIframeFocused || !d.userActivated || !parentUserActive) {
+        reply(false, "需要用户主动点击才能写入剪贴板。");
+        return;
+      }
+      if (!text || text.length > 1024 * 1024 || new TextEncoder().encode(text).length > 1024 * 1024) {
+        reply(false, "复制文本为空或超出 1 MiB 限制。");
+        return;
+      }
+      const now = performance.now();
+      if (state.lastBridgeClipboardAt > 0 && now - state.lastBridgeClipboardAt < 150) {
+        reply(false, "操作过于频繁");
+        return;
+      }
+      state.lastBridgeClipboardAt = now;
+      void (async () => {
+        const ok = await copyTextReliably(text, { allowServerFallback: true });
+        reply(ok, ok ? "" : "剪贴板写入受限");
+        if (ok) {
+          showHtmlFeedbackToast("已复制到剪贴板 ✓");
+        } else {
+          showHtmlFeedbackToast("未能直接写入剪贴板，请按 Ctrl+C 复制：", { fallbackText: text });
+        }
+      })();
+      return;
+    }
+
+    if (d.type === "open-link") {
+      if (!isIframeFocused || !d.userActivated || !parentUserActive) return;
+      const now = performance.now();
+      if (state.lastBridgeOpenUrlAt > 0 && now - state.lastBridgeOpenUrlAt < 300) return;
+      const safeUrl = parseSafeExternalHttpUrl(d.url);
+      if (!safeUrl) return;
+      state.lastBridgeOpenUrlAt = now;
+      void (async () => {
+        const ok = await openExternalLinkReliably(safeUrl);
+        if (ok) {
+          showHtmlFeedbackToast("已在浏览器中打开外部链接 ↗");
+        } else {
+          showHtmlFeedbackToast("宿主限制了直接跳转，可复制链接后在浏览器打开：", { fallbackUrl: safeUrl });
+        }
+      })();
+    }
+  };
+  state.htmlBridgeMsgHandler = onBridgeMessage;
+  nativeWinAddEvt("message", onBridgeMessage);
+
   ensureHtmlHud();
   applyHtmlViewportMode();
   updateHtmlHud();
 
   if (myGen !== state.loadGen || !state.htmlMounted) return;
-  iframe.srcdoc = injectInteractiveOpaqueShim(state.rawText || "");
+  iframe.srcdoc = injectInteractiveOpaqueShim(state.rawText || "", bridgeToken, replyToken);
 
   // Register a single deduplicated host resize listener (cleaned up on teardown)
   if (!state.htmlResizeHandler) {
@@ -3604,8 +3986,10 @@ function mountSpreadsheetShell(initialData, myGen) {
     refreshGrid(false);
   });
 
-  document.getElementById("xlCopy")?.addEventListener("click", () => {
-    if (selectedText) navigator.clipboard?.writeText(selectedText).catch(() => {});
+  document.getElementById("xlCopy")?.addEventListener("click", async () => {
+    if (!selectedText) return;
+    const ok = await copyTextReliably(selectedText);
+    if (ok) showNotice("单元格内容已复制到剪贴板 ✓");
   });
 
   state.cleanup = () => {
@@ -3640,7 +4024,7 @@ function ensureOptimisticTab(file) {
 }
 
 // Single authoritative commit funnel for ALL server session snapshots (retires superseded epochs so late old-server replies can never roll back state!)
-function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = null } = {}) {
+function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = null, skipHtmlAutoTransition = false } = {}) {
   if (!res || typeof res !== "object") return false;
   if (typeof res.serverEpoch === "string" && res.serverEpoch) {
     if (state.retiredEpochs.has(res.serverEpoch)) {
@@ -3660,7 +4044,32 @@ function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = 
     if (els.root) els.root.dataset.lastTabRev = String(state.lastTabRev);
   }
   if (res.settings) {
-    state.settings = res.settings;
+    state.settings = { ...state.settings, ...res.settings };
+    markSettingsHydrated();
+    if (!skipHtmlAutoTransition && state.category === "html") {
+      if (
+        state.htmlInteractive &&
+        state.settings.defaultTrustHtmlInteractive === false &&
+        !hasExplicitUserInteractiveOptIn(state.file, state.loadGen, state.htmlContentVer)
+      ) {
+        state.htmlInteractive = false;
+        teardownInteractiveHtml();
+        if (typeof state.rawText === "string") renderHtmlSafeStatic();
+      } else if (
+        !state.htmlInteractive &&
+        state.settings.defaultTrustHtmlInteractive !== false &&
+        !state.userExitedInteractiveForCurrentDoc &&
+        isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer) &&
+        typeof state.rawText === "string"
+      ) {
+        // Late settings hydration succeeded after initial fail-closed Safe Static mount -> seamlessly upgrade!
+        state.htmlInteractive = true;
+        showNotice("");
+        void mountNativeHtmlDocument(false);
+      } else if (state.htmlMounted) {
+        updateHtmlHud();
+      }
+    }
   }
   if (Array.isArray(res.tabs)) {
     state.sessionTabs = res.tabs.slice();
@@ -4021,10 +4430,16 @@ async function readResourceWithSessionFallback(file, myGen) {
 async function renderLoadedState(myGen) {
   if (myGen !== state.loadGen) return;
   if (state.category === "html") {
-    // Strict fail-closed default: ALWAYS render scriptless Safe Static until explicit per-document user click!
-    state.htmlInteractive = false;
-    state.userInteractiveOptIn = null;
-    renderHtmlSafeStatic();
+    await waitForInitialSettings(350);
+    if (myGen !== state.loadGen) return;
+    if (canEnterInteractiveHtml(state.file, myGen, state.htmlContentVer)) {
+      state.htmlInteractive = true;
+      await mountNativeHtmlDocument(false);
+    } else {
+      state.htmlInteractive = false;
+      state.userInteractiveOptIn = null;
+      renderHtmlSafeStatic();
+    }
   } else if (state.category === "ppt") {
     await renderPptFlow("auto", myGen);
   } else if (state.category === "word") {
@@ -4052,6 +4467,7 @@ async function renderLoadedState(myGen) {
 function resetLocalSessionState(name, resourceUri, ext, category) {
   state.hostVerifiedRead = null;
   state.userInteractiveOptIn = null;
+  state.userExitedInteractiveForCurrentDoc = false;
   state.activeRetryHandler = null;
   state.activeAllowLocalPicker = false;
   if (state.htmlMounted) teardownInteractiveHtml();
@@ -4146,6 +4562,10 @@ async function loadConfirmedLargeFile(candidate) {
       if (category === "html" || category === "other") {
         state.rawText = decodeUtf8(full);
       }
+      if (category === "html") {
+        // Explicitly confirmed local workspace HTML file
+        state.hostVerifiedRead = { uri: confirmedUri, gen: confirmGen, contentVer: state.htmlContentVer };
+      }
     }
     await renderLoadedState(confirmGen);
   } catch (err) {
@@ -4222,6 +4642,10 @@ async function loadPickedLocalFile(pickedFile) {
       if (category === "html" || category === "other") {
         state.rawText = decodeUtf8(bytes);
       }
+      if (category === "html") {
+        // Explicitly picked local disk HTML file by the user
+        state.hostVerifiedRead = { uri: resourceUri, gen: pickGen, contentVer: state.htmlContentVer };
+      }
     }
     await renderLoadedState(pickGen);
   } catch (err) {
@@ -4240,7 +4664,7 @@ async function loadFile(file) {
   const sameUri = state.loadedUri === file.resourceUri;
   if (sameUri) {
     state.file = { ...state.file, name: file.name || state.file?.name, resourceUri: file.resourceUri };
-    if (state.category === "html" && state.htmlInteractive && !hasExplicitUserInteractiveOptIn(state.file, state.loadGen)) {
+    if (state.category === "html" && state.htmlInteractive && !canEnterInteractiveHtml(state.file, state.loadGen, state.htmlContentVer)) {
       state.userInteractiveOptIn = null;
       state.htmlInteractive = false;
       teardownInteractiveHtml();
@@ -4366,7 +4790,9 @@ async function boot() {
       .then((res) => {
         applySessionSnapshot(res, { reconcile: false, preserveOptimisticUri: state.file?.resourceUri || null });
       })
-      .catch(() => {});
+      .catch(() => {
+        // Leave settingsHydrated=false on transient list error so HTML fails closed to Safe Static until hydrated or user clicks opt-in
+      });
   } catch (err) {
     showError(`MCP App 初始化连接失败：${err?.message || err}`);
   }

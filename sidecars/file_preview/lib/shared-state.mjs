@@ -681,7 +681,8 @@ export function normalizeSettings(raw = {}) {
     : DEFAULT_MAX_OPEN_TABS;
   const layoutMode = raw?.layoutMode === "split" ? "split" : "tabs";
   const autoUpdate = raw?.autoUpdate !== false;
-  return { maxOpenTabs, layoutMode, autoUpdate };
+  const defaultTrustHtmlInteractive = raw?.defaultTrustHtmlInteractive !== false;
+  return { maxOpenTabs, layoutMode, autoUpdate, defaultTrustHtmlInteractive };
 }
 
 export function defaultState() {
@@ -1343,4 +1344,153 @@ function pruneDirectory(dirPath, maxEntries, maxBytes = Infinity, skipNames = ne
   } catch {
     return 0;
   }
+}
+
+export const MAX_EXTERNAL_URL_CHARS = 4096;
+export const MAX_OS_CLIPBOARD_BYTES = 1024 * 1024; // 1 MiB UTF-8 cap
+
+/**
+ * Strictly validates an external web URL for system-browser launch.
+ * Only permits well-formed http: / https: URLs without embedded credentials or control chars.
+ */
+export function parseSafeExternalHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_EXTERNAL_URL_CHARS) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (!parsed.hostname) return null;
+  if (parsed.username || parsed.password) return null;
+  const href = parsed.href;
+  if (!href || href.length > MAX_EXTERNAL_URL_CHARS || /[\u0000-\u001f\u007f]/.test(href)) return null;
+  return href;
+}
+
+function runProcessWithStdin(cmd, args, { inputBuf = null, env = undefined, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let errText = "";
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        shell: false,
+        windowsHide: true,
+        env: env || process.env,
+        stdio: [inputBuf !== null ? "pipe" : "ignore", "ignore", "pipe"],
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      done({ ok: false, error: `${cmd} timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    if (child.stderr) {
+      child.stderr.on("data", (d) => {
+        if (errText.length < 1024) errText += String(d);
+      });
+    }
+    child.once("error", (err) => {
+      done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    });
+    child.once("close", (code) => {
+      if (code === 0) {
+        done({ ok: true });
+      } else {
+        done({ ok: false, error: errText.trim() || `${cmd} exited with code ${code}` });
+      }
+    });
+    if (inputBuf !== null && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(inputBuf);
+    }
+  });
+}
+
+/**
+ * Opens a strictly validated http(s) URL in the OS default browser with zero shell interpolation.
+ */
+export async function openOsExternalUrl(rawUrl) {
+  const safeHref = parseSafeExternalHttpUrl(rawUrl);
+  if (!safeHref) {
+    return { ok: false, error: "仅允许打开合法的 http:// 或 https:// 外部链接（禁止凭据及危险协议）。" };
+  }
+  if (process.platform === "win32") {
+    return runProcessWithStdin(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        "Start-Process -FilePath ([Environment]::GetEnvironmentVariable('RP_OPEN_URL'))",
+      ],
+      { env: { ...process.env, RP_OPEN_URL: safeHref }, timeoutMs: 6000 }
+    );
+  }
+  if (process.platform === "darwin") {
+    return runProcessWithStdin("open", [safeHref], { timeoutMs: 6000 });
+  }
+  return runProcessWithStdin("xdg-open", [safeHref], { timeoutMs: 6000 });
+}
+
+/**
+ * Writes lossless UTF-8 text to the OS clipboard via stdin pipe (zero temp files, zero shell injection).
+ */
+export async function writeOsClipboardText(text) {
+  if (typeof text !== "string") {
+    return { ok: false, error: "剪贴板文本必须为字符串。" };
+  }
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length > MAX_OS_CLIPBOARD_BYTES) {
+    return { ok: false, error: "复制文本超过 1 MiB 上限。" };
+  }
+  if (process.platform === "win32") {
+    return runProcessWithStdin(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        "[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); $t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetDataObject($t,$true,8,40)",
+      ],
+      { inputBuf: buf, timeoutMs: 6000 }
+    );
+  }
+  if (process.platform === "darwin") {
+    return runProcessWithStdin("pbcopy", [], { inputBuf: buf, timeoutMs: 5000 });
+  }
+  const linuxCandidates = [
+    ["wl-copy", []],
+    ["xclip", ["-selection", "clipboard"]],
+    ["xsel", ["--clipboard", "--input"]],
+  ];
+  let lastErr = "未检测到可用的系统剪贴板工具（wl-copy / xclip / xsel）。";
+  for (const [cmd, args] of linuxCandidates) {
+    const res = await runProcessWithStdin(cmd, args, { inputBuf: buf, timeoutMs: 5000 });
+    if (res.ok) return res;
+    if (res.error) lastErr = res.error;
+  }
+  return { ok: false, error: lastErr };
 }
