@@ -704,6 +704,7 @@ export function defaultState() {
       lastError: null,
     },
     settings: normalizeSettings(),
+    viewStates: {},
     updatedAt: new Date().toISOString(),
   };
 }
@@ -726,6 +727,7 @@ export function readState() {
         ...(parsed.updateInfo && typeof parsed.updateInfo === "object" ? parsed.updateInfo : {}),
       },
       settings: normalizeSettings(parsed.settings),
+      viewStates: cloneSafeViewStatesMap(parsed.viewStates),
     };
   } catch (err) {
     // Preserve corrupt state file for debugging instead of silently losing it
@@ -1348,6 +1350,151 @@ function pruneDirectory(dirPath, maxEntries, maxBytes = Infinity, skipNames = ne
 
 export const MAX_EXTERNAL_URL_CHARS = 4096;
 export const MAX_OS_CLIPBOARD_BYTES = 1024 * 1024; // 1 MiB UTF-8 cap
+export const MAX_VIEW_STATES = 60;
+
+const RESERVED_VIEW_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function normalizeViewKey(rawKey) {
+  if (typeof rawKey !== "string") return "";
+  const trimmed = rawKey.trim();
+  if (!trimmed || trimmed.length > 320 || /[\u0000-\u001f\u007f]/.test(trimmed)) return "";
+  if (
+    RESERVED_VIEW_KEYS.has(trimmed.toLowerCase()) ||
+    Object.prototype.hasOwnProperty.call(Object.prototype, trimmed)
+  ) {
+    return "";
+  }
+  // Normalize Windows drive-letter casing so C:\foo and c:\foo share one key
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed.replace(/\//g, "\\").toLowerCase();
+  }
+  return trimmed;
+}
+
+function cloneSafeViewStatesMap(rawMap) {
+  const out = Object.create(null);
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+  for (const [rawK, rawV] of Object.entries(rawMap)) {
+    const k = normalizeViewKey(rawK);
+    if (!k || !rawV || typeof rawV !== "object" || Array.isArray(rawV)) continue;
+    out[k] = rawV;
+  }
+  return out;
+}
+
+function viewStatesEqual(a, b) {
+  if (!a || !b) return false;
+  const ka = Object.keys(a).filter((k) => k !== "updatedAt");
+  const kb = Object.keys(b).filter((k) => k !== "updatedAt");
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+export function sanitizeViewState(raw = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  const num = (k, min, max, round = false) => {
+    const rawVal = raw[k];
+    if (typeof rawVal !== "number" && (typeof rawVal !== "string" || rawVal.trim() === "")) return;
+    const v = Number(rawVal);
+    if (Number.isFinite(v)) {
+      const clamped = Math.max(min, Math.min(max, v));
+      out[k] = round ? Math.round(clamped) : Number(clamped.toFixed(4));
+    }
+  };
+  const str = (k, maxLen = 128, re = null) => {
+    if (typeof raw[k] !== "string") return;
+    const s = raw[k].slice(0, maxLen);
+    if (/[\u0000-\u001f\u007f]/.test(s)) return;
+    if (re && !re.test(s)) return;
+    out[k] = s;
+  };
+  const bool = (k) => {
+    if (typeof raw[k] === "boolean") out[k] = raw[k];
+  };
+  num("scrollY", 0, 5_000_000, true);
+  num("scrollX", 0, 5_000_000, true);
+  num("ratioY", 0, 1, false);
+  num("outerScrollTop", 0, 5_000_000, true);
+  num("outerScrollLeft", 0, 5_000_000, true);
+  num("pageIdx", 0, 100_000, true);
+  num("pageFrac", 0, 1, false);
+  num("slideIdx", 0, 10_000, true);
+  num("xlPage", 0, 1_000_000, true);
+  num("xlPageSize", 10, 500, true);
+  num("xlSortCol", -1, 10_000, true);
+  num("zoom", 0.1, 4, false);
+  str("zoomMode", 16, /^(?:fit|custom|num)$/);
+  str("htmlMode", 24, /^(?:auto|native|fill|deck|desktop|w1280|w1440|w1600|w1920|mobile|source)$/);
+  str("hash", 256, /^(?:|#[^\s\u0000-\u001f\u007f]{1,240})$/);
+  str("xlSheet", 128);
+  str("xlSortDir", 12, /^(?:none|asc|desc)$/);
+  str("xlSearch", 256);
+  bool("xlHasHeader");
+  bool("xlWrapCells");
+  bool("pptShowThumbs");
+  bool("pptShowNotes");
+  if (Object.keys(out).length === 0) return null;
+  out.updatedAt = Date.now();
+  return out;
+}
+
+export function getViewState(primaryKey, fallbackKey = "") {
+  const k1 = normalizeViewKey(primaryKey);
+  const k2 = normalizeViewKey(fallbackKey);
+  if (!k1 && !k2) return null;
+  const st = readState();
+  const map = cloneSafeViewStatesMap(st.viewStates);
+  const raw =
+    (k1 && Object.prototype.hasOwnProperty.call(map, k1) ? map[k1] : null) ||
+    (k2 && Object.prototype.hasOwnProperty.call(map, k2) ? map[k2] : null);
+  return raw ? sanitizeViewState(raw) : null;
+}
+
+export function saveViewState(primaryKey, patch = {}, { fallbackKey = "" } = {}) {
+  const k1 = normalizeViewKey(primaryKey);
+  const k2 = normalizeViewKey(fallbackKey);
+  if (!k1 && !k2) return null;
+  const cleanPatch = sanitizeViewState(patch);
+  if (!cleanPatch) return null;
+  return withSyncFileLock("state", () => {
+    const st = readState();
+    const map = cloneSafeViewStatesMap(st.viewStates);
+    let changed = false;
+    const mergeKey = (k) => {
+      if (!k) return;
+      const existing = Object.prototype.hasOwnProperty.call(map, k) ? sanitizeViewState(map[k]) : null;
+      const merged = { ...(existing || {}), ...cleanPatch, updatedAt: Date.now() };
+      if (!existing || !viewStatesEqual(existing, merged)) {
+        map[k] = merged;
+        changed = true;
+      }
+    };
+    mergeKey(k1);
+    if (k2 && k2 !== k1) mergeKey(k2);
+
+    // Bounded LRU eviction to keep state.json tiny and fast
+    const keys = Object.keys(map);
+    if (keys.length > MAX_VIEW_STATES) {
+      keys.sort((a, b) => (Number(map[b]?.updatedAt) || 0) - (Number(map[a]?.updatedAt) || 0));
+      for (const oldKey of keys.slice(MAX_VIEW_STATES)) {
+        delete map[oldKey];
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeState({
+        ...st,
+        viewStates: map,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return map[k1 || k2] || cleanPatch;
+  });
+}
 
 /**
  * Strictly validates an external web URL for system-browser launch.

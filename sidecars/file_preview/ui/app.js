@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.7" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.8" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -595,7 +595,7 @@ function syncSettingsUi() {
   }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.7";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.8";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -609,8 +609,16 @@ async function applySettings(partial, persist = true) {
       appState.settings.maxOpenTabs = Math.max(1, Math.min(8, Math.round(n)));
     }
   }
+  const prevLayout = appState.settings.layoutMode;
   if (partial.layoutMode === "tabs" || partial.layoutMode === "split") {
     appState.settings.layoutMode = partial.layoutMode;
+  }
+  if (prevLayout !== appState.settings.layoutMode) {
+    for (const t of appState.tabs) {
+      if (prevLayout === "split" || t.id === appState.activeTabId) {
+        captureAndFlushTab(t);
+      }
+    }
   }
   if (partial.autoUpdate !== undefined) {
     appState.settings.autoUpdate = Boolean(partial.autoUpdate);
@@ -630,6 +638,17 @@ async function applySettings(partial, persist = true) {
 
   renderTabBar();
   syncSettingsUi();
+  if (prevLayout !== appState.settings.layoutMode) {
+    requestAnimationFrame(() => {
+      for (const t of getVisibleTabs()) {
+        try {
+          t.restoreViewState?.();
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }
 
   if (persist) {
     try {
@@ -643,6 +662,108 @@ async function applySettings(partial, persist = true) {
       // ignore offline persist failure
     }
   }
+}
+
+function getVisibleTabs() {
+  return appState.settings.layoutMode === "split"
+    ? appState.tabs
+    : appState.tabs.filter((t) => t.id === appState.activeTabId);
+}
+
+function viewStateSignature(vs) {
+  if (!vs || typeof vs !== "object") return "";
+  const entries = Object.entries(vs)
+    .filter(([k, v]) => k !== "updatedAt" && v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
+function flushTabViewState(tab) {
+  if (!tab) return Promise.resolve();
+  clearTimeout(tab.viewStateSaveTimer);
+  tab.viewStateSaveTimer = null;
+  const key = tab.viewStateKey || tab.canonicalKey || tab.path;
+  if (!key || !tab.viewState || Object.keys(tab.viewState).length === 0) return Promise.resolve();
+  const sig = `${key}|${viewStateSignature(tab.viewState)}`;
+  if (sig === tab.lastViewStateFlushSig) return Promise.resolve();
+  tab.lastViewStateFlushSig = sig;
+  tab.lastViewStateFlushAt = performance.now();
+  return apiPost("/api/view-state", {
+    action: "save",
+    key,
+    viewState: { ...tab.viewState },
+  }).catch(() => {});
+}
+
+function scheduleSaveTabViewState(tab, patch, { immediate = false, fromIframe = false } = {}) {
+  if (!tab || !patch || typeof patch !== "object") return;
+  const merged = { ...(tab.viewState || {}) };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    merged[k] = v;
+  }
+  tab.viewState = merged;
+  const key = tab.viewStateKey || tab.canonicalKey || tab.path;
+  const sig = `${key}|${viewStateSignature(merged)}`;
+  if (sig === tab.lastViewStateFlushSig) return;
+  // Never allow an untrusted iframe to bypass minimum flush throttling (prevents disk I/O DoS)
+  const allowImmediate =
+    Boolean(immediate) &&
+    (!fromIframe || tab.lastViewStateFlushAt === 0 || performance.now() - tab.lastViewStateFlushAt >= 350);
+  if (allowImmediate) {
+    void flushTabViewState(tab);
+    return;
+  }
+  clearTimeout(tab.viewStateSaveTimer);
+  const myGen = tab.loadGen;
+  tab.viewStateSaveTimer = setTimeout(() => {
+    if (tab.loadGen !== myGen || !appState.tabs.includes(tab)) return;
+    void flushTabViewState(tab);
+  }, 450);
+}
+
+function captureAndFlushTab(tab) {
+  if (!tab) return Promise.resolve();
+  try {
+    tab.captureViewState?.();
+  } catch {
+    // ignore
+  }
+  return flushTabViewState(tab);
+}
+
+function applySavedViewStateToTab(tab, vs) {
+  if (!tab) return;
+  tab.viewState = vs && typeof vs === "object" ? { ...vs } : {};
+  tab.viewStateHydrated = true;
+  if (!vs || typeof vs !== "object") return;
+  const st = tab.state;
+  if (["fill", "deck", "desktop", "mobile"].includes(vs.htmlMode)) {
+    st.htmlViewMode = vs.htmlMode;
+  }
+  if (vs.zoomMode === "fit") {
+    st.htmlZoom = "fit";
+    st.pptZoom = "fit";
+    st.docxZoom = "fit";
+    st.pdfZoom = "fit";
+  } else if (Number.isFinite(Number(vs.zoom))) {
+    const z = Number(vs.zoom);
+    if (z >= 0.1 && z <= 2) st.htmlZoom = z;
+    if (z >= 0.25 && z <= 2.5) st.pptZoom = z;
+    if (z >= 0.35 && z <= 2.2) st.docxZoom = z;
+    if (z >= 0.4 && z <= 3) st.pdfZoom = z;
+  }
+  if (Number.isInteger(vs.slideIdx) && vs.slideIdx >= 0) st.pptSlideIdx = vs.slideIdx;
+  if (typeof vs.pptShowThumbs === "boolean") st.pptShowThumbs = vs.pptShowThumbs;
+  if (typeof vs.pptShowNotes === "boolean") st.pptShowNotes = vs.pptShowNotes;
+  if (typeof vs.xlSheet === "string" && vs.xlSheet) st.excelSheet = vs.xlSheet;
+  if (Number.isInteger(vs.xlPage) && vs.xlPage >= 0) st.excelPage = vs.xlPage;
+  if ([50, 100, 200].includes(vs.xlPageSize)) st.excelPageSize = vs.xlPageSize;
+  if (typeof vs.xlHasHeader === "boolean") st.excelHasHeader = vs.xlHasHeader;
+  if (typeof vs.xlWrapCells === "boolean") st.excelWrapCells = vs.xlWrapCells;
+  if (Number.isInteger(vs.xlSortCol) && vs.xlSortCol >= -1) st.excelSortCol = vs.xlSortCol;
+  if (["none", "asc", "desc"].includes(vs.xlSortDir)) st.excelSortDir = vs.xlSortDir;
+  if (typeof vs.xlSearch === "string") st.excelSearch = vs.xlSearch;
 }
 
 function createTabSession(filePath, mode = "auto") {
@@ -702,6 +823,14 @@ function createTabSession(filePath, mode = "auto") {
     lastReqSeq: 0,
     lastCommittedReqSeq: 0,
     cleanup: null,
+    viewStateKey: "",
+    viewState: {},
+    viewStateHydrated: false,
+    viewStateSaveTimer: null,
+    lastViewStateFlushAt: 0,
+    lastViewStateFlushSig: "",
+    captureViewState: null,
+    restoreViewState: null,
     paneEl,
     headerEl,
     toolbarEl,
@@ -777,6 +906,8 @@ function renderPaneHeader(tab) {
 }
 
 function clearPaneViewer(tab) {
+  tab.captureViewState = null;
+  tab.restoreViewState = null;
   if (typeof tab.cleanup === "function") {
     try {
       tab.cleanup();
@@ -798,6 +929,9 @@ function clearPaneViewer(tab) {
 }
 
 function destroyTab(tab) {
+  void captureAndFlushTab(tab);
+  clearTimeout(tab.viewStateSaveTimer);
+  tab.viewStateSaveTimer = null;
   tab.loadGen++;
   clearPaneViewer(tab);
   tab.state.pptImageCache.clear();
@@ -914,6 +1048,11 @@ function updateStageVisibility() {
 function activateTab(tabId) {
   const tab = appState.tabs.find((t) => t.id === tabId);
   if (!tab) return;
+  const prevTab = getActiveTab();
+  const isSwitch = Boolean(prevTab && prevTab.id !== tab.id);
+  if (isSwitch) {
+    void captureAndFlushTab(prevTab);
+  }
   appState.activeTabId = tab.id;
   tab.lastUsedAt = Date.now();
   for (const t of appState.tabs) {
@@ -923,6 +1062,16 @@ function activateTab(tabId) {
   renderTabBar();
   renderFileLists();
   updateStageVisibility();
+  if (isSwitch) {
+    requestAnimationFrame(() => {
+      if (appState.activeTabId !== tab.id && appState.settings.layoutMode !== "split") return;
+      try {
+        tab.restoreViewState?.();
+      } catch {
+        // ignore
+      }
+    });
+  }
 }
 
 function togglePinTab(tabId) {
@@ -1333,7 +1482,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.7")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.8")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -1419,6 +1568,9 @@ async function loadTabContent(tab, opts = {}) {
     }
 
     try {
+      if (isRefresh) {
+        await captureAndFlushTab(tab);
+      }
       const res = await apiPost("/api/preview", {
         path: tab.path,
         mode,
@@ -1506,6 +1658,10 @@ async function loadTabContent(tab, opts = {}) {
       targetTab.mtimeMs = res.meta.mtimeMs;
       targetTab.meta = res.meta;
       targetTab.data = res.data;
+      targetTab.viewStateKey = res.meta.viewStateKey || resolvedCanonKey || res.meta.path || targetTab.path;
+      if (!targetTab.viewStateHydrated) {
+        applySavedViewStateToTab(targetTab, res.meta.viewState || null);
+      }
 
       if (res.meta.capabilities) {
         appState.capabilities = res.meta.capabilities;
@@ -2102,7 +2258,7 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
     ? Boolean(st.htmlAllowScripts && docOptInKey && st.remoteJsOptInKey === docOptInKey)
     : Boolean(st.htmlAllowScripts);
 
-  if (!isRefresh) {
+  if (!isRefresh && !["fill", "deck", "desktop", "mobile"].includes(tab.viewState?.htmlMode)) {
     const stageW = tab.mountEl.clientWidth || els.stage.clientWidth || 500;
     st.htmlViewMode = data.isPresentation && stageW < 920 ? "deck" : "fill";
     st.htmlZoom = "fit";
@@ -2157,6 +2313,9 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
       btn.addEventListener("click", () => {
         st.htmlViewMode = btn.dataset.hm;
         st.htmlZoom = "fit";
+        if (st.htmlViewMode !== "source") {
+          scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "fit" });
+        }
         if (tab.data && tab.meta) {
           renderHtmlViewer(tab, tab.data, tab.meta, true);
         }
@@ -2167,12 +2326,15 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
         const act = btn.dataset.hz;
         if (act === "fit") {
           st.htmlZoom = "fit";
+          scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "fit" });
         } else if (act === "100") {
           st.htmlZoom = 1;
+          scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "custom", zoom: 1 });
         } else {
           const cur = typeof st.htmlZoom === "number" ? st.htmlZoom : lastScale;
           const delta = act === "in" ? 0.15 : -0.15;
           st.htmlZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+          scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "custom", zoom: st.htmlZoom });
         }
         if (applyScaleRef) applyScaleRef();
       });
@@ -2348,10 +2510,79 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   };
   applyScaleRef = applyScale;
 
+  const onWrapScroll = () => {
+    if (document.hidden || wrap.clientHeight <= 40 || wrap.clientWidth <= 40) return;
+    scheduleSaveTabViewState(tab, {
+      outerScrollTop: Math.max(0, Math.round(wrap.scrollTop || 0)),
+      outerScrollLeft: Math.max(0, Math.round(wrap.scrollLeft || 0)),
+      htmlMode: st.htmlViewMode,
+      zoomMode: st.htmlZoom === "fit" ? "fit" : "custom",
+      zoom: typeof st.htmlZoom === "number" ? st.htmlZoom : undefined,
+    });
+  };
+  wrap.addEventListener("scroll", onWrapScroll, { passive: true });
+
+  const restoreHtmlView = () => {
+    const vs = tab.viewState;
+    if (!vs) return;
+    if (Number(vs.outerScrollTop) > 0) wrap.scrollTop = Number(vs.outerScrollTop);
+    if (Number(vs.outerScrollLeft) > 0) wrap.scrollLeft = Number(vs.outerScrollLeft);
+    if (
+      iframe.contentWindow &&
+      iframe._rpReplyToken &&
+      (Number(vs.scrollY) > 0 || Number(vs.scrollX) > 0 || Number(vs.ratioY) > 0 || vs.hash)
+    ) {
+      try {
+        iframe.contentWindow.postMessage(
+          {
+            __rpReply: iframe._rpReplyToken,
+            type: "restore-view-state",
+            state: {
+              scrollY: Number(vs.scrollY) || 0,
+              scrollX: Number(vs.scrollX) || 0,
+              ratioY: Number(vs.ratioY) || 0,
+              hash: typeof vs.hash === "string" ? vs.hash : "",
+            },
+          },
+          "*"
+        );
+      } catch {
+        // ignore
+      }
+    }
+  };
+  if (isRefresh) {
+    iframe.addEventListener(
+      "load",
+      () => {
+        restoreHtmlView();
+      },
+      { once: true }
+    );
+  }
+  tab.captureViewState = () => {
+    const patch = {
+      htmlMode: st.htmlViewMode,
+      zoomMode: st.htmlZoom === "fit" ? "fit" : "custom",
+      ...(typeof st.htmlZoom === "number" ? { zoom: st.htmlZoom } : {}),
+    };
+    if (wrap.clientHeight > 40 && wrap.clientWidth > 40) {
+      patch.outerScrollTop = Math.max(0, Math.round(wrap.scrollTop || 0));
+      patch.outerScrollLeft = Math.max(0, Math.round(wrap.scrollLeft || 0));
+    }
+    tab.viewState = { ...(tab.viewState || {}), ...patch };
+  };
+  tab.restoreViewState = restoreHtmlView;
+
   applyScale();
+  requestAnimationFrame(() => {
+    if (Number(tab.viewState?.outerScrollTop) > 0) wrap.scrollTop = Number(tab.viewState.outerScrollTop);
+    if (Number(tab.viewState?.outerScrollLeft) > 0) wrap.scrollLeft = Number(tab.viewState.outerScrollLeft);
+  });
   const ro = new ResizeObserver(applyScale);
   ro.observe(wrap);
   tab.cleanup = () => {
+    wrap.removeEventListener("scroll", onWrapScroll);
     ro.disconnect();
     try {
       iframe.srcdoc = "";
@@ -2450,6 +2681,20 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
     if (scaler) scaler.style.transform = `scale(${scale})`;
   }
 
+  const savePptState = (immediate = false) => {
+    scheduleSaveTabViewState(
+      tab,
+      {
+        slideIdx: st.pptSlideIdx,
+        zoomMode: st.pptZoom === "fit" ? "fit" : "custom",
+        zoom: typeof st.pptZoom === "number" ? st.pptZoom : undefined,
+        pptShowThumbs: Boolean(st.pptShowThumbs),
+        pptShowNotes: Boolean(st.pptShowNotes),
+      },
+      { immediate }
+    );
+  };
+
   const updateToolbar = () => {
     const cur = st.pptSlideIdx + 1;
     tab.toolbarEl.classList.remove("hidden");
@@ -2496,18 +2741,21 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
       st.pptZoom = "fit";
       updateSlideLayout();
       updateToolbar();
+      savePptState(false);
     });
     tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
       const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
       st.pptZoom = Math.max(0.25, +(curS - 0.15).toFixed(2));
       updateSlideLayout();
       updateToolbar();
+      savePptState(false);
     });
     tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
       const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
       st.pptZoom = Math.min(2.5, +(curS + 0.15).toFixed(2));
       updateSlideLayout();
       updateToolbar();
+      savePptState(false);
     });
     tab.toolbarEl.querySelector("[data-role='thumbs']")?.addEventListener("click", () => {
       st.pptShowThumbs = !st.pptShowThumbs;
@@ -2515,12 +2763,14 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
       if (st.pptShowThumbs) loadVisibleThumbnails();
       updateSlideLayout();
       updateToolbar();
+      savePptState(false);
     });
     tab.toolbarEl.querySelector("[data-role='notes']")?.addEventListener("click", () => {
       st.pptShowNotes = !st.pptShowNotes;
       notesEl.classList.toggle("hidden", !st.pptShowNotes);
       updateSlideLayout();
       updateToolbar();
+      savePptState(false);
     });
     tab.toolbarEl.querySelector("[data-role='switch']")?.addEventListener("click", () => {
       loadTabContent(tab, { mode: isOffice ? "fast" : "office" });
@@ -2583,6 +2833,7 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
       <div class="ppt-notes-body">${escapeHtml(slide.notes || "（本页无演讲备注）")}</div>
     `;
     updateToolbar();
+    savePptState(false);
 
     if (isOffice) {
       try {
@@ -2623,6 +2874,20 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
   window.addEventListener("keydown", onKeyDown);
   const ro = new ResizeObserver(updateSlideLayout);
   ro.observe(stageEl);
+
+  tab.captureViewState = () => {
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      slideIdx: st.pptSlideIdx,
+      zoomMode: st.pptZoom === "fit" ? "fit" : "custom",
+      ...(typeof st.pptZoom === "number" ? { zoom: st.pptZoom } : {}),
+      pptShowThumbs: Boolean(st.pptShowThumbs),
+      pptShowNotes: Boolean(st.pptShowNotes),
+    };
+  };
+  tab.restoreViewState = () => {
+    updateSlideLayout();
+  };
 
   tab.cleanup = () => {
     window.removeEventListener("keydown", onKeyDown);
@@ -2698,34 +2963,116 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
       st.docxZoom = "fit";
       applyScale();
       updateToolbar();
+      scheduleSaveTabViewState(tab, { zoomMode: "fit" });
     });
     tab.toolbarEl.querySelector("[data-role='z100']")?.addEventListener("click", () => {
       st.docxZoom = 1;
       applyScale();
       updateToolbar();
+      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: 1 });
     });
     tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
       const base = typeof st.docxZoom === "number" ? st.docxZoom : 0.8;
       st.docxZoom = Math.max(0.35, +(base - 0.15).toFixed(2));
       applyScale();
       updateToolbar();
+      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.docxZoom });
     });
     tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
       const base = typeof st.docxZoom === "number" ? st.docxZoom : 0.8;
       st.docxZoom = Math.min(2.2, +(base + 0.15).toFixed(2));
       applyScale();
       updateToolbar();
+      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.docxZoom });
     });
     tab.toolbarEl.querySelector("[data-role='office']")?.addEventListener("click", () => {
       loadTabContent(tab, { mode: "office" });
     });
   };
 
+  let docxUserMoved = false;
+  let docxRestoring = false;
+  const markDocxUser = () => {
+    docxUserMoved = true;
+  };
+  const restoreDocxScroll = (force = false) => {
+    if (!force && docxUserMoved) return;
+    if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const vs = tab.viewState;
+    if (!vs) return;
+    const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const sy = Number(vs.scrollY) || 0;
+    const sx = Math.max(0, Math.round(Number(vs.scrollX) || 0));
+    const ry = Number(vs.ratioY) || 0;
+    let targetY = 0;
+    if (sy > 0 && sy <= maxY + 40) targetY = Math.min(Math.round(sy), maxY);
+    else if (ry > 0 && maxY > 0) targetY = Math.round(Math.min(1, Math.max(0, ry)) * maxY);
+    else if (sy > 0) targetY = Math.round(sy);
+    if (targetY > 0 || sx > 0) {
+      docxRestoring = true;
+      scroll.scrollTop = targetY;
+      scroll.scrollLeft = sx;
+      setTimeout(() => {
+        docxRestoring = false;
+      }, 60);
+    }
+  };
+  const onDocxScroll = () => {
+    if (docxRestoring || document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const sy = Math.max(0, Math.round(scroll.scrollTop || 0));
+    const sx = Math.max(0, Math.round(scroll.scrollLeft || 0));
+    scheduleSaveTabViewState(tab, {
+      scrollY: sy,
+      scrollX: sx,
+      ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+      zoomMode: st.docxZoom === "fit" ? "fit" : "custom",
+      zoom: typeof st.docxZoom === "number" ? st.docxZoom : undefined,
+    });
+  };
+  scroll.addEventListener("wheel", markDocxUser, { passive: true });
+  scroll.addEventListener("touchstart", markDocxUser, { passive: true });
+  scroll.addEventListener("pointerdown", markDocxUser, { passive: true });
+  scroll.addEventListener("scroll", onDocxScroll, { passive: true });
+  tab.captureViewState = () => {
+    if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const sy = Math.max(0, Math.round(scroll.scrollTop || 0));
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      scrollY: sy,
+      scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+      ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+      zoomMode: st.docxZoom === "fit" ? "fit" : "custom",
+      ...(typeof st.docxZoom === "number" ? { zoom: st.docxZoom } : {}),
+    };
+  };
+  tab.restoreViewState = () => {
+    applyScale();
+    restoreDocxScroll(true);
+  };
+
   updateToolbar();
-  requestAnimationFrame(applyScale);
+  requestAnimationFrame(() => {
+    applyScale();
+    restoreDocxScroll(false);
+  });
+  const docxSettleTimer = setTimeout(() => {
+    if (myGen === tab.loadGen && !docxUserMoved) {
+      applyScale();
+      restoreDocxScroll(false);
+    }
+  }, 180);
   const ro = new ResizeObserver(applyScale);
   ro.observe(scroll);
-  tab.cleanup = () => ro.disconnect();
+  tab.cleanup = () => {
+    clearTimeout(docxSettleTimer);
+    scroll.removeEventListener("wheel", markDocxUser);
+    scroll.removeEventListener("touchstart", markDocxUser);
+    scroll.removeEventListener("pointerdown", markDocxUser);
+    scroll.removeEventListener("scroll", onDocxScroll);
+    ro.disconnect();
+  };
 }
 
 // =========================================================================
@@ -2758,7 +3105,15 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
   let resizeTimer = null;
   let lastLayoutWidth = 0;
   let cachedFirstPage = null;
-  let lastValidAnchor = { pageIdx: 0, frac: 0 };
+  let pdfRestoring = false;
+  let lastValidAnchor = {
+    pageIdx: Number.isInteger(tab.viewState?.pageIdx)
+      ? Math.max(0, Math.min(numPages - 1, tab.viewState.pageIdx))
+      : 0,
+    frac: Number.isFinite(Number(tab.viewState?.pageFrac))
+      ? Math.max(0, Math.min(1, Number(tab.viewState.pageFrac)))
+      : 0,
+  };
   const activeTasks = new Set();
   const pageWraps = [];
   const MAX_RENDERED_CANVASES = 10;
@@ -2788,7 +3143,11 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
     if (!anchor || !pageWraps.length) return;
     const w = pageWraps[Math.max(0, Math.min(pageWraps.length - 1, anchor.pageIdx))];
     if (!w) return;
+    pdfRestoring = true;
     scroll.scrollTop = Math.round(w.offsetTop + w.offsetHeight * anchor.frac);
+    setTimeout(() => {
+      pdfRestoring = false;
+    }, 60);
   }
 
   function isInStrictViewport(wrap) {
@@ -3113,6 +3472,21 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
       { root: scroll, rootMargin: "350px 0px" }
     );
     scrollHandler = () => {
+      if (!pdfRestoring && !document.hidden && scroll.clientHeight > 40 && scroll.clientWidth > 40) {
+        const a = captureScrollAnchor();
+        const jumpEl = tab.toolbarEl.querySelector("[data-role='jump']");
+        if (jumpEl && document.activeElement !== jumpEl) {
+          jumpEl.value = String(a.pageIdx + 1);
+        }
+        scheduleSaveTabViewState(tab, {
+          pageIdx: a.pageIdx,
+          pageFrac: Number(a.frac.toFixed(4)),
+          scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+          scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+          zoomMode: st.pdfZoom === "fit" ? "fit" : "custom",
+          zoom: typeof st.pdfZoom === "number" ? st.pdfZoom : undefined,
+        });
+      }
       if (scrollRaf || deferredWraps.size === 0) return;
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -3138,7 +3512,7 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
     tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
         <span class="tb-label">共 ${numPages} 页</span>
-        <input class="tb-input tb-num" data-role="jump" type="number" min="1" max="${numPages}" value="1" />
+        <input class="tb-input tb-num" data-role="jump" type="number" min="1" max="${numPages}" value="${lastValidAnchor.pageIdx + 1}" />
       </div>
       <div class="subtoolbar-group">
         <button class="tb-btn ${st.pdfZoom === "fit" ? "active" : ""}" data-role="fit">适应宽度</button>
@@ -3171,22 +3545,44 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
       st.pdfZoom = "fit";
       updateToolbar();
       renderAllPages();
+      scheduleSaveTabViewState(tab, { zoomMode: "fit" });
     });
     tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
       const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : 1;
       st.pdfZoom = Math.max(0.4, +(cur - 0.2).toFixed(2));
       updateToolbar();
       renderAllPages();
+      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.pdfZoom });
     });
     tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
       const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : 1;
       st.pdfZoom = Math.min(3.0, +(cur + 0.2).toFixed(2));
       updateToolbar();
       renderAllPages();
+      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.pdfZoom });
     });
     tab.toolbarEl.querySelector("[data-role='fast']")?.addEventListener("click", () => {
       loadTabContent(tab, { mode: "fast" });
     });
+  };
+
+  tab.captureViewState = () => {
+    if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const a = captureScrollAnchor();
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      pageIdx: a.pageIdx,
+      pageFrac: Number(a.frac.toFixed(4)),
+      scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+      zoomMode: st.pdfZoom === "fit" ? "fit" : "custom",
+      ...(typeof st.pdfZoom === "number" ? { zoom: st.pdfZoom } : {}),
+    };
+  };
+  tab.restoreViewState = () => {
+    if (scroll.scrollTop <= 2 && (lastValidAnchor.pageIdx > 0 || lastValidAnchor.frac > 0.01)) {
+      restoreScrollAnchor(lastValidAnchor);
+    }
   };
 
   updateToolbar();
@@ -3200,8 +3596,28 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
 
 function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
   const st = tab.state;
-  st.excelSheet = initialData.activeSheet;
-  st.excelPage = initialData.page || 0;
+  const savedVS = tab.viewState && typeof tab.viewState === "object" ? tab.viewState : null;
+  const desiredSheet = st.excelSheet || initialData.activeSheet;
+  const desiredPage = Number.isInteger(st.excelPage) && st.excelPage >= 0 ? st.excelPage : 0;
+  const sheetDiff =
+    Boolean(desiredSheet && desiredSheet !== initialData.activeSheet && (initialData.sheetNames || []).includes(desiredSheet));
+  const needsSavedRequery =
+    Boolean(savedVS) &&
+    (sheetDiff ||
+      (desiredPage > 0 && desiredPage !== (initialData.page || 0)) ||
+      (st.excelPageSize && st.excelPageSize !== initialData.pageSize) ||
+      Boolean(st.excelSearch && !initialData.search) ||
+      (st.excelSortCol >= 0 &&
+        st.excelSortDir !== "none" &&
+        (st.excelSortCol !== initialData.sortCol || st.excelSortDir !== initialData.sortDir)) ||
+      (typeof savedVS.xlHasHeader === "boolean" && Boolean(st.excelHasHeader) !== Boolean(initialData.hasHeader)));
+  if (needsSavedRequery) {
+    st.excelSheet = sheetDiff ? desiredSheet : initialData.activeSheet;
+    st.excelPage = desiredPage;
+  } else {
+    st.excelSheet = initialData.activeSheet;
+    st.excelPage = initialData.page || 0;
+  }
   const isCsv = Boolean(initialData.isDelimited);
 
   let currentData = initialData;
@@ -3209,6 +3625,10 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
   let selectedTd = null;
   let searchTimer = null;
   let isComposing = false;
+  let xlRestoringScroll = false;
+  let xlInitialScrollPending = Boolean(
+    savedVS && ((Number(savedVS.scrollY) || 0) > 0 || (Number(savedVS.scrollX) || 0) > 0)
+  );
 
   tab.toolbarEl.classList.remove("hidden");
   tab.toolbarEl.innerHTML = `
@@ -3267,8 +3687,27 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
   layout.appendChild(sheetBar);
   tab.mountEl.appendChild(layout);
 
+  function emitXlState(immediate = false) {
+    scheduleSaveTabViewState(
+      tab,
+      {
+        xlSheet: st.excelSheet || "",
+        xlPage: st.excelPage || 0,
+        xlPageSize: st.excelPageSize || 50,
+        xlHasHeader: Boolean(st.excelHasHeader),
+        xlWrapCells: Boolean(st.excelWrapCells),
+        xlSortCol: st.excelSortCol,
+        xlSortDir: st.excelSortDir || "none",
+        xlSearch: st.excelSearch || "",
+        scrollY: Math.max(0, Math.round(gridScroll.scrollTop || 0)),
+        scrollX: Math.max(0, Math.round(gridScroll.scrollLeft || 0)),
+      },
+      { immediate }
+    );
+  }
+
   let querySeq = 0;
-  async function queryGridOnly() {
+  async function queryGridOnly(isInitialRestore = false) {
     const myQuery = ++querySeq;
     const searchSnap = st.excelSearch;
     try {
@@ -3293,7 +3732,8 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
       tab.data = res.data;
       st.excelSheet = res.data.activeSheet;
       st.excelPage = res.data.page || 0;
-      paintTable(res.data, searchSnap);
+      paintTable(res.data, searchSnap, isInitialRestore);
+      if (!isInitialRestore) emitXlState(false);
     } catch (err) {
       if (myGen !== tab.loadGen || myQuery !== querySeq) return;
       setPaneNotice(tab, err instanceof Error ? err.message : String(err));
@@ -3326,7 +3766,7 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
     }
   }
 
-  function paintTable(data, searchTerm = st.excelSearch) {
+  function paintTable(data, searchTerm = st.excelSearch, allowSavedScroll = false) {
     currentData = data;
     selectedTd = null;
     selectedText = "";
@@ -3554,10 +3994,29 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
     });
 
     gridCanvas.replaceChildren(table);
-    gridScroll.scrollTop = 0;
+    if (allowSavedScroll && xlInitialScrollPending) {
+      xlInitialScrollPending = false;
+      const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
+      const sx = Math.max(0, Math.round(Number(tab.viewState?.scrollX) || 0));
+      xlRestoringScroll = true;
+      requestAnimationFrame(() => {
+        gridScroll.scrollTop = sy;
+        gridScroll.scrollLeft = sx;
+        setTimeout(() => {
+          xlRestoringScroll = false;
+        }, 60);
+      });
+    } else {
+      gridScroll.scrollTop = 0;
+    }
   }
 
-  paintTable(initialData, st.excelSearch);
+  if (needsSavedRequery) {
+    paintTable(initialData, st.excelSearch, false);
+    void queryGridOnly(true);
+  } else {
+    paintTable(initialData, st.excelSearch, true);
+  }
 
   const searchInput = tab.toolbarEl.querySelector("[data-role='search']");
   searchInput?.addEventListener("compositionstart", () => {
@@ -3592,6 +4051,7 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
     gridCanvas.querySelector(".excel-table")?.classList.toggle("wrap-cells", st.excelWrapCells);
     e.currentTarget.classList.toggle("active", st.excelWrapCells);
     e.currentTarget.textContent = st.excelWrapCells ? "已换行" : "单行紧凑";
+    emitXlState(false);
   });
 
   tab.toolbarEl.querySelector("[data-role='delim']")?.addEventListener("change", (e) => {
@@ -3627,8 +4087,49 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
     queryGridOnly();
   });
 
+  const onXlScroll = () => {
+    if (xlRestoringScroll || xlInitialScrollPending || document.hidden || gridScroll.clientHeight <= 40 || gridScroll.clientWidth <= 40) return;
+    emitXlState(false);
+  };
+  gridScroll.addEventListener("scroll", onXlScroll, { passive: true });
+  tab.captureViewState = () => {
+    if (gridScroll.clientHeight <= 40 || gridScroll.clientWidth <= 40) return;
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      xlSheet: st.excelSheet || "",
+      xlPage: st.excelPage || 0,
+      xlPageSize: st.excelPageSize || 50,
+      xlHasHeader: Boolean(st.excelHasHeader),
+      xlWrapCells: Boolean(st.excelWrapCells),
+      xlSortCol: st.excelSortCol,
+      xlSortDir: st.excelSortDir || "none",
+      xlSearch: st.excelSearch || "",
+      ...(xlInitialScrollPending
+        ? {}
+        : {
+            scrollY: Math.max(0, Math.round(gridScroll.scrollTop || 0)),
+            scrollX: Math.max(0, Math.round(gridScroll.scrollLeft || 0)),
+          }),
+    };
+  };
+  tab.restoreViewState = () => {
+    const vs = tab.viewState;
+    if (!vs) return;
+    const sy = Math.max(0, Math.round(Number(vs.scrollY) || 0));
+    const sx = Math.max(0, Math.round(Number(vs.scrollX) || 0));
+    if (sy > 0 || sx > 0) {
+      xlRestoringScroll = true;
+      gridScroll.scrollTop = sy;
+      gridScroll.scrollLeft = sx;
+      setTimeout(() => {
+        xlRestoringScroll = false;
+      }, 60);
+    }
+  };
+
   tab.cleanup = () => {
     clearTimeout(searchTimer);
+    gridScroll.removeEventListener("scroll", onXlScroll);
   };
 }
 
@@ -3667,6 +4168,25 @@ function renderMarkdownViewer(tab, data, meta) {
     pre.textContent = data.content || "";
     scroll.appendChild(pre);
     tab.mountEl.appendChild(scroll);
+    const onSrcScroll = () => {
+      if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+      scheduleSaveTabViewState(tab, { scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)) });
+    };
+    scroll.addEventListener("scroll", onSrcScroll, { passive: true });
+    tab.captureViewState = () => {
+      if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+      tab.viewState = { ...(tab.viewState || {}), scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)) };
+    };
+    tab.restoreViewState = () => {
+      const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
+      if (sy > 0) scroll.scrollTop = sy;
+    };
+    tab.cleanup = () => scroll.removeEventListener("scroll", onSrcScroll);
+    if (Number(tab.viewState?.scrollY) > 0) {
+      requestAnimationFrame(() => {
+        scroll.scrollTop = Number(tab.viewState.scrollY);
+      });
+    }
     return;
   }
 
@@ -3778,6 +4298,36 @@ function renderMarkdownViewer(tab, data, meta) {
   }
   scroll.appendChild(body);
   tab.mountEl.appendChild(scroll);
+  const onMdScroll = () => {
+    if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const sy = Math.max(0, Math.round(scroll.scrollTop || 0));
+    scheduleSaveTabViewState(tab, {
+      scrollY: sy,
+      ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+    });
+  };
+  scroll.addEventListener("scroll", onMdScroll, { passive: true });
+  tab.captureViewState = () => {
+    if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const sy = Math.max(0, Math.round(scroll.scrollTop || 0));
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      scrollY: sy,
+      ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+    };
+  };
+  tab.restoreViewState = () => {
+    const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
+    if (sy > 0) scroll.scrollTop = sy;
+  };
+  tab.cleanup = () => scroll.removeEventListener("scroll", onMdScroll);
+  if (Number(tab.viewState?.scrollY) > 0) {
+    requestAnimationFrame(() => {
+      scroll.scrollTop = Number(tab.viewState.scrollY);
+    });
+  }
   if (data.truncated) {
     setPaneNotice(tab, "文件较大，当前仅预览前 4 MB 内容。");
   }
@@ -3907,6 +4457,35 @@ function renderTextViewer(tab, data, meta) {
   pre.textContent = displayText;
   scroll.appendChild(pre);
   tab.mountEl.appendChild(scroll);
+  const onTextScroll = () => {
+    if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    scheduleSaveTabViewState(tab, {
+      scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+    });
+  };
+  scroll.addEventListener("scroll", onTextScroll, { passive: true });
+  tab.captureViewState = () => {
+    if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+    };
+  };
+  tab.restoreViewState = () => {
+    const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
+    const sx = Math.max(0, Math.round(Number(tab.viewState?.scrollX) || 0));
+    if (sy > 0) scroll.scrollTop = sy;
+    if (sx > 0) scroll.scrollLeft = sx;
+  };
+  tab.cleanup = () => scroll.removeEventListener("scroll", onTextScroll);
+  if (Number(tab.viewState?.scrollY) > 0 || Number(tab.viewState?.scrollX) > 0) {
+    requestAnimationFrame(() => {
+      if (Number(tab.viewState?.scrollY) > 0) scroll.scrollTop = Number(tab.viewState.scrollY);
+      if (Number(tab.viewState?.scrollX) > 0) scroll.scrollLeft = Number(tab.viewState.scrollX);
+    });
+  }
   if (data.truncated) {
     setPaneNotice(tab, "文本文件较大，当前仅预览前 4 MB 内容。");
   }
@@ -4012,7 +4591,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.7"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.8"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;
@@ -4259,11 +4838,38 @@ let lastSidecarBridgeNotifyAt = 0;
 window.addEventListener("message", (ev) => {
   const d = ev.data;
   if (!d || typeof d !== "object" || typeof d.__rpBridge !== "string" || !d.__rpBridge) return;
-  // Strictly accept messages ONLY from a currently visible & focused HTML iframe (never background tabs or unfocused panes!)
-  const visibleTabs =
-    appState.settings.layoutMode === "split"
-      ? appState.tabs
-      : appState.tabs.filter((t) => t.id === appState.activeTabId);
+  // Telemetry-only reading-position sync (nonce-authenticated against any mounted tab iframe so blur/pagehide/tab-switch flushes succeed!)
+  if (d.type === "view-state") {
+    let vsTab = null;
+    for (const t of appState.tabs) {
+      const ifr = t.mountEl?.querySelector("iframe.html-iframe");
+      if (ifr && ifr.contentWindow && ifr.contentWindow === ev.source && ifr._rpBridgeToken === d.__rpBridge) {
+        vsTab = t;
+        break;
+      }
+    }
+    if (!vsTab) return;
+    const sy = Number(d.scrollY);
+    const sx = Number(d.scrollX);
+    const ry = Number(d.ratioY);
+    const hash = typeof d.hash === "string" && /^#[^\s\u0000-\u001f\u007f]{1,240}$/.test(d.hash) ? d.hash : "";
+    scheduleSaveTabViewState(
+      vsTab,
+      {
+        scrollY: Number.isFinite(sy) ? Math.min(5_000_000, Math.max(0, Math.round(sy))) : 0,
+        scrollX: Number.isFinite(sx) ? Math.min(5_000_000, Math.max(0, Math.round(sx))) : 0,
+        ratioY: Number.isFinite(ry) ? Math.min(1, Math.max(0, Number(ry.toFixed(4)))) : 0,
+        hash,
+        htmlMode: vsTab.state.htmlViewMode,
+        zoomMode: vsTab.state.htmlZoom === "fit" ? "fit" : "custom",
+        zoom: typeof vsTab.state.htmlZoom === "number" ? vsTab.state.htmlZoom : undefined,
+      },
+      { immediate: Boolean(d.immediate), fromIframe: true }
+    );
+    return;
+  }
+  // Strictly accept privileged actions ONLY from a currently visible & focused HTML iframe (never background tabs or unfocused panes!)
+  const visibleTabs = getVisibleTabs();
   let matchedIframe = null;
   for (const t of visibleTabs) {
     const ifr = t.mountEl?.querySelector("iframe.html-iframe");
@@ -4544,7 +5150,22 @@ function scheduleNextPoll() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !pollInFlight) {
+  if (document.hidden) {
+    for (const t of getVisibleTabs()) {
+      void captureAndFlushTab(t);
+    }
+    return;
+  }
+  requestAnimationFrame(() => {
+    for (const t of getVisibleTabs()) {
+      try {
+        t.restoreViewState?.();
+      } catch {
+        // ignore
+      }
+    }
+  });
+  if (!pollInFlight) {
     clearTimeout(pollTimer);
     pollInFlight = true;
     pollStateAndWatch().finally(() => {
@@ -4553,6 +5174,41 @@ document.addEventListener("visibilitychange", () => {
     });
   }
 });
+window.addEventListener("pagehide", () => {
+  for (const t of getVisibleTabs()) {
+    void captureAndFlushTab(t);
+  }
+});
+try {
+  if (typeof ResizeObserver === "function" && document.documentElement) {
+    let sidecarCollapsed = false;
+    const sidecarVisRo = new ResizeObserver((entries) => {
+      const r = entries?.[0]?.contentRect;
+      if (!r) return;
+      const collapsed = r.width < 40 || r.height < 40;
+      if (collapsed && !sidecarCollapsed) {
+        sidecarCollapsed = true;
+        for (const t of getVisibleTabs()) {
+          void captureAndFlushTab(t);
+        }
+      } else if (!collapsed && sidecarCollapsed) {
+        sidecarCollapsed = false;
+        requestAnimationFrame(() => {
+          for (const t of getVisibleTabs()) {
+            try {
+              t.restoreViewState?.();
+            } catch {
+              // ignore
+            }
+          }
+        });
+      }
+    });
+    sidecarVisRo.observe(document.documentElement);
+  }
+} catch {
+  // ignore
+}
 
 async function boot() {
   setDrawerOpen(appState.drawerOpen);

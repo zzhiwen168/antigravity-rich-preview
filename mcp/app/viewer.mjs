@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.7";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.8";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -132,6 +132,18 @@ const state = {
   csvRawText: null,
   csvParsed: null,
   csvDetectedDelim: ",",
+  // Reading-position & view-state persistence across side-pane switch/reload
+  savedViewState: null,
+  liveViewState: {},
+  contentKey: "",
+  pendingToolViewStateByUri: new Map(),
+  activeViewCapture: null,
+  activeViewRestore: null,
+  viewStateSaveTimer: null,
+  viewStateDirty: false,
+  lastViewStateFlushAt: 0,
+  lastViewStateFlushSig: "",
+  htmlStageScrollHandler: null,
 };
 
 const PassthroughSchema = {
@@ -255,6 +267,8 @@ function showNotice(msg) {
 }
 
 function clearMount() {
+  state.activeViewCapture = null;
+  state.activeViewRestore = null;
   if (typeof state.cleanup === "function") {
     try {
       state.cleanup();
@@ -777,7 +791,277 @@ function decodeMinimalViewerEntities(str) {
     });
 }
 
-function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "") {
+function serializeSafeInitialViewState(vs) {
+  if (!vs || typeof vs !== "object") return "null";
+  const clean = {};
+  if (Number.isFinite(Number(vs.scrollY)) && Number(vs.scrollY) > 0) {
+    clean.scrollY = Math.min(5_000_000, Math.round(Number(vs.scrollY)));
+  }
+  if (Number.isFinite(Number(vs.scrollX)) && Number(vs.scrollX) > 0) {
+    clean.scrollX = Math.min(5_000_000, Math.round(Number(vs.scrollX)));
+  }
+  if (Number.isFinite(Number(vs.ratioY)) && Number(vs.ratioY) > 0) {
+    clean.ratioY = Math.min(1, Math.max(0, Number(Number(vs.ratioY).toFixed(4))));
+  }
+  if (typeof vs.hash === "string" && /^#[^\s\u0000-\u001f\u007f]{1,240}$/.test(vs.hash)) {
+    clean.hash = vs.hash;
+  }
+  if (Object.keys(clean).length === 0) return "null";
+  return JSON.stringify(clean).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+function fnv1a64SampleBytes(bytes) {
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const len = bytes.length;
+  const feed = (start, end) => {
+    for (let i = start; i < end; i++) {
+      h ^= BigInt(bytes[i]);
+      h = (h * prime) & mask;
+    }
+  };
+  if (len <= 9216) {
+    feed(0, len);
+  } else {
+    const mid = Math.floor((Math.floor(len / 2) - 1536) / 3) * 3;
+    const tail = Math.floor((len - 3072) / 3) * 3;
+    feed(0, 3072);
+    feed(Math.max(0, mid), Math.min(len, Math.max(0, mid) + 3072));
+    feed(Math.max(0, tail), Math.min(len, Math.max(0, tail) + 3072));
+  }
+  return h.toString(16).padStart(16, "0");
+}
+
+function fnv1a64SampleBase64AsBytes(b64) {
+  const clean = String(b64 || "").replace(/\s+/g, "");
+  if (!clean || clean.length < 4) return { len: 0, hex: "0000000000000000" };
+  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  const byteLen = Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+  if (byteLen <= 9216) {
+    return { len: byteLen, hex: fnv1a64SampleBytes(base64ToUint8Array(clean)) };
+  }
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const feedSlice = (byteOffset) => {
+    const b64Start = Math.floor(byteOffset / 3) * 4;
+    const chunk = clean.slice(b64Start, Math.min(clean.length, b64Start + 4096));
+    const aligned = chunk.slice(0, chunk.length - (chunk.length % 4));
+    if (!aligned) return;
+    const bin = atob(aligned);
+    for (let i = 0; i < bin.length; i++) {
+      h ^= BigInt(bin.charCodeAt(i));
+      h = (h * prime) & mask;
+    }
+  };
+  const mid = Math.floor((Math.floor(byteLen / 2) - 1536) / 3) * 3;
+  const tail = Math.floor((byteLen - 3072) / 3) * 3;
+  feedSlice(0);
+  feedSlice(Math.max(0, mid));
+  feedSlice(Math.max(0, tail));
+  return { len: byteLen, hex: h.toString(16).padStart(16, "0") };
+}
+
+function fnv1a64SampleText(text) {
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const s = String(text || "");
+  const len = s.length;
+  const feed = (start, end) => {
+    for (let i = start; i < end; i++) {
+      const code = s.charCodeAt(i);
+      h ^= BigInt(code & 0xff);
+      h = (h * prime) & mask;
+      h ^= BigInt((code >> 8) & 0xff);
+      h = (h * prime) & mask;
+    }
+  };
+  if (len <= 12288) {
+    feed(0, len);
+  } else {
+    const mid = Math.max(0, Math.floor(len / 2) - 2048);
+    feed(0, 4096);
+    feed(mid, Math.min(len, mid + 4096));
+    feed(Math.max(0, len - 4096), len);
+  }
+  return h.toString(16).padStart(16, "0");
+}
+
+function computeFastContentKey() {
+  try {
+    const safeName = String(state.file?.name || "file")
+      .replace(/[\u0000-\u001f\u007f|]/g, "_")
+      .slice(0, 140);
+    if ((state.category === "html" || state.category === "other") && typeof state.rawText === "string" && state.rawText.length > 0) {
+      return `ck_txt:${safeName}|${state.rawText.length}|${fnv1a64SampleText(state.rawText)}`;
+    }
+    if (state.rawBytes && state.rawBytes.length > 0) {
+      return `ck_bin:${safeName}|${state.rawBytes.length}|${fnv1a64SampleBytes(state.rawBytes)}`;
+    }
+    if (state.rawBase64 && state.rawBase64.length > 0) {
+      const { len, hex } = fnv1a64SampleBase64AsBytes(state.rawBase64);
+      if (len > 0) return `ck_bin:${safeName}|${len}|${hex}`;
+    }
+    if (state.serverBackedBlobKey) {
+      return `ck_srv:${safeName}|${state.serverBackedBytes || 0}|${String(state.serverBackedBlobKey).slice(0, 24)}`;
+    }
+  } catch {
+    // ignore fingerprint failure; resourceUri remains primary key
+  }
+  return "";
+}
+
+function cachePendingViewState(uri, vs) {
+  if (!uri || !vs || typeof vs !== "object") return;
+  state.pendingToolViewStateByUri.delete(uri);
+  state.pendingToolViewStateByUri.set(uri, { ...vs });
+  while (state.pendingToolViewStateByUri.size > 60) {
+    const oldest = state.pendingToolViewStateByUri.keys().next().value;
+    if (!oldest) break;
+    state.pendingToolViewStateByUri.delete(oldest);
+  }
+}
+
+function viewStateSignature(vs) {
+  if (!vs || typeof vs !== "object") return "";
+  const entries = Object.entries(vs)
+    .filter(([k, v]) => k !== "updatedAt" && v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
+function flushViewStateNow(uri, contentKey, snapshot) {
+  clearTimeout(state.viewStateSaveTimer);
+  state.viewStateSaveTimer = null;
+  state.viewStateDirty = false;
+  if (!uri || !snapshot || typeof snapshot !== "object" || Object.keys(snapshot).length === 0) return;
+  const sig = `${uri}|${viewStateSignature(snapshot)}`;
+  cachePendingViewState(uri, { ...snapshot, updatedAt: Date.now() });
+  if (sig === state.lastViewStateFlushSig) return;
+  state.lastViewStateFlushSig = sig;
+  state.lastViewStateFlushAt = performance.now();
+  void callTool("app_session_tabs", {
+    action: "save_view_state",
+    resourceUri: uri,
+    contentKey: contentKey || undefined,
+    viewState: snapshot,
+  }).catch(() => {});
+}
+
+function scheduleSaveViewState(patch, { immediate = false, fromIframe = false } = {}) {
+  const uri = state.file?.resourceUri;
+  if (!uri || !patch || typeof patch !== "object") return;
+  const merged = { ...(state.liveViewState || {}) };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    merged[k] = v;
+  }
+  state.liveViewState = merged;
+  state.viewStateDirty = true;
+  const ck = state.contentKey || "";
+  const sig = `${uri}|${viewStateSignature(merged)}`;
+  cachePendingViewState(uri, { ...merged, updatedAt: Date.now() });
+  if (sig === state.lastViewStateFlushSig) return;
+  // Never allow an untrusted iframe to bypass minimum flush throttling (prevents disk I/O DoS)
+  const allowImmediate =
+    Boolean(immediate) &&
+    (!fromIframe || state.lastViewStateFlushAt === 0 || performance.now() - state.lastViewStateFlushAt >= 350);
+  if (allowImmediate) {
+    flushViewStateNow(uri, ck, { ...merged });
+    return;
+  }
+  clearTimeout(state.viewStateSaveTimer);
+  const myGen = state.loadGen;
+  state.viewStateSaveTimer = setTimeout(() => {
+    if (myGen !== state.loadGen || state.file?.resourceUri !== uri) return;
+    flushViewStateNow(uri, ck, { ...(state.liveViewState || {}) });
+  }, 450);
+}
+
+function captureAndFlushViewState() {
+  const uri = state.file?.resourceUri;
+  if (!uri) return;
+  try {
+    state.activeViewCapture?.();
+  } catch {
+    // ignore
+  }
+  if (state.liveViewState && Object.keys(state.liveViewState).length > 0) {
+    flushViewStateNow(uri, state.contentKey || "", { ...state.liveViewState });
+  }
+}
+
+async function fetchSavedViewState(file, contentKey, myGen) {
+  if (!file?.resourceUri) return null;
+  const fast = state.pendingToolViewStateByUri.get(file.resourceUri);
+  if (fast && typeof fast === "object" && Object.keys(fast).length > 0) {
+    return { ...fast };
+  }
+  try {
+    const res = await Promise.race([
+      callTool("app_session_tabs", {
+        action: "get_view_state",
+        resourceUri: file.resourceUri,
+        contentKey: contentKey || undefined,
+      }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 300)),
+    ]);
+    if (myGen !== state.loadGen) return null;
+    if (res?.viewState && typeof res.viewState === "object") {
+      cachePendingViewState(file.resourceUri, res.viewState);
+      return { ...res.viewState };
+    }
+  } catch {
+    // non-fatal
+  }
+  return null;
+}
+
+function applySavedViewStateToDefaults(vs) {
+  state.savedViewState = vs && typeof vs === "object" ? { ...vs } : null;
+  state.liveViewState = vs && typeof vs === "object" ? { ...vs } : {};
+  if (!vs || typeof vs !== "object") return;
+  if (state.category === "html") {
+    if (["auto", "native", "w1440", "w1600", "w1920", "mobile"].includes(vs.htmlMode)) {
+      state.htmlMode = vs.htmlMode;
+      state.htmlStaticMode = ["auto", "w1440", "mobile"].includes(vs.htmlMode) ? vs.htmlMode : "auto";
+    }
+    if (vs.zoomMode === "fit") {
+      state.htmlInteractiveZoom = "fit";
+      state.htmlStaticZoom = "fit";
+    } else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.1 && Number(vs.zoom) <= 2) {
+      state.htmlInteractiveZoom = Number(vs.zoom);
+      state.htmlStaticZoom = Number(vs.zoom);
+    }
+  } else if (state.category === "ppt") {
+    if (Number.isInteger(vs.slideIdx) && vs.slideIdx >= 0) state.pptSlideIdx = vs.slideIdx;
+    if (vs.zoomMode === "fit") state.pptZoom = "fit";
+    else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.2 && Number(vs.zoom) <= 2.5) state.pptZoom = Number(vs.zoom);
+    if (typeof vs.pptShowThumbs === "boolean") state.pptShowThumbs = vs.pptShowThumbs;
+    if (typeof vs.pptShowNotes === "boolean") state.pptShowNotes = vs.pptShowNotes;
+  } else if (state.category === "word") {
+    if (vs.zoomMode === "fit") {
+      state.docxZoom = "fit";
+      state.pdfZoom = "fit";
+    } else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.35 && Number(vs.zoom) <= 3) {
+      state.docxZoom = Math.min(2.2, Number(vs.zoom));
+      state.pdfZoom = Math.max(0.4, Number(vs.zoom));
+    }
+  } else if (state.category === "excel") {
+    if (typeof vs.xlSheet === "string" && vs.xlSheet) state.xlSheet = vs.xlSheet;
+    if (Number.isInteger(vs.xlPage) && vs.xlPage >= 0) state.xlPage = vs.xlPage;
+    if ([50, 100, 200].includes(vs.xlPageSize)) state.xlPageSize = vs.xlPageSize;
+    if (typeof vs.xlHasHeader === "boolean") state.xlHasHeader = vs.xlHasHeader;
+    if (typeof vs.xlWrapCells === "boolean") state.xlWrapCells = vs.xlWrapCells;
+    if (Number.isInteger(vs.xlSortCol) && vs.xlSortCol >= -1) state.xlSortCol = vs.xlSortCol;
+    if (["none", "asc", "desc"].includes(vs.xlSortDir)) state.xlSortDir = vs.xlSortDir;
+    if (typeof vs.xlSearch === "string") state.xlSearch = vs.xlSearch;
+  }
+}
+
+function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "", initialViewState = null) {
   return `<script data-rp-shim="1">(function(){try{if(document.currentScript&&document.currentScript.parentNode)document.currentScript.parentNode.removeChild(document.currentScript);}catch{}var _bt=${JSON.stringify(String(bridgeToken || ""))},_rt=${JSON.stringify(String(replyToken || ""))};var _post=window.parent&&window.parent!==window&&typeof window.parent.postMessage==="function"?window.parent.postMessage.bind(window.parent):null;var _URL=window.URL,_Promise=window.Promise,_setT0=window.setTimeout.bind(window),_clrT0=window.clearTimeout.bind(window),_addW=window.addEventListener.bind(window),_cbSeq=0,_cbPend=new Map();var _uaObj=null,_uaGet=null;try{_uaObj=navigator.userActivation||null;var _uaP=_uaObj&&Object.getPrototypeOf(_uaObj),_uaD=_uaP&&Object.getOwnPropertyDescriptor(_uaP,"isActive");if(_uaD&&typeof _uaD.get==="function")_uaGet=_uaD.get;}catch{}function _isUserAct(){try{if(_uaObj&&_uaGet)return Boolean(_uaGet.call(_uaObj));if(_uaObj)return Boolean(_uaObj.isActive);return false;}catch{return false;}}function _parseHttp(raw){try{if(typeof raw!=="string")return null;var t=raw.trim();if(!t||t.length>4096||/[\\u0000-\\u001f\\u007f]/.test(t))return null;var u=new _URL(t);if(u.protocol!=="https:"&&u.protocol!=="http:")return null;if(!u.hostname||u.username||u.password)return null;var href=u.href;if(!href||href.length>4096||/[\\u0000-\\u001f\\u007f]/.test(href))return null;return href;}catch{return null;}}if(_rt&&_post){_addW("message",function(ev){try{if(ev.source!==window.parent)return;var d=ev.data;if(!d||d.__rpReply!==_rt||d.type!=="clipboard-result")return;var p=_cbPend.get(d.id);if(!p)return;_cbPend.delete(d.id);_clrT0(p.tm);if(d.ok)p.res();else p.rej(new Error(d.error||"Clipboard write failed"));}catch{}});}function _bridgeCopy(str,ua){if(!_bt||!_post)return _Promise.reject(new Error("Clipboard bridge unavailable"));var id="cb_"+(++_cbSeq);return new _Promise(function(res,rej){var tm=_setT0(function(){_cbPend.delete(id);rej(new Error("Clipboard timeout"));},8000);_cbPend.set(id,{res:res,rej:rej,tm:tm});try{_post({__rpBridge:_bt,type:"clipboard-write",id:id,text:str,userActivated:Boolean(ua)},"*");}catch(err){_cbPend.delete(id);_clrT0(tm);rej(err);}});}function _bridgeOpenLink(href,ua){if(!_bt||!_post||!href)return false;try{_post({__rpBridge:_bt,type:"open-link",url:href,userActivated:Boolean(ua)},"*");return true;}catch{return false;}}(function(){try{var origClip=navigator.clipboard;var origWT=origClip&&typeof origClip.writeText==="function"?origClip.writeText.bind(origClip):null;var origW=origClip&&typeof origClip.write==="function"?origClip.write.bind(origClip):null;var wtImpl=function(text){var str=String(text==null?"":text),ua=_isUserAct();if(origWT){return origWT(str).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},function(){return _bridgeCopy(str,ua);});}return _bridgeCopy(str,ua);};var wImpl=function(items){var ua=_isUserAct();var fallback=function(err){try{var arr=Array.from(items||[]);var first=arr.find(function(it){return it&&Array.isArray(it.types)&&it.types.indexOf("text/plain")>=0&&typeof it.getType==="function";});if(first)return first.getType("text/plain").then(function(b){return b.text();}).then(function(t){return _bridgeCopy(t,ua);});}catch{}return _Promise.reject(err||new Error("Clipboard write unavailable"));};if(origW){return origW(items).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},fallback);}return fallback();};var proxy={writeText:wtImpl,write:wImpl,readText:origClip&&typeof origClip.readText==="function"?origClip.readText.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));},read:origClip&&typeof origClip.read==="function"?origClip.read.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));}};var wrapped=false;try{Object.defineProperty(navigator,"clipboard",{configurable:true,get:function(){return proxy;}});wrapped=true;}catch{}if(!wrapped&&origClip){try{Object.defineProperty(origClip,"writeText",{configurable:true,writable:true,value:wtImpl});}catch{}try{Object.defineProperty(origClip,"write",{configurable:true,writable:true,value:wImpl});}catch{}}}catch{}try{var origExec=typeof document.execCommand==="function"?document.execCommand.bind(document):null;document.execCommand=function(cmd,showUI,val){var isCopy=String(cmd||"").toLowerCase()==="copy",selText="",ua=isCopy?_isUserAct():false;if(isCopy){try{var ae=document.activeElement;if(ae&&(ae.tagName==="TEXTAREA"||ae.tagName==="INPUT")&&typeof ae.value==="string"&&typeof ae.selectionStart==="number"&&typeof ae.selectionEnd==="number"&&ae.selectionEnd>ae.selectionStart){selText=ae.value.slice(ae.selectionStart,ae.selectionEnd);}if(!selText&&window.getSelection)selText=String(window.getSelection()||"");}catch{}}var ok=false;try{ok=origExec?Boolean(origExec(cmd,showUI,val)):false;}catch{}if(isCopy&&ua&&_bt&&_post){if(ok){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:true},"*");}catch{}return true;}if(selText){_bridgeCopy(selText,true).catch(function(){});return true;}}return ok;};}catch{}})();try{window.open=function(u){var safeUrl=_parseHttp(typeof u==="string"?u:String(u||""));if(safeUrl&&_isUserAct())_bridgeOpenLink(safeUrl,true);return null;};}catch{}for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();if(!raw){if(el.hasAttribute("href")||el.hasAttribute("xlink:href"))e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}var safeUrl=_parseHttp(raw);e.preventDefault();if(safeUrl){_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("auxclick",function(e){if(e.defaultPrevented||e.button!==1)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();var safeUrl=_parseHttp(raw);if(safeUrl){e.preventDefault();_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);
   /* Viewport-bottom sticky horizontal scrollbar dock & overflow-x:hidden safety guard */
   (function initRpHScroll(){
@@ -1030,6 +1314,217 @@ function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "") {
       var startObs=function(){if(document.body)mo.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:["style","class","hidden","open"]});};
       if(document.body)startObs();else document.addEventListener("DOMContentLoaded",startObs,{once:true});
     }catch{}
+  })();
+  /* Reading-position persistence & hide/show scroll recovery across tab switches */
+  (function initRpViewState(){
+    var _initVS=${serializeSafeInitialViewState(initialViewState)};
+    var _scrollTo=typeof window.scrollTo==="function"?window.scrollTo.bind(window):null;
+    var _rafVS=typeof window.requestAnimationFrame==="function"?window.requestAnimationFrame.bind(window):function(fn){return _setT0(fn,16);};
+    var _getCSVS=window.getComputedStyle.bind(window);
+    var _userMoved=false,_bootSettled=!_initVS,_restoring=false,_restoreSeq=0,_wasHidden=false,_ioVisible=true,_pendingVS=null,_vsTimer=0,_activeScrollEl=null,_appliedY=_initVS&&_initVS.scrollY?_initVS.scrollY:0;
+    var _lastY=_initVS&&_initVS.scrollY?_initVS.scrollY:0;
+    var _lastX=_initVS&&_initVS.scrollX?_initVS.scrollX:0;
+    var _lastRatioY=_initVS&&_initVS.ratioY?_initVS.ratioY:0;
+    var _lastHash=_initVS&&_initVS.hash?_initVS.hash:"";
+    var _lastSentSig=_initVS?(_lastY+"|"+_lastX+"|"+_lastRatioY+"|"+_lastHash):"";
+    function _visOk(){try{return !document.hidden&&_ioVisible&&window.innerHeight>40&&window.innerWidth>40;}catch{return false;}}
+    function _findPrimaryScroller(){
+      try{
+        if(_activeScrollEl&&_activeScrollEl.isConnected&&_activeScrollEl.scrollHeight>_activeScrollEl.clientHeight+40&&_activeScrollEl.clientHeight>=window.innerHeight*0.4)return _activeScrollEl;
+        var de=document.documentElement;
+        if(de&&de.scrollHeight>(window.innerHeight||0)+24)return null;
+        var best=null,bestScore=0,nodes=document.querySelectorAll("main,article,section,div");
+        var limit=Math.min(nodes.length,400);
+        for(var i=0;i<limit;i++){
+          var el=nodes[i];
+          if(el.id==="__rp_hscroll_host__")continue;
+          var ch=el.clientHeight,sh=el.scrollHeight;
+          if(ch<window.innerHeight*0.45||sh<=ch+40)continue;
+          var ov=_getCSVS(el).overflowY;
+          if(ov!=="auto"&&ov!=="scroll"&&ov!=="overlay")continue;
+          var sc=ch*sh;
+          if(sc>bestScore){best=el;bestScore=sc;}
+        }
+        if(best)_activeScrollEl=best;
+        return best;
+      }catch{return null;}
+    }
+    function _getCurPos(){
+      var de=document.documentElement;
+      var winMaxY=Math.max(0,((de&&de.scrollHeight)||0)-(window.innerHeight||0));
+      if(winMaxY>24){
+        return {y:Math.max(0,Math.round(window.scrollY||0)),x:Math.max(0,Math.round(window.scrollX||0)),maxY:winMaxY,el:null};
+      }
+      var el=_findPrimaryScroller();
+      if(el){
+        return {y:Math.max(0,Math.round(el.scrollTop||0)),x:Math.max(0,Math.round(el.scrollLeft||0)),maxY:Math.max(0,el.scrollHeight-el.clientHeight),el:el};
+      }
+      return {y:Math.max(0,Math.round(window.scrollY||0)),x:Math.max(0,Math.round(window.scrollX||0)),maxY:winMaxY,el:null};
+    }
+    function _sendVS(immediate){
+      if(!_bt||!_post)return;
+      var sig=_lastY+"|"+_lastX+"|"+_lastRatioY+"|"+_lastHash;
+      if(sig===_lastSentSig)return;
+      if(_vsTimer){_clrT0(_vsTimer);_vsTimer=0;}
+      var emit=function(){
+        _vsTimer=0;
+        var curSig=_lastY+"|"+_lastX+"|"+_lastRatioY+"|"+_lastHash;
+        if(curSig===_lastSentSig)return;
+        _lastSentSig=curSig;
+        try{_post({__rpBridge:_bt,type:"view-state",scrollY:_lastY,scrollX:_lastX,ratioY:_lastRatioY,hash:_lastHash,immediate:Boolean(immediate)},"*");}catch{}
+      };
+      if(immediate)emit();else _vsTimer=_setT0(emit,260);
+    }
+    function _applyVS(st,force){
+      if(!st||typeof st!=="object")return;
+      if(!force&&_userMoved)return;
+      if(!_visOk()){_pendingVS=st;return;}
+      var rseq=++_restoreSeq;
+      try{
+        var de=document.documentElement;
+        var winMaxY=Math.max(0,((de&&de.scrollHeight)||0)-(window.innerHeight||0));
+        var targetEl=winMaxY>24?null:_findPrimaryScroller();
+        var maxY=targetEl?Math.max(0,targetEl.scrollHeight-targetEl.clientHeight):winMaxY;
+        var sy=Number(st.scrollY)||0,sx=Math.max(0,Math.round(Number(st.scrollX)||0)),ry=Number(st.ratioY)||0;
+        var targetY=0;
+        if(sy>0&&sy<=maxY+40)targetY=Math.min(Math.round(sy),maxY);
+        else if(ry>0&&maxY>0)targetY=Math.round(Math.min(1,Math.max(0,ry))*maxY);
+        else if(sy>0)targetY=Math.round(sy);
+        if(typeof st.hash==="string"&&/^#[^\\s\\u0000-\\u001f\\u007f]{1,240}$/.test(st.hash)&&!location.hash){
+          try{window.history&&window.history.replaceState&&window.history.replaceState(null,"",st.hash);}catch{}
+        }
+        _restoring=true;
+        _appliedY=targetY;
+        if(targetEl){
+          try{if(typeof targetEl.scrollTo==="function")targetEl.scrollTo({left:sx,top:targetY,behavior:"instant"});else{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}}catch{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}
+        }else if(_scrollTo){
+          try{_scrollTo({left:sx,top:targetY,behavior:"instant"});}catch{try{_scrollTo(sx,targetY);}catch{}}
+        }
+        _lastY=targetY;_lastX=sx;_lastRatioY=maxY>0?Math.min(1,Math.max(0,targetY/maxY)):(ry||0);
+        _lastHash=location.hash||st.hash||"";
+        _setT0(function(){if(_restoreSeq===rseq)_restoring=false;},70);
+      }catch{if(_restoreSeq===rseq)_restoring=false;}
+    }
+    var markUser=function(){_userMoved=true;_bootSettled=true;};
+    _addW("wheel",markUser,{passive:true,capture:true});
+    _addW("touchstart",markUser,{passive:true,capture:true});
+    _addW("pointerdown",function(e){if(e&&e.isPrimary!==false){_userMoved=true;_bootSettled=true;}},{passive:true,capture:true});
+    _addW("keydown",function(e){
+      if(!e)return;
+      var k=e.key;
+      if(k==="ArrowUp"||k==="ArrowDown"||k==="PageUp"||k==="PageDown"||k==="Home"||k==="End"||k===" "){_userMoved=true;_bootSettled=true;}
+    },{passive:true,capture:true});
+    _addW("scroll",function(ev){
+      if(_restoring||!_visOk())return;
+      var t=ev&&ev.target;
+      var isWinTarget=!t||t===window||t===document||t===document.documentElement||t===document.body;
+      var de=document.documentElement;
+      var winMaxY=Math.max(0,((de&&de.scrollHeight)||0)-(window.innerHeight||0));
+      var cy,cx,maxY;
+      if(isWinTarget){
+        if(winMaxY<=24&&_activeScrollEl)return;
+        cy=Math.max(0,Math.round(window.scrollY||0));
+        cx=Math.max(0,Math.round(window.scrollX||0));
+        maxY=winMaxY;
+      }else if(winMaxY<=24&&t.nodeType===1&&t.id!=="__rp_hscroll_host__"&&t.clientHeight>=window.innerHeight*0.45&&t.scrollHeight>t.clientHeight+40){
+        _activeScrollEl=t;
+        cy=Math.max(0,Math.round(t.scrollTop||0));
+        cx=Math.max(0,Math.round(t.scrollLeft||0));
+        maxY=Math.max(0,t.scrollHeight-t.clientHeight);
+      }else{
+        return;
+      }
+      if(_wasHidden&&((cy<=2&&_lastY>10)||(cx<=2&&_lastX>10)))return;
+      if(!_bootSettled){
+        var expected=Math.min(_appliedY,maxY);
+        if(cy>2&&Math.abs(cy-expected)>24){_userMoved=true;_bootSettled=true;}
+        else return;
+      }
+      _lastY=cy;_lastX=cx;
+      _lastRatioY=maxY>0?Math.min(1,Math.max(0,cy/maxY)):0;
+      _lastHash=location.hash||"";
+      _sendVS(false);
+    },{passive:true,capture:true});
+    _addW("hashchange",function(){
+      if(!_visOk())return;
+      _lastHash=location.hash||"";
+      _sendVS(false);
+    },{passive:true});
+    var onVisOrResize=function(){
+      if(!_visOk()){
+        _wasHidden=true;
+        _sendVS(true);
+        return;
+      }
+      if(_pendingVS){
+        var p=_pendingVS;_pendingVS=null;
+        _rafVS(function(){_applyVS(p,true);_wasHidden=false;});
+      }else if(_wasHidden){
+        var cur=_getCurPos();
+        if((cur.y<=2&&_lastY>10)||(cur.x<=2&&_lastX>10)){
+          var snap={scrollY:_lastY,scrollX:_lastX,ratioY:_lastRatioY,hash:_lastHash};
+          _applyVS(snap,true);
+          _rafVS(function(){
+            var cur2=_getCurPos();
+            if((cur2.y<=2&&_lastY>10)||(cur2.x<=2&&_lastX>10))_applyVS(snap,true);
+            _setT0(function(){_wasHidden=false;},60);
+          });
+        }else{
+          _wasHidden=false;
+        }
+      }
+    };
+    document.addEventListener("visibilitychange",function(e){if(e&&e.isTrusted)onVisOrResize();});
+    _addW("resize",function(e){if(e&&e.isTrusted)onVisOrResize();},{passive:true});
+    _addW("pagehide",function(e){if(e&&e.isTrusted)_sendVS(true);});
+    try{
+      if(typeof IntersectionObserver==="function"){
+        var _mountVisSentinel=function(){
+          try{
+            var de=document.documentElement;
+            if(!de||document.getElementById("__rp_vis_sentinel__"))return;
+            var s=document.createElement("rp-vis-sentinel");
+            s.id="__rp_vis_sentinel__";
+            s.setAttribute("aria-hidden","true");
+            s.style.cssText="all:initial!important;position:fixed!important;top:0!important;left:0!important;width:1px!important;height:1px!important;display:block!important;pointer-events:none!important;opacity:0!important;z-index:-1!important;";
+            de.appendChild(s);
+            var io=new IntersectionObserver(function(entries){
+              var vis=Boolean(entries&&entries[0]&&entries[0].isIntersecting);
+              if(vis===_ioVisible)return;
+              _ioVisible=vis;
+              onVisOrResize();
+            },{threshold:0});
+            io.observe(s);
+          }catch{}
+        };
+        if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",_mountVisSentinel,{once:true});
+        else _mountVisSentinel();
+      }
+    }catch{}
+    if(_rt&&_post){
+      _addW("message",function(ev){
+        try{
+          if(ev.source!==window.parent)return;
+          var d=ev.data;
+          if(!d||d.__rpReply!==_rt||d.type!=="restore-view-state"||!d.state)return;
+          _applyVS(d.state,true);
+          _rafVS(function(){
+            var cur=_getCurPos();
+            if(cur.y<=2&&(Number(d.state.scrollY)||0)>10)_applyVS(d.state,true);
+          });
+        }catch{}
+      });
+    }
+    if(_initVS){
+      var kick=function(){_rafVS(function(){_applyVS(_initVS,false);});};
+      if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",kick,{once:true});
+      else kick();
+      _addW("load",function(){
+        kick();
+        _setT0(function(){if(!_userMoved)_applyVS(_initVS,false);_setT0(function(){_bootSettled=true;},90);},220);
+      },{once:true});
+      _setT0(function(){_bootSettled=true;},1500);
+    }
   })();})();<\\/script>`.replace(
     "<\\/script>",
     "</" + "script>"
@@ -1053,12 +1548,12 @@ function findViewerSafeHeadOffset(src) {
 }
 
 // Tag-aware HTML head rewriter for user-opted-in interactive HTML: strips author <base> & <meta http-equiv="refresh"> and injects subresource-restricted CSP + opaque compat shim at verified HTML5 head offset
-function injectInteractiveOpaqueShim(rawHtml, bridgeToken = "", replyToken = "") {
+function injectInteractiveOpaqueShim(rawHtml, bridgeToken = "", replyToken = "", initialViewState = null) {
   const src = String(rawHtml || "");
   const inject =
     `<base href="about:srcdoc" />\n` +
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; base-uri about:; form-action 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';" />\n` +
-    `${buildOpaqueInteractiveShim(bridgeToken, replyToken)}\n`;
+    `${buildOpaqueInteractiveShim(bridgeToken, replyToken, initialViewState)}\n`;
   const RAW_OR_INERT_TAGS = new Set([
     "script",
     "style",
@@ -1469,6 +1964,7 @@ function updateHtmlHud() {
     btn.addEventListener("click", () => {
       state.htmlMode = btn.dataset.m;
       state.htmlInteractiveZoom = "fit";
+      scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "fit" });
       if (state.htmlMode === "auto") {
         recomputeAutoFit();
       } else {
@@ -1484,6 +1980,7 @@ function updateHtmlHud() {
         ? state.htmlInteractiveZoom
         : virtualViewport?.scale || 1;
     state.htmlInteractiveZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+    scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "custom", zoom: state.htmlInteractiveZoom });
     applyHtmlViewportMode();
     updateHtmlHud();
   };
@@ -1491,11 +1988,13 @@ function updateHtmlHud() {
   state.htmlHudShadow.getElementById("hudZoomIn")?.addEventListener("click", () => stepInteractiveZoom(0.15));
   state.htmlHudShadow.getElementById("hudZoomFit")?.addEventListener("click", () => {
     state.htmlInteractiveZoom = "fit";
+    scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "fit" });
     applyHtmlViewportMode();
     updateHtmlHud();
   });
   state.htmlHudShadow.getElementById("hudZoom100")?.addEventListener("click", () => {
     state.htmlInteractiveZoom = 1;
+    scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "custom", zoom: 1 });
     applyHtmlViewportMode();
     updateHtmlHud();
   });
@@ -2016,6 +2515,8 @@ function buildSafeStaticHtmlDoc(rawHtml) {
 
 function teardownInteractiveHtml() {
   state.htmlRenderId++;
+  state.activeViewCapture = null;
+  state.activeViewRestore = null;
   if (!state.htmlMounted && !state.htmlStageHost && !state.htmlHudHost) return;
   state.htmlMounted = false;
   virtualViewport = null;
@@ -2027,6 +2528,10 @@ function teardownInteractiveHtml() {
   if (state.htmlBridgeMsgHandler) {
     nativeWinRemEvt("message", state.htmlBridgeMsgHandler);
     state.htmlBridgeMsgHandler = null;
+  }
+  if (state.htmlStageHost && state.htmlStageScrollHandler) {
+    state.htmlStageHost.removeEventListener("scroll", state.htmlStageScrollHandler);
+    state.htmlStageScrollHandler = null;
   }
   clearTimeout(state.htmlHudToastTimer);
   state.htmlHudToastTimer = null;
@@ -2107,6 +2612,9 @@ function renderHtmlSafeStatic() {
     btn.addEventListener("click", () => {
       state.htmlStaticMode = btn.dataset.sm;
       state.htmlStaticZoom = "fit";
+      if (state.htmlStaticMode !== "source") {
+        scheduleSaveViewState({ htmlMode: state.htmlStaticMode, zoomMode: "fit" });
+      }
       renderHtmlSafeStatic();
     });
   });
@@ -2375,23 +2883,58 @@ function renderHtmlSafeStatic() {
   const stepStaticZoom = (delta) => {
     const cur = typeof state.htmlStaticZoom === "number" ? state.htmlStaticZoom : lastScale;
     state.htmlStaticZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+    scheduleSaveViewState({ htmlMode: state.htmlStaticMode, zoomMode: "custom", zoom: state.htmlStaticZoom });
     applyStaticScale();
   };
   document.getElementById("rpStaticZoomOut")?.addEventListener("click", () => stepStaticZoom(-0.15));
   document.getElementById("rpStaticZoomIn")?.addEventListener("click", () => stepStaticZoom(0.15));
   document.getElementById("rpStaticZoomFit")?.addEventListener("click", () => {
     state.htmlStaticZoom = "fit";
+    scheduleSaveViewState({ htmlMode: state.htmlStaticMode, zoomMode: "fit" });
     applyStaticScale();
   });
   document.getElementById("rpStaticZoom100")?.addEventListener("click", () => {
     state.htmlStaticZoom = 1;
+    scheduleSaveViewState({ htmlMode: state.htmlStaticMode, zoomMode: "custom", zoom: 1 });
     applyStaticScale();
   });
 
+  const onOuterScroll = () => {
+    if (document.hidden || outer.clientHeight <= 40 || outer.clientWidth <= 40) return;
+    scheduleSaveViewState({
+      outerScrollTop: Math.max(0, Math.round(outer.scrollTop || 0)),
+      outerScrollLeft: Math.max(0, Math.round(outer.scrollLeft || 0)),
+      htmlMode: state.htmlStaticMode,
+      zoomMode: state.htmlStaticZoom === "fit" ? "fit" : "custom",
+      zoom: typeof state.htmlStaticZoom === "number" ? state.htmlStaticZoom : undefined,
+    });
+  };
+  outer.addEventListener("scroll", onOuterScroll, { passive: true });
+  const restoreStaticOuter = () => {
+    const vs = state.liveViewState || state.savedViewState;
+    if (!vs) return;
+    if (Number(vs.outerScrollTop) > 0) outer.scrollTop = Number(vs.outerScrollTop);
+    if (Number(vs.outerScrollLeft) > 0) outer.scrollLeft = Number(vs.outerScrollLeft);
+  };
+  state.activeViewCapture = () => {
+    if (outer.clientHeight <= 40 || outer.clientWidth <= 40) return;
+    state.liveViewState = {
+      ...(state.liveViewState || {}),
+      outerScrollTop: Math.max(0, Math.round(outer.scrollTop || 0)),
+      outerScrollLeft: Math.max(0, Math.round(outer.scrollLeft || 0)),
+      htmlMode: state.htmlStaticMode,
+      zoomMode: state.htmlStaticZoom === "fit" ? "fit" : "custom",
+      ...(typeof state.htmlStaticZoom === "number" ? { zoom: state.htmlStaticZoom } : {}),
+    };
+  };
+  state.activeViewRestore = restoreStaticOuter;
+
   applyStaticScale();
+  requestAnimationFrame(restoreStaticOuter);
   const ro = new ResizeObserver(applyStaticScale);
   ro.observe(outer);
   state.cleanup = () => {
+    outer.removeEventListener("scroll", onOuterScroll);
     ro.disconnect();
     try {
       frame.srcdoc = "";
@@ -2485,6 +3028,28 @@ async function mountNativeHtmlDocument(isReload = false) {
     if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
     const d = ev.data;
     if (!d || typeof d !== "object" || d.__rpBridge !== bridgeToken) return;
+
+    // Telemetry-only reading-position updates (strictly nonce-authenticated, allowed on blur/pagehide/visibilitychange!)
+    if (d.type === "view-state") {
+      const sy = Number(d.scrollY);
+      const sx = Number(d.scrollX);
+      const ry = Number(d.ratioY);
+      const hash = typeof d.hash === "string" && /^#[^\s\u0000-\u001f\u007f]{1,240}$/.test(d.hash) ? d.hash : "";
+      scheduleSaveViewState(
+        {
+          scrollY: Number.isFinite(sy) ? Math.min(5_000_000, Math.max(0, Math.round(sy))) : 0,
+          scrollX: Number.isFinite(sx) ? Math.min(5_000_000, Math.max(0, Math.round(sx))) : 0,
+          ratioY: Number.isFinite(ry) ? Math.min(1, Math.max(0, Number(ry.toFixed(4)))) : 0,
+          hash,
+          htmlMode: state.htmlMode,
+          zoomMode: state.htmlInteractiveZoom === "fit" ? "fit" : "custom",
+          zoom: typeof state.htmlInteractiveZoom === "number" ? state.htmlInteractiveZoom : undefined,
+        },
+        { immediate: Boolean(d.immediate), fromIframe: true }
+      );
+      return;
+    }
+
     const isIframeFocused = document.activeElement === iframe;
     const parentUserActive = !navigator.userActivation || Boolean(navigator.userActivation.isActive);
 
@@ -2560,8 +3125,83 @@ async function mountNativeHtmlDocument(isReload = false) {
   applyHtmlViewportMode();
   updateHtmlHud();
 
+  const initVS =
+    state.liveViewState && Object.keys(state.liveViewState).length > 0
+      ? { ...state.liveViewState }
+      : state.savedViewState
+      ? { ...state.savedViewState }
+      : null;
+
+  const stage = state.htmlStageHost;
+  if (stage) {
+    if (state.htmlStageScrollHandler) {
+      stage.removeEventListener("scroll", state.htmlStageScrollHandler);
+    }
+    const onStageScroll = () => {
+      if (document.hidden || !state.htmlMounted || stage.clientHeight <= 40 || stage.clientWidth <= 40) return;
+      scheduleSaveViewState({
+        outerScrollTop: Math.max(0, Math.round(stage.scrollTop || 0)),
+        outerScrollLeft: Math.max(0, Math.round(stage.scrollLeft || 0)),
+        htmlMode: state.htmlMode,
+        zoomMode: state.htmlInteractiveZoom === "fit" ? "fit" : "custom",
+        zoom: typeof state.htmlInteractiveZoom === "number" ? state.htmlInteractiveZoom : undefined,
+      });
+    };
+    state.htmlStageScrollHandler = onStageScroll;
+    stage.addEventListener("scroll", onStageScroll, { passive: true });
+    if (initVS && (Number(initVS.outerScrollTop) > 0 || Number(initVS.outerScrollLeft) > 0)) {
+      requestAnimationFrame(() => {
+        if (myGen !== state.loadGen || !state.htmlMounted) return;
+        if (Number(initVS.outerScrollTop) > 0) stage.scrollTop = Number(initVS.outerScrollTop);
+        if (Number(initVS.outerScrollLeft) > 0) stage.scrollLeft = Number(initVS.outerScrollLeft);
+      });
+    }
+  }
+
+  state.activeViewCapture = () => {
+    if (!state.htmlMounted) return;
+    const patch = {
+      htmlMode: state.htmlMode,
+      zoomMode: state.htmlInteractiveZoom === "fit" ? "fit" : "custom",
+      ...(typeof state.htmlInteractiveZoom === "number" ? { zoom: state.htmlInteractiveZoom } : {}),
+    };
+    if (stage && stage.clientHeight > 40 && stage.clientWidth > 40) {
+      patch.outerScrollTop = Math.max(0, Math.round(stage.scrollTop || 0));
+      patch.outerScrollLeft = Math.max(0, Math.round(stage.scrollLeft || 0));
+    }
+    state.liveViewState = { ...(state.liveViewState || {}), ...patch };
+  };
+  state.activeViewRestore = () => {
+    if (!state.htmlMounted) return;
+    const vs = state.liveViewState || state.savedViewState;
+    if (!vs) return;
+    if (stage) {
+      if (Number(vs.outerScrollTop) > 0) stage.scrollTop = Number(vs.outerScrollTop);
+      if (Number(vs.outerScrollLeft) > 0) stage.scrollLeft = Number(vs.outerScrollLeft);
+    }
+    if (state.htmlSandboxFrame === iframe && iframe.contentWindow && (Number(vs.scrollY) > 0 || Number(vs.scrollX) > 0 || Number(vs.ratioY) > 0 || vs.hash)) {
+      try {
+        iframe.contentWindow.postMessage(
+          {
+            __rpReply: replyToken,
+            type: "restore-view-state",
+            state: {
+              scrollY: Number(vs.scrollY) || 0,
+              scrollX: Number(vs.scrollX) || 0,
+              ratioY: Number(vs.ratioY) || 0,
+              hash: typeof vs.hash === "string" ? vs.hash : "",
+            },
+          },
+          "*"
+        );
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   if (myGen !== state.loadGen || !state.htmlMounted) return;
-  iframe.srcdoc = injectInteractiveOpaqueShim(state.rawText || "", bridgeToken, replyToken);
+  iframe.srcdoc = injectInteractiveOpaqueShim(state.rawText || "", bridgeToken, replyToken, initVS);
 
   // Register a single deduplicated host resize listener (cleaned up on teardown)
   if (!state.htmlResizeHandler) {
@@ -2732,6 +3372,19 @@ function mountPptPlayer(data, myGen = state.loadGen) {
     if (scaler) scaler.style.transform = `scale(${s})`;
   }
 
+  function savePptViewState(immediate = false) {
+    scheduleSaveViewState(
+      {
+        slideIdx: state.pptSlideIdx,
+        zoomMode: state.pptZoom === "fit" ? "fit" : "custom",
+        zoom: typeof state.pptZoom === "number" ? state.pptZoom : undefined,
+        pptShowThumbs: Boolean(state.pptShowThumbs),
+        pptShowNotes: Boolean(state.pptShowNotes),
+      },
+      { immediate }
+    );
+  }
+
   function renderControls() {
     const cur = state.pptSlideIdx + 1;
     els.controls.innerHTML = `
@@ -2777,18 +3430,21 @@ function mountPptPlayer(data, myGen = state.loadGen) {
       state.pptZoom = "fit";
       updateScale();
       renderControls();
+      savePptViewState(false);
     });
     document.getElementById("pOut")?.addEventListener("click", () => {
       const curS = typeof state.pptZoom === "number" ? state.pptZoom : computeFit();
       state.pptZoom = Math.max(0.2, +(curS - 0.15).toFixed(2));
       updateScale();
       renderControls();
+      savePptViewState(false);
     });
     document.getElementById("pIn")?.addEventListener("click", () => {
       const curS = typeof state.pptZoom === "number" ? state.pptZoom : computeFit();
       state.pptZoom = Math.min(2.5, +(curS + 0.15).toFixed(2));
       updateScale();
       renderControls();
+      savePptViewState(false);
     });
     document.getElementById("pThumbs")?.addEventListener("click", () => {
       state.pptShowThumbs = !state.pptShowThumbs;
@@ -2796,12 +3452,14 @@ function mountPptPlayer(data, myGen = state.loadGen) {
       if (state.pptShowThumbs) loadThumbs();
       updateScale();
       renderControls();
+      savePptViewState(false);
     });
     document.getElementById("pNotes")?.addEventListener("click", () => {
       state.pptShowNotes = !state.pptShowNotes;
       notes.classList.toggle("rp-hidden", !state.pptShowNotes);
       updateScale();
       renderControls();
+      savePptViewState(false);
     });
     document.getElementById("pSwitch")?.addEventListener("click", () => {
       renderPptFlow(isOffice ? "fast" : "office");
@@ -2856,6 +3514,7 @@ function mountPptPlayer(data, myGen = state.loadGen) {
       <div class="rp-ppt-notes-body">${escapeHtml(slide.notes || "（本页无演讲备注）")}</div>
     `;
     renderControls();
+    savePptViewState(false);
 
     try {
       const val = await fetchSlide(slide.index);
@@ -2886,6 +3545,20 @@ function mountPptPlayer(data, myGen = state.loadGen) {
   window.addEventListener("keydown", onKey);
   const ro = new ResizeObserver(updateScale);
   ro.observe(stage);
+
+  state.activeViewCapture = () => {
+    state.liveViewState = {
+      ...(state.liveViewState || {}),
+      slideIdx: state.pptSlideIdx,
+      zoomMode: state.pptZoom === "fit" ? "fit" : "custom",
+      ...(typeof state.pptZoom === "number" ? { zoom: state.pptZoom } : {}),
+      pptShowThumbs: Boolean(state.pptShowThumbs),
+      pptShowNotes: Boolean(state.pptShowNotes),
+    };
+  };
+  state.activeViewRestore = () => {
+    updateScale();
+  };
 
   state.cleanup = () => {
     window.removeEventListener("keydown", onKey);
@@ -2956,32 +3629,114 @@ async function renderDocxFast(myGen = ++state.loadGen) {
         state.docxZoom = "fit";
         applyScale();
         renderControls();
+        scheduleSaveViewState({ zoomMode: "fit" });
       });
       document.getElementById("d100")?.addEventListener("click", () => {
         state.docxZoom = 1;
         applyScale();
         renderControls();
+        scheduleSaveViewState({ zoomMode: "custom", zoom: 1 });
       });
       document.getElementById("dOut")?.addEventListener("click", () => {
         const b = typeof state.docxZoom === "number" ? state.docxZoom : 0.8;
         state.docxZoom = Math.max(0.35, +(b - 0.15).toFixed(2));
         applyScale();
         renderControls();
+        scheduleSaveViewState({ zoomMode: "custom", zoom: state.docxZoom });
       });
       document.getElementById("dIn")?.addEventListener("click", () => {
         const b = typeof state.docxZoom === "number" ? state.docxZoom : 0.8;
         state.docxZoom = Math.min(2.2, +(b + 0.15).toFixed(2));
         applyScale();
         renderControls();
+        scheduleSaveViewState({ zoomMode: "custom", zoom: state.docxZoom });
       });
       document.getElementById("dOffice")?.addEventListener("click", () => renderWordOfficePdf());
     };
 
+    let docxUserMoved = false;
+    let docxRestoring = false;
+    const markDocxUser = () => {
+      docxUserMoved = true;
+    };
+    const restoreDocxScroll = (force = false) => {
+      if (!force && docxUserMoved) return;
+      if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+      const vs = state.liveViewState || state.savedViewState;
+      if (!vs) return;
+      const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      const sy = Number(vs.scrollY) || 0;
+      const sx = Math.max(0, Math.round(Number(vs.scrollX) || 0));
+      const ry = Number(vs.ratioY) || 0;
+      let targetY = 0;
+      if (sy > 0 && sy <= maxY + 40) targetY = Math.min(Math.round(sy), maxY);
+      else if (ry > 0 && maxY > 0) targetY = Math.round(Math.min(1, Math.max(0, ry)) * maxY);
+      else if (sy > 0) targetY = Math.round(sy);
+      if (targetY > 0 || sx > 0) {
+        docxRestoring = true;
+        scroll.scrollTop = targetY;
+        scroll.scrollLeft = sx;
+        setTimeout(() => {
+          docxRestoring = false;
+        }, 60);
+      }
+    };
+    const onDocxScroll = () => {
+      if (docxRestoring || document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+      const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      const sy = Math.max(0, Math.round(scroll.scrollTop || 0));
+      const sx = Math.max(0, Math.round(scroll.scrollLeft || 0));
+      scheduleSaveViewState({
+        scrollY: sy,
+        scrollX: sx,
+        ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+        zoomMode: state.docxZoom === "fit" ? "fit" : "custom",
+        zoom: typeof state.docxZoom === "number" ? state.docxZoom : undefined,
+      });
+    };
+    scroll.addEventListener("wheel", markDocxUser, { passive: true });
+    scroll.addEventListener("touchstart", markDocxUser, { passive: true });
+    scroll.addEventListener("pointerdown", markDocxUser, { passive: true });
+    scroll.addEventListener("scroll", onDocxScroll, { passive: true });
+    state.activeViewCapture = () => {
+      if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+      const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      const sy = Math.max(0, Math.round(scroll.scrollTop || 0));
+      state.liveViewState = {
+        ...(state.liveViewState || {}),
+        scrollY: sy,
+        scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+        ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+        zoomMode: state.docxZoom === "fit" ? "fit" : "custom",
+        ...(typeof state.docxZoom === "number" ? { zoom: state.docxZoom } : {}),
+      };
+    };
+    state.activeViewRestore = () => {
+      applyScale();
+      restoreDocxScroll(true);
+    };
+
     renderControls();
-    requestAnimationFrame(applyScale);
+    requestAnimationFrame(() => {
+      applyScale();
+      restoreDocxScroll(false);
+    });
+    const docxSettleTimer = setTimeout(() => {
+      if (myGen === state.loadGen && !docxUserMoved) {
+        applyScale();
+        restoreDocxScroll(false);
+      }
+    }, 180);
     const ro = new ResizeObserver(applyScale);
     ro.observe(scroll);
-    state.cleanup = () => ro.disconnect();
+    state.cleanup = () => {
+      clearTimeout(docxSettleTimer);
+      scroll.removeEventListener("wheel", markDocxUser);
+      scroll.removeEventListener("touchstart", markDocxUser);
+      scroll.removeEventListener("pointerdown", markDocxUser);
+      scroll.removeEventListener("scroll", onDocxScroll);
+      ro.disconnect();
+    };
   } catch (err) {
     if (myGen !== state.loadGen) return;
     showError(err?.message || String(err));
@@ -3043,7 +3798,15 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   let timer = null;
   let lastLayoutWidth = 0;
   let cachedFirstPage = null;
-  let lastValidAnchor = { pageIdx: 0, frac: 0 };
+  let pdfRestoring = false;
+  let lastValidAnchor = {
+    pageIdx: Number.isInteger(state.savedViewState?.pageIdx)
+      ? Math.max(0, Math.min(numPages - 1, state.savedViewState.pageIdx))
+      : 0,
+    frac: Number.isFinite(Number(state.savedViewState?.pageFrac))
+      ? Math.max(0, Math.min(1, Number(state.savedViewState.pageFrac)))
+      : 0,
+  };
   const activeTasks = new Set();
   const wraps = [];
   const MAX_RENDERED_CANVASES = 10;
@@ -3073,7 +3836,11 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     if (!anchor || !wraps.length) return;
     const w = wraps[Math.max(0, Math.min(wraps.length - 1, anchor.pageIdx))];
     if (!w) return;
+    pdfRestoring = true;
     scroll.scrollTop = Math.round(w.offsetTop + w.offsetHeight * anchor.frac);
+    setTimeout(() => {
+      pdfRestoring = false;
+    }, 60);
   }
 
   function isInStrictViewport(wrap) {
@@ -3399,6 +4166,21 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       { root: scroll, rootMargin: "350px 0px" }
     );
     scrollHandler = () => {
+      if (!pdfRestoring && !document.hidden && scroll.clientHeight > 40 && scroll.clientWidth > 40) {
+        const a = captureScrollAnchor();
+        const jumpEl = document.getElementById("pdfJump");
+        if (jumpEl && document.activeElement !== jumpEl) {
+          jumpEl.value = String(a.pageIdx + 1);
+        }
+        scheduleSaveViewState({
+          pageIdx: a.pageIdx,
+          pageFrac: Number(a.frac.toFixed(4)),
+          scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+          scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+          zoomMode: state.pdfZoom === "fit" ? "fit" : "custom",
+          zoom: typeof state.pdfZoom === "number" ? state.pdfZoom : undefined,
+        });
+      }
       if (scrollRaf || deferredWraps.size === 0) return;
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0;
@@ -3417,7 +4199,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     els.controls.innerHTML = `
       <div class="rp-group">
         <span class="rp-label">共 ${numPages} 页</span>
-        <input class="rp-input rp-num" id="pdfJump" type="number" min="1" max="${numPages}" value="1" />
+        <input class="rp-input rp-num" id="pdfJump" type="number" min="1" max="${numPages}" value="${lastValidAnchor.pageIdx + 1}" />
       </div>
       <div class="rp-group">
         <button class="rp-btn ${state.pdfZoom === "fit" ? "active" : ""}" id="pdfFit">适应宽度</button>
@@ -3450,23 +4232,45 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       state.pdfZoom = "fit";
       renderControls();
       paintPages();
+      scheduleSaveViewState({ zoomMode: "fit" });
     });
     document.getElementById("pdfOut")?.addEventListener("click", () => {
       const c = typeof state.pdfZoom === "number" ? state.pdfZoom : 1;
       state.pdfZoom = Math.max(0.4, +(c - 0.2).toFixed(2));
       renderControls();
       paintPages();
+      scheduleSaveViewState({ zoomMode: "custom", zoom: state.pdfZoom });
     });
     document.getElementById("pdfIn")?.addEventListener("click", () => {
       const c = typeof state.pdfZoom === "number" ? state.pdfZoom : 1;
       state.pdfZoom = Math.min(3.0, +(c + 0.2).toFixed(2));
       renderControls();
       paintPages();
+      scheduleSaveViewState({ zoomMode: "custom", zoom: state.pdfZoom });
     });
     document.getElementById("pdfBackFast")?.addEventListener("click", () => {
       if (sourceKind === "word") renderDocxFast();
       else renderPptFlow("fast");
     });
+  };
+
+  state.activeViewCapture = () => {
+    if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    const a = captureScrollAnchor();
+    state.liveViewState = {
+      ...(state.liveViewState || {}),
+      pageIdx: a.pageIdx,
+      pageFrac: Number(a.frac.toFixed(4)),
+      scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+      zoomMode: state.pdfZoom === "fit" ? "fit" : "custom",
+      ...(typeof state.pdfZoom === "number" ? { zoom: state.pdfZoom } : {}),
+    };
+  };
+  state.activeViewRestore = () => {
+    if (scroll.scrollTop <= 2 && (lastValidAnchor.pageIdx > 0 || lastValidAnchor.frac > 0.01)) {
+      restoreScrollAnchor(lastValidAnchor);
+    }
   };
 
   renderControls();
@@ -3572,6 +4376,28 @@ function mountSpreadsheetShell(initialData, myGen) {
   let selectedText = "";
   let searchTimer = null;
   let isComposing = false;
+  let xlRestoringScroll = false;
+  let xlInitialScrollPending = Boolean(
+    state.savedViewState && ((Number(state.savedViewState.scrollY) || 0) > 0 || (Number(state.savedViewState.scrollX) || 0) > 0)
+  );
+
+  function emitXlViewState(immediate = false) {
+    scheduleSaveViewState(
+      {
+        xlSheet: state.xlSheet || "",
+        xlPage: state.xlPage || 0,
+        xlPageSize: state.xlPageSize || 50,
+        xlHasHeader: Boolean(state.xlHasHeader),
+        xlWrapCells: Boolean(state.xlWrapCells),
+        xlSortCol: state.xlSortCol,
+        xlSortDir: state.xlSortDir || "none",
+        xlSearch: state.xlSearch || "",
+        scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+        scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+      },
+      { immediate }
+    );
+  }
 
   els.controls.innerHTML = `
     <div class="rp-group">
@@ -3894,7 +4720,21 @@ function mountSpreadsheetShell(initialData, myGen) {
     });
 
     canvas.replaceChildren(table);
-    scroll.scrollTop = 0;
+    if (xlInitialScrollPending) {
+      xlInitialScrollPending = false;
+      const sy = Math.max(0, Math.round(Number(state.savedViewState?.scrollY) || 0));
+      const sx = Math.max(0, Math.round(Number(state.savedViewState?.scrollX) || 0));
+      xlRestoringScroll = true;
+      requestAnimationFrame(() => {
+        scroll.scrollTop = sy;
+        scroll.scrollLeft = sx;
+        setTimeout(() => {
+          xlRestoringScroll = false;
+        }, 60);
+      });
+    } else {
+      scroll.scrollTop = 0;
+    }
   }
 
   let gridSeq = 0;
@@ -3908,6 +4748,7 @@ function mountSpreadsheetShell(initialData, myGen) {
       state.xlPage = next.page || 0;
       hideLoading();
       paintTable(next, searchSnap);
+      emitXlViewState(false);
     } catch (err) {
       if (myGen !== state.loadGen || myQuery !== gridSeq) return;
       hideLoading();
@@ -3956,6 +4797,7 @@ function mountSpreadsheetShell(initialData, myGen) {
       btn.classList.toggle("active", state.xlWrapCells);
       btn.textContent = state.xlWrapCells ? "已换行" : "单行紧凑";
     }
+    emitXlViewState(false);
   });
 
   document.getElementById("xlDelim")?.addEventListener("change", (e) => {
@@ -3992,8 +4834,46 @@ function mountSpreadsheetShell(initialData, myGen) {
     if (ok) showNotice("单元格内容已复制到剪贴板 ✓");
   });
 
+  const onXlScroll = () => {
+    if (xlRestoringScroll || document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    emitXlViewState(false);
+  };
+  scroll.addEventListener("scroll", onXlScroll, { passive: true });
+
+  state.activeViewCapture = () => {
+    if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
+    state.liveViewState = {
+      ...(state.liveViewState || {}),
+      xlSheet: state.xlSheet || "",
+      xlPage: state.xlPage || 0,
+      xlPageSize: state.xlPageSize || 50,
+      xlHasHeader: Boolean(state.xlHasHeader),
+      xlWrapCells: Boolean(state.xlWrapCells),
+      xlSortCol: state.xlSortCol,
+      xlSortDir: state.xlSortDir || "none",
+      xlSearch: state.xlSearch || "",
+      scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+    };
+  };
+  state.activeViewRestore = () => {
+    const vs = state.liveViewState || state.savedViewState;
+    if (!vs) return;
+    const sy = Math.max(0, Math.round(Number(vs.scrollY) || 0));
+    const sx = Math.max(0, Math.round(Number(vs.scrollX) || 0));
+    if (sy > 0 || sx > 0) {
+      xlRestoringScroll = true;
+      scroll.scrollTop = sy;
+      scroll.scrollLeft = sx;
+      setTimeout(() => {
+        xlRestoringScroll = false;
+      }, 60);
+    }
+  };
+
   state.cleanup = () => {
     clearTimeout(searchTimer);
+    scroll.removeEventListener("scroll", onXlScroll);
   };
 }
 
@@ -4100,6 +4980,14 @@ function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = 
         state.xlCacheKey = null;
         state.csvRawText = null;
         state.csvParsed = null;
+        state.savedViewState = null;
+        state.liveViewState = {};
+        state.contentKey = "";
+        state.activeViewCapture = null;
+        state.activeViewRestore = null;
+        clearTimeout(state.viewStateSaveTimer);
+        state.viewStateSaveTimer = null;
+        state.viewStateDirty = false;
         const fallback = state.sessionTabs[state.sessionTabs.length - 1];
         if (fallback?.resourceUri) {
           void loadFile({
@@ -4429,6 +5317,11 @@ async function readResourceWithSessionFallback(file, myGen) {
 
 async function renderLoadedState(myGen) {
   if (myGen !== state.loadGen) return;
+  state.contentKey = computeFastContentKey();
+  const restoredVS = await fetchSavedViewState(state.file, state.contentKey, myGen);
+  if (myGen !== state.loadGen) return;
+  applySavedViewStateToDefaults(restoredVS);
+
   if (state.category === "html") {
     await waitForInitialSettings(350);
     if (myGen !== state.loadGen) return;
@@ -4449,7 +5342,7 @@ async function renderLoadedState(myGen) {
       await renderWordOfficePdf(myGen);
     }
   } else if (state.category === "excel") {
-    await renderExcelFlow(null, 0, state.xlPageSize, myGen);
+    await renderExcelFlow(state.xlSheet, state.xlPage, state.xlPageSize, myGen);
   } else {
     hideLoading();
     clearMount();
@@ -4461,10 +5354,45 @@ async function renderLoadedState(myGen) {
     ta.value = state.rawText || decodeUtf8(getRawBytes());
     wrap.appendChild(ta);
     els.mount.appendChild(wrap);
+    const onTaScroll = () => {
+      if (document.hidden || ta.clientHeight <= 40 || ta.clientWidth <= 40) return;
+      scheduleSaveViewState({ scrollY: Math.max(0, Math.round(ta.scrollTop || 0)) });
+    };
+    ta.addEventListener("scroll", onTaScroll, { passive: true });
+    state.activeViewCapture = () => {
+      if (ta.clientHeight <= 40 || ta.clientWidth <= 40) return;
+      state.liveViewState = {
+        ...(state.liveViewState || {}),
+        scrollY: Math.max(0, Math.round(ta.scrollTop || 0)),
+      };
+    };
+    state.activeViewRestore = () => {
+      const sy = Math.max(0, Math.round(Number((state.liveViewState || state.savedViewState)?.scrollY) || 0));
+      if (sy > 0) ta.scrollTop = sy;
+    };
+    state.cleanup = () => ta.removeEventListener("scroll", onTaScroll);
+    if (Number(state.savedViewState?.scrollY) > 0) {
+      requestAnimationFrame(() => {
+        ta.scrollTop = Number(state.savedViewState.scrollY);
+      });
+    }
   }
 }
 
 function resetLocalSessionState(name, resourceUri, ext, category) {
+  if (state.file?.resourceUri) {
+    captureAndFlushViewState();
+  }
+  clearTimeout(state.viewStateSaveTimer);
+  state.viewStateSaveTimer = null;
+  state.viewStateDirty = false;
+  state.lastViewStateFlushAt = 0;
+  state.lastViewStateFlushSig = "";
+  state.savedViewState = null;
+  state.liveViewState = {};
+  state.contentKey = "";
+  state.activeViewCapture = null;
+  state.activeViewRestore = null;
   state.hostVerifiedRead = null;
   state.userInteractiveOptIn = null;
   state.userExitedInteractiveForCurrentDoc = false;
@@ -4485,6 +5413,11 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   state.htmlInteractiveZoom = "fit";
   state.pptBlobKey = null;
   state.pptSlideIdx = 0;
+  state.pptZoom = "fit";
+  state.pptShowThumbs = false;
+  state.pptShowNotes = false;
+  state.docxZoom = "fit";
+  state.pdfZoom = "fit";
   state.sessionBlobKey = null;
   state.sessionBlobPromise = null;
   state.serverBackedBlobKey = null;
@@ -4492,6 +5425,8 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   state.xlCacheKey = null;
   state.xlSheet = null;
   state.xlPage = 0;
+  state.xlPageSize = 50;
+  state.xlWrapCells = false;
   state.xlHasHeader = isDelimitedExt(ext);
   state.xlSortCol = -1;
   state.xlSortDir = "none";
@@ -4737,6 +5672,14 @@ app.ontoolresult = (result) => {
   if (!sc) return;
   const file = sc.file;
   const resultUri = typeof file?.resourceUri === "string" && file.resourceUri.trim() ? file.resourceUri : null;
+  if (resultUri && sc.viewState && typeof sc.viewState === "object") {
+    const existingVS = state.pendingToolViewStateByUri.get(resultUri);
+    const incomingTs = Number(sc.viewState.updatedAt) || 0;
+    const existingTs = Number(existingVS?.updatedAt) || 0;
+    if (!existingVS || (incomingTs > 0 && incomingTs > existingTs)) {
+      cachePendingViewState(resultUri, sc.viewState);
+    }
+  }
 
   // Decrement in-flight invocation count ONLY when resultUri positively matches a tracked invocation!
   let matchedTrackedInvocation = false;
@@ -4796,6 +5739,50 @@ async function boot() {
   } catch (err) {
     showError(`MCP App 初始化连接失败：${err?.message || err}`);
   }
+}
+
+// Flush & restore reading position when Antigravity hides/unhides (visibilitychange OR CSS display:none) or tears down the viewer webview
+let hostWasCollapsed = false;
+nativeDocAddEvt("visibilitychange", () => {
+  if (document.hidden) {
+    captureAndFlushViewState();
+  } else {
+    requestAnimationFrame(() => {
+      try {
+        state.activeViewRestore?.();
+      } catch {
+        // ignore
+      }
+    });
+  }
+});
+nativeWinAddEvt("pagehide", () => {
+  captureAndFlushViewState();
+});
+try {
+  if (typeof ResizeObserver === "function" && document.documentElement) {
+    const hostVisRo = new ResizeObserver((entries) => {
+      const r = entries?.[0]?.contentRect;
+      if (!r) return;
+      const collapsed = r.width < 40 || r.height < 40;
+      if (collapsed && !hostWasCollapsed) {
+        hostWasCollapsed = true;
+        captureAndFlushViewState();
+      } else if (!collapsed && hostWasCollapsed) {
+        hostWasCollapsed = false;
+        requestAnimationFrame(() => {
+          try {
+            state.activeViewRestore?.();
+          } catch {
+            // ignore
+          }
+        });
+      }
+    });
+    hostVisRo.observe(document.documentElement);
+  }
+} catch {
+  // ignore
 }
 
 boot();

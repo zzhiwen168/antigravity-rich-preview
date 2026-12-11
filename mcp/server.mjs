@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   getDataPaths,
+  getViewState,
   mergeWorkspaceRoots,
   normalizeFilePath,
   openOsExternalUrl,
@@ -17,6 +18,7 @@ import {
   saveSessionTabs,
   saveUploadedFile,
   saveUploadedFileFromFd,
+  saveViewState,
   setActiveFile,
   snapshotFdToContentAddressedFile,
   updateSettings,
@@ -61,7 +63,7 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.7";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.8";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
@@ -435,9 +437,13 @@ const TOOLS = [
             "pin",
             "clear_unpinned",
             "set_settings",
+            "save_view_state",
+            "get_view_state",
           ],
         },
         resourceUri: { type: "string" },
+        contentKey: { type: "string" },
+        viewState: { type: "object" },
         uploadId: { type: "string" },
         name: { type: "string" },
         base64: { type: "string" },
@@ -1424,6 +1430,7 @@ async function handleToolCall(name, args = {}) {
     if (file?.resourceUri) {
       evicted = upsertSessionTab({ resourceUri: file.resourceUri, name: file.name }).evicted;
     }
+    const savedViewState = file?.resourceUri ? getViewState(file.resourceUri) : null;
     return okStructured(
       file?.name ? `Opened ${file.name} in Rich File Preview.` : "Opened Rich File Preview.",
       {
@@ -1431,6 +1438,7 @@ async function handleToolCall(name, args = {}) {
         file,
         capabilities: caps,
         settings,
+        ...(savedViewState ? { viewState: savedViewState } : {}),
         serverEpoch: SERVER_EPOCH,
         tabRev,
         tabs: serializeSessionTabs(),
@@ -2360,6 +2368,26 @@ async function handleToolCall(name, args = {}) {
         settings: st.settings,
         tabs: serializeSessionTabs(),
         evicted,
+      });
+    }
+
+    if (action === "save_view_state") {
+      const resourceUri = String(args.resourceUri || "").trim();
+      const contentKey = typeof args.contentKey === "string" ? args.contentKey.trim() : "";
+      const saved = saveViewState(resourceUri, args.viewState || {}, { fallbackKey: contentKey });
+      return okStructured("Saved view state.", {
+        ok: Boolean(saved),
+        viewState: saved || null,
+      });
+    }
+
+    if (action === "get_view_state") {
+      const resourceUri = String(args.resourceUri || "").trim();
+      const contentKey = typeof args.contentKey === "string" ? args.contentKey.trim() : "";
+      const viewState = getViewState(resourceUri, contentKey);
+      return okStructured("Fetched view state.", {
+        ok: true,
+        viewState: viewState || null,
       });
     }
 

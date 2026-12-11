@@ -30,10 +30,14 @@ import {
 import { renderHtmlFile, rewriteHtmlSrcdocHead } from "../sidecars/file_preview/lib/html-renderer.mjs";
 import {
   getDataPaths,
+  getViewState,
+  normalizeViewKey,
   parseSafeExternalHttpUrl,
   pruneMcpBlobs,
   publishTempContentAddressedFile,
+  sanitizeViewState,
   saveUploadedFileFromFd,
+  saveViewState,
   snapshotFdToContentAddressedFile,
   withSyncFileLock,
   withAsyncFileLock,
@@ -1700,6 +1704,104 @@ try {
     assert.equal(sorted.rows[0].cells[2].w, "200000");
   });
 
+  await test("View-state store sanitizes fields, supports dual-key & Windows path casing, enforces 60-entry LRU, and escapes HTML script breakout", () => {
+    // 1. sanitizeViewState clamps numbers, rejects control chars & invalid enums
+    const clean = sanitizeViewState({
+      scrollY: 9_999_999,
+      scrollX: -50,
+      ratioY: 1.8,
+      pageIdx: 4.9,
+      pageFrac: 0.34567,
+      slideIdx: 7,
+      zoomMode: "fit",
+      zoom: 1.25,
+      htmlMode: "w1440",
+      hash: "#sec-4</script><img src=x>",
+      xlSheet: "Sheet2",
+      xlPage: 3,
+      xlPageSize: 100,
+      xlSortCol: 2,
+      xlSortDir: "desc",
+      xlSearch: "marker\u0000x",
+      xlHasHeader: true,
+      xlWrapCells: false,
+      pptShowThumbs: true,
+      pptShowNotes: false,
+      evilKey: "should-be-dropped",
+    });
+    assert.equal(clean.scrollY, 5_000_000);
+    assert.equal(clean.scrollX, 0);
+    assert.equal(clean.ratioY, 1);
+    assert.equal(clean.pageIdx, 5);
+    assert.equal(clean.pageFrac, 0.3457);
+    assert.equal(clean.slideIdx, 7);
+    assert.equal(clean.zoomMode, "fit");
+    assert.equal(clean.zoom, 1.25);
+    assert.equal(clean.htmlMode, "w1440");
+    assert.equal(clean.hash, undefined, "Hash with spaces must be rejected by strict regex");
+    assert.equal(clean.xlSheet, "Sheet2");
+    assert.equal(clean.xlPage, 3);
+    assert.equal(clean.xlPageSize, 100);
+    assert.equal(clean.xlSortDir, "desc");
+    assert.equal(clean.xlSearch, undefined, "Control chars in xlSearch must be rejected");
+    assert.equal(clean.evilKey, undefined);
+    assert.equal(sanitizeViewState({ zoomMode: "custom", zoom: 1.5 })?.zoomMode, "custom");
+    // Strict numeric validation: never coerce booleans, arrays, or whitespace strings!
+    assert.equal(sanitizeViewState({ scrollY: true, zoom: "   ", pageIdx: [42], slideIdx: false }), null);
+
+    // 2. HTML initialViewState script-breakout defense (hash containing </script> without whitespace)
+    const xssHash = "#p1</script><script>alert(1)</script>";
+    const rewritten = rewriteHtmlSrcdocHead("<!doctype html><html><body><h1>Test</h1></body></html>", {
+      isRemote: false,
+      bridgeToken: "bt1",
+      replyToken: "rt1",
+      initialViewState: { scrollY: 1350, scrollX: 20, ratioY: 0.42, hash: xssHash },
+    });
+    assert.ok(rewritten.includes("initRpViewState"), "Shim must embed initRpViewState");
+    assert.ok(rewritten.includes("restore-view-state"), "Shim must listen for restore-view-state");
+    assert.ok(rewritten.includes("e&&e.isTrusted"), "Shim must gate pagehide/visibilitychange/resize on e.isTrusted");
+    assert.ok(rewritten.includes('"scrollY":1350'), "Shim must embed sanitized scrollY");
+    assert.ok(!rewritten.includes("</script><script>alert(1)"), "Must escape '<' in initialViewState JSON so </script> cannot break out");
+    assert.ok(rewritten.includes("\\u003c/script\\u003e"), "Must escape both '<' and '>' inside script block");
+
+    // 3. Prototype-special key rejection + Windows path normalization + primary/fallback dual-key persistence
+    for (const badKey of ["__proto__", "constructor", "prototype", "toString", "hasOwnProperty", "valueOf"]) {
+      assert.equal(normalizeViewKey(badKey), "", `normalizeViewKey must reject reserved key ${badKey}`);
+    }
+    const prevDataDir = process.env.RICH_PREVIEW_DATA_DIR;
+    const vsDataDir = path.join(tmpBase, "vs_unit_data");
+    fs.mkdirSync(vsDataDir, { recursive: true });
+    process.env.RICH_PREVIEW_DATA_DIR = vsDataDir;
+    try {
+      assert.equal(saveViewState("__proto__", { scrollY: 999 }), null, "saveViewState must reject __proto__");
+      assert.equal(saveViewState("constructor", { scrollY: 999 }), null, "saveViewState must reject constructor");
+      assert.equal(normalizeViewKey("D:\\Reports\\Demo.html"), normalizeViewKey("d:/reports/demo.html"));
+      saveViewState("antigravity-file://uuid-old/report.html", { scrollY: 1420, ratioY: 0.55 }, { fallbackKey: "ck_txt:report.html|999|abcd" });
+      assert.equal(getViewState("antigravity-file://uuid-old/report.html")?.scrollY, 1420);
+      // Identical second save skips redundant disk rewrite
+      const mtimeBefore = fs.statSync(getDataPaths().stateFile).mtimeMs;
+      saveViewState("antigravity-file://uuid-old/report.html", { scrollY: 1420, ratioY: 0.55 }, { fallbackKey: "ck_txt:report.html|999|abcd" });
+      assert.equal(fs.statSync(getDataPaths().stateFile).mtimeMs, mtimeBefore, "Identical saveViewState must skip redundant disk write");
+      assert.equal(
+        getViewState("antigravity-file://uuid-new-reminted/report.html", "ck_txt:report.html|999|abcd")?.scrollY,
+        1420,
+        "Fallback contentKey must restore reading position when host re-mints UUID"
+      );
+
+      // 4. 60-entry LRU eviction cap
+      for (let i = 0; i < 65; i++) {
+        saveViewState(`file://lru-item-${i}`, { scrollY: i * 10 });
+      }
+      const persisted = JSON.parse(fs.readFileSync(getDataPaths().stateFile, "utf8"));
+      assert.ok(Object.keys(persisted.viewStates || {}).length <= 60, "viewStates LRU must stay <= 60 entries");
+      assert.equal(getViewState("file://lru-item-64")?.scrollY, 640);
+      assert.equal(getViewState("file://lru-item-0"), null, "Oldest entry beyond 60 must be evicted");
+    } finally {
+      if (prevDataDir === undefined) delete process.env.RICH_PREVIEW_DATA_DIR;
+      else process.env.RICH_PREVIEW_DATA_DIR = prevDataDir;
+    }
+  });
+
   // Prepare fixture files for bundled server E2E tests
   const csvLines = ["编号,项目名称,详细说明,预算金额"];
   for (let i = 1; i <= 119; i++) {
@@ -2413,6 +2515,55 @@ try {
         !allRes.json.files.some((f) => f.name === ".env"),
         "includeAll must still exclude sensitive .env files"
       );
+    });
+
+    await test("Sidecar /api/view-state enforces auth, persists reading state, and /api/preview returns meta.viewState + embeds _initVS", async () => {
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Rich-Preview-Token": sidecar.token,
+      };
+      const unauth = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/view-state",
+        headers: { "Content-Type": "application/json" },
+        body: { action: "save", key: sampleHtmlPath, viewState: { scrollY: 880 } },
+      });
+      assert.equal(unauth.status, 401, "/api/view-state must require auth token");
+
+      const p1 = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: sampleHtmlPath },
+      });
+      assert.equal(p1.status, 200);
+      const vsKey = p1.json.meta.viewStateKey;
+      assert.ok(typeof vsKey === "string" && vsKey.length > 0, "/api/preview must return meta.viewStateKey");
+
+      const saved = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/view-state",
+        headers,
+        body: { action: "save", key: vsKey, viewState: { scrollY: 1240, scrollX: 15, ratioY: 0.62, htmlMode: "fill" } },
+      });
+      assert.equal(saved.status, 200);
+      assert.equal(saved.json.ok, true);
+      assert.equal(saved.json.viewState.scrollY, 1240);
+
+      const p2 = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: sampleHtmlPath },
+      });
+      assert.equal(p2.status, 200);
+      assert.equal(p2.json.meta.viewState?.scrollY, 1240);
+      assert.ok(p2.json.data.html.includes('"scrollY":1240'), "Re-previewed HTML must embed persisted scrollY in _initVS");
+
+      // /api/state poll response must omit internal viewStates map
+      const stPoll = await httpRequest(sidecar.port, { reqPath: "/api/state", headers });
+      assert.equal(stPoll.status, 200);
+      assert.equal(stPoll.json.viewStates, undefined, "/api/state should not ship viewStates map on every poll");
     });
   } finally {
     sidecar.close();
@@ -5049,6 +5200,45 @@ try {
       } finally {
         candMcp.close();
       }
+    });
+
+    await test("MCP app_session_tabs save_view_state/get_view_state & open_rich_file_viewer persist and restore reading position across reloads", async () => {
+      const uri1 = "antigravity-file://vs-uuid-1/report.html";
+      const uri2 = "antigravity-file://vs-uuid-2-reminted/report.html";
+      const contentKey = "ck_txt:report.html|4096|deadbeefcafebabe";
+
+      const saveRes = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "save_view_state",
+          resourceUri: uri1,
+          contentKey,
+          viewState: { scrollY: 1580, scrollX: 0, ratioY: 0.48, htmlMode: "auto" },
+        },
+      });
+      assert.equal(saveRes.result.structuredContent.ok, true);
+      assert.equal(saveRes.result.structuredContent.viewState.scrollY, 1580);
+
+      // 1. Same-URI reload returns persisted viewState directly in open_rich_file_viewer structuredContent (0-RTT)
+      const reopenSame = await mcp.rpc("tools/call", {
+        name: "open_rich_file_viewer",
+        arguments: { file: { name: "report.html", resourceUri: uri1 } },
+      });
+      assert.equal(reopenSame.result.structuredContent.ok, true);
+      assert.equal(reopenSame.result.structuredContent.viewState?.scrollY, 1580);
+      assert.equal(reopenSame.result.structuredContent.viewState?.ratioY, 0.48);
+
+      // 2. Re-minted UUID reload retrieves exact reading position via fallback contentKey
+      const getByContentKey = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "get_view_state",
+          resourceUri: uri2,
+          contentKey,
+        },
+      });
+      assert.equal(getByContentKey.result.structuredContent.ok, true);
+      assert.equal(getByContentKey.result.structuredContent.viewState?.scrollY, 1580);
     });
   } finally {
     mcp.close();

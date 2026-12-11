@@ -52,7 +52,26 @@ const MEDIA_ASSET_EXTS = new Set([
   ".webm",
 ]);
 
-function buildOpaqueStorageShim(isRemote = false, bridgeToken = "", replyToken = "") {
+function serializeSafeInitialViewState(vs) {
+  if (!vs || typeof vs !== "object") return "null";
+  const clean = {};
+  if (Number.isFinite(Number(vs.scrollY)) && Number(vs.scrollY) > 0) {
+    clean.scrollY = Math.min(5_000_000, Math.round(Number(vs.scrollY)));
+  }
+  if (Number.isFinite(Number(vs.scrollX)) && Number(vs.scrollX) > 0) {
+    clean.scrollX = Math.min(5_000_000, Math.round(Number(vs.scrollX)));
+  }
+  if (Number.isFinite(Number(vs.ratioY)) && Number(vs.ratioY) > 0) {
+    clean.ratioY = Math.min(1, Math.max(0, Number(Number(vs.ratioY).toFixed(4))));
+  }
+  if (typeof vs.hash === "string" && /^#[^\s\u0000-\u001f\u007f]{1,240}$/.test(vs.hash)) {
+    clean.hash = vs.hash;
+  }
+  if (Object.keys(clean).length === 0) return "null";
+  return JSON.stringify(clean).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+function buildOpaqueStorageShim(isRemote = false, bridgeToken = "", replyToken = "", initialViewState = null) {
   const allowExternalLinks = !isRemote;
   const linkPolicy = allowExternalLinks
     ? `var safeUrl=_parseHttp(raw);if(safeUrl){e.preventDefault();if(!_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()))){try{window.open(safeUrl,"_blank","noopener,noreferrer");}catch{}}return}if(/^(?:mailto:|tel:)/i.test(raw)){el.setAttribute("target","_blank");el.setAttribute("rel","noopener noreferrer");return}e.preventDefault()`
@@ -312,6 +331,217 @@ function buildOpaqueStorageShim(isRemote = false, bridgeToken = "", replyToken =
       var startObs=function(){if(document.body)mo.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:["style","class","hidden","open"]});};
       if(document.body)startObs();else document.addEventListener("DOMContentLoaded",startObs,{once:true});
     }catch{}
+  })();
+  /* Reading-position persistence & hide/show scroll recovery across tab switches */
+  (function initRpViewState(){
+    var _initVS=${serializeSafeInitialViewState(initialViewState)};
+    var _scrollTo=typeof window.scrollTo==="function"?window.scrollTo.bind(window):null;
+    var _rafVS=typeof window.requestAnimationFrame==="function"?window.requestAnimationFrame.bind(window):function(fn){return _setT0(fn,16);};
+    var _getCSVS=window.getComputedStyle.bind(window);
+    var _userMoved=false,_bootSettled=!_initVS,_restoring=false,_restoreSeq=0,_wasHidden=false,_ioVisible=true,_pendingVS=null,_vsTimer=0,_activeScrollEl=null,_appliedY=_initVS&&_initVS.scrollY?_initVS.scrollY:0;
+    var _lastY=_initVS&&_initVS.scrollY?_initVS.scrollY:0;
+    var _lastX=_initVS&&_initVS.scrollX?_initVS.scrollX:0;
+    var _lastRatioY=_initVS&&_initVS.ratioY?_initVS.ratioY:0;
+    var _lastHash=_initVS&&_initVS.hash?_initVS.hash:"";
+    var _lastSentSig=_initVS?(_lastY+"|"+_lastX+"|"+_lastRatioY+"|"+_lastHash):"";
+    function _visOk(){try{return !document.hidden&&_ioVisible&&window.innerHeight>40&&window.innerWidth>40;}catch{return false;}}
+    function _findPrimaryScroller(){
+      try{
+        if(_activeScrollEl&&_activeScrollEl.isConnected&&_activeScrollEl.scrollHeight>_activeScrollEl.clientHeight+40&&_activeScrollEl.clientHeight>=window.innerHeight*0.4)return _activeScrollEl;
+        var de=document.documentElement;
+        if(de&&de.scrollHeight>(window.innerHeight||0)+24)return null;
+        var best=null,bestScore=0,nodes=document.querySelectorAll("main,article,section,div");
+        var limit=Math.min(nodes.length,400);
+        for(var i=0;i<limit;i++){
+          var el=nodes[i];
+          if(el.id==="__rp_hscroll_host__")continue;
+          var ch=el.clientHeight,sh=el.scrollHeight;
+          if(ch<window.innerHeight*0.45||sh<=ch+40)continue;
+          var ov=_getCSVS(el).overflowY;
+          if(ov!=="auto"&&ov!=="scroll"&&ov!=="overlay")continue;
+          var sc=ch*sh;
+          if(sc>bestScore){best=el;bestScore=sc;}
+        }
+        if(best)_activeScrollEl=best;
+        return best;
+      }catch{return null;}
+    }
+    function _getCurPos(){
+      var de=document.documentElement;
+      var winMaxY=Math.max(0,((de&&de.scrollHeight)||0)-(window.innerHeight||0));
+      if(winMaxY>24){
+        return {y:Math.max(0,Math.round(window.scrollY||0)),x:Math.max(0,Math.round(window.scrollX||0)),maxY:winMaxY,el:null};
+      }
+      var el=_findPrimaryScroller();
+      if(el){
+        return {y:Math.max(0,Math.round(el.scrollTop||0)),x:Math.max(0,Math.round(el.scrollLeft||0)),maxY:Math.max(0,el.scrollHeight-el.clientHeight),el:el};
+      }
+      return {y:Math.max(0,Math.round(window.scrollY||0)),x:Math.max(0,Math.round(window.scrollX||0)),maxY:winMaxY,el:null};
+    }
+    function _sendVS(immediate){
+      if(!_bt||!_post)return;
+      var sig=_lastY+"|"+_lastX+"|"+_lastRatioY+"|"+_lastHash;
+      if(sig===_lastSentSig)return;
+      if(_vsTimer){_clrT0(_vsTimer);_vsTimer=0;}
+      var emit=function(){
+        _vsTimer=0;
+        var curSig=_lastY+"|"+_lastX+"|"+_lastRatioY+"|"+_lastHash;
+        if(curSig===_lastSentSig)return;
+        _lastSentSig=curSig;
+        try{_post({__rpBridge:_bt,type:"view-state",scrollY:_lastY,scrollX:_lastX,ratioY:_lastRatioY,hash:_lastHash,immediate:Boolean(immediate)},"*");}catch{}
+      };
+      if(immediate)emit();else _vsTimer=_setT0(emit,260);
+    }
+    function _applyVS(st,force){
+      if(!st||typeof st!=="object")return;
+      if(!force&&_userMoved)return;
+      if(!_visOk()){_pendingVS=st;return;}
+      var rseq=++_restoreSeq;
+      try{
+        var de=document.documentElement;
+        var winMaxY=Math.max(0,((de&&de.scrollHeight)||0)-(window.innerHeight||0));
+        var targetEl=winMaxY>24?null:_findPrimaryScroller();
+        var maxY=targetEl?Math.max(0,targetEl.scrollHeight-targetEl.clientHeight):winMaxY;
+        var sy=Number(st.scrollY)||0,sx=Math.max(0,Math.round(Number(st.scrollX)||0)),ry=Number(st.ratioY)||0;
+        var targetY=0;
+        if(sy>0&&sy<=maxY+40)targetY=Math.min(Math.round(sy),maxY);
+        else if(ry>0&&maxY>0)targetY=Math.round(Math.min(1,Math.max(0,ry))*maxY);
+        else if(sy>0)targetY=Math.round(sy);
+        if(typeof st.hash==="string"&&/^#[^\\s\\u0000-\\u001f\\u007f]{1,240}$/.test(st.hash)&&!location.hash){
+          try{window.history&&window.history.replaceState&&window.history.replaceState(null,"",st.hash);}catch{}
+        }
+        _restoring=true;
+        _appliedY=targetY;
+        if(targetEl){
+          try{if(typeof targetEl.scrollTo==="function")targetEl.scrollTo({left:sx,top:targetY,behavior:"instant"});else{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}}catch{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}
+        }else if(_scrollTo){
+          try{_scrollTo({left:sx,top:targetY,behavior:"instant"});}catch{try{_scrollTo(sx,targetY);}catch{}}
+        }
+        _lastY=targetY;_lastX=sx;_lastRatioY=maxY>0?Math.min(1,Math.max(0,targetY/maxY)):(ry||0);
+        _lastHash=location.hash||st.hash||"";
+        _setT0(function(){if(_restoreSeq===rseq)_restoring=false;},70);
+      }catch{if(_restoreSeq===rseq)_restoring=false;}
+    }
+    var markUser=function(){_userMoved=true;_bootSettled=true;};
+    _addW("wheel",markUser,{passive:true,capture:true});
+    _addW("touchstart",markUser,{passive:true,capture:true});
+    _addW("pointerdown",function(e){if(e&&e.isPrimary!==false){_userMoved=true;_bootSettled=true;}},{passive:true,capture:true});
+    _addW("keydown",function(e){
+      if(!e)return;
+      var k=e.key;
+      if(k==="ArrowUp"||k==="ArrowDown"||k==="PageUp"||k==="PageDown"||k==="Home"||k==="End"||k===" "){_userMoved=true;_bootSettled=true;}
+    },{passive:true,capture:true});
+    _addW("scroll",function(ev){
+      if(_restoring||!_visOk())return;
+      var t=ev&&ev.target;
+      var isWinTarget=!t||t===window||t===document||t===document.documentElement||t===document.body;
+      var de=document.documentElement;
+      var winMaxY=Math.max(0,((de&&de.scrollHeight)||0)-(window.innerHeight||0));
+      var cy,cx,maxY;
+      if(isWinTarget){
+        if(winMaxY<=24&&_activeScrollEl)return;
+        cy=Math.max(0,Math.round(window.scrollY||0));
+        cx=Math.max(0,Math.round(window.scrollX||0));
+        maxY=winMaxY;
+      }else if(winMaxY<=24&&t.nodeType===1&&t.id!=="__rp_hscroll_host__"&&t.clientHeight>=window.innerHeight*0.45&&t.scrollHeight>t.clientHeight+40){
+        _activeScrollEl=t;
+        cy=Math.max(0,Math.round(t.scrollTop||0));
+        cx=Math.max(0,Math.round(t.scrollLeft||0));
+        maxY=Math.max(0,t.scrollHeight-t.clientHeight);
+      }else{
+        return;
+      }
+      if(_wasHidden&&((cy<=2&&_lastY>10)||(cx<=2&&_lastX>10)))return;
+      if(!_bootSettled){
+        var expected=Math.min(_appliedY,maxY);
+        if(cy>2&&Math.abs(cy-expected)>24){_userMoved=true;_bootSettled=true;}
+        else return;
+      }
+      _lastY=cy;_lastX=cx;
+      _lastRatioY=maxY>0?Math.min(1,Math.max(0,cy/maxY)):0;
+      _lastHash=location.hash||"";
+      _sendVS(false);
+    },{passive:true,capture:true});
+    _addW("hashchange",function(){
+      if(!_visOk())return;
+      _lastHash=location.hash||"";
+      _sendVS(false);
+    },{passive:true});
+    var onVisOrResize=function(){
+      if(!_visOk()){
+        _wasHidden=true;
+        _sendVS(true);
+        return;
+      }
+      if(_pendingVS){
+        var p=_pendingVS;_pendingVS=null;
+        _rafVS(function(){_applyVS(p,true);_wasHidden=false;});
+      }else if(_wasHidden){
+        var cur=_getCurPos();
+        if((cur.y<=2&&_lastY>10)||(cur.x<=2&&_lastX>10)){
+          var snap={scrollY:_lastY,scrollX:_lastX,ratioY:_lastRatioY,hash:_lastHash};
+          _applyVS(snap,true);
+          _rafVS(function(){
+            var cur2=_getCurPos();
+            if((cur2.y<=2&&_lastY>10)||(cur2.x<=2&&_lastX>10))_applyVS(snap,true);
+            _setT0(function(){_wasHidden=false;},60);
+          });
+        }else{
+          _wasHidden=false;
+        }
+      }
+    };
+    document.addEventListener("visibilitychange",function(e){if(e&&e.isTrusted)onVisOrResize();});
+    _addW("resize",function(e){if(e&&e.isTrusted)onVisOrResize();},{passive:true});
+    _addW("pagehide",function(e){if(e&&e.isTrusted)_sendVS(true);});
+    try{
+      if(typeof IntersectionObserver==="function"){
+        var _mountVisSentinel=function(){
+          try{
+            var de=document.documentElement;
+            if(!de||document.getElementById("__rp_vis_sentinel__"))return;
+            var s=document.createElement("rp-vis-sentinel");
+            s.id="__rp_vis_sentinel__";
+            s.setAttribute("aria-hidden","true");
+            s.style.cssText="all:initial!important;position:fixed!important;top:0!important;left:0!important;width:1px!important;height:1px!important;display:block!important;pointer-events:none!important;opacity:0!important;z-index:-1!important;";
+            de.appendChild(s);
+            var io=new IntersectionObserver(function(entries){
+              var vis=Boolean(entries&&entries[0]&&entries[0].isIntersecting);
+              if(vis===_ioVisible)return;
+              _ioVisible=vis;
+              onVisOrResize();
+            },{threshold:0});
+            io.observe(s);
+          }catch{}
+        };
+        if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",_mountVisSentinel,{once:true});
+        else _mountVisSentinel();
+      }
+    }catch{}
+    if(_rt&&_post){
+      _addW("message",function(ev){
+        try{
+          if(ev.source!==window.parent)return;
+          var d=ev.data;
+          if(!d||d.__rpReply!==_rt||d.type!=="restore-view-state"||!d.state)return;
+          _applyVS(d.state,true);
+          _rafVS(function(){
+            var cur=_getCurPos();
+            if(cur.y<=2&&(Number(d.state.scrollY)||0)>10)_applyVS(d.state,true);
+          });
+        }catch{}
+      });
+    }
+    if(_initVS){
+      var kick=function(){_rafVS(function(){_applyVS(_initVS,false);});};
+      if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",kick,{once:true});
+      else kick();
+      _addW("load",function(){
+        kick();
+        _setT0(function(){if(!_userMoved)_applyVS(_initVS,false);_setT0(function(){_bootSettled=true;},90);},220);
+      },{once:true});
+      _setT0(function(){_bootSettled=true;},1500);
+    }
   })();})();<\\/script>`.replace(
     "<\\/script>",
     "</" + "script>"
@@ -432,7 +662,7 @@ function findSafeHeadInsertOffset(src) {
 // and injects trusted <base href="about:srcdoc" /> + CSP meta + optional shim at a strict HTML5-verified head preamble offset!
 export function rewriteHtmlSrcdocHead(
   rawHtml,
-  { includeShim, isRemote = false, allowScripts, bridgeToken = "", replyToken = "" } = {}
+  { includeShim, isRemote = false, allowScripts, bridgeToken = "", replyToken = "", initialViewState = null } = {}
 ) {
   const src = String(rawHtml || "");
   // Fail-closed: remote HTML requires explicit allowScripts === true (even when calling rewriteHtmlSrcdocHead directly!)
@@ -451,7 +681,7 @@ export function rewriteHtmlSrcdocHead(
   const inject =
     `<base href="about:srcdoc" />\n` +
     `<meta http-equiv="Content-Security-Policy" content="${cspContent}" />\n` +
-    (effectiveIncludeShim ? `${buildOpaqueStorageShim(isRemote, bridgeToken, replyToken)}\n` : "");
+    (effectiveIncludeShim ? `${buildOpaqueStorageShim(isRemote, bridgeToken, replyToken, initialViewState)}\n` : "");
   const trailingOverflowGuard = !effectiveAllowScripts && !isRemote && !isPres ? `\n${buildStaticOverflowGuardStyle()}\n` : "";
 
   const RAW_OR_INERT_TAGS = new Set([
@@ -819,6 +1049,7 @@ export function renderHtmlFile(filePath, options = {}) {
     allowScripts: inlineScripts,
     bridgeToken,
     replyToken,
+    initialViewState: options.initialViewState || null,
   });
 
   const isPresentation = detectPresentationHint(rawHtml);

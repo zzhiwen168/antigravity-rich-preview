@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   getDataPaths,
+  getViewState,
   mergeWorkspaceRoots,
   normalizeFilePath,
   openOsExternalUrl,
@@ -15,6 +16,7 @@ import {
   readState,
   recordRecentFile,
   saveUploadedFile,
+  saveViewState,
   setActiveFile,
   updateSettings,
   writeOsClipboardText,
@@ -82,7 +84,7 @@ function readManifestVersionFallback() {
   } catch {
     // ignore
   }
-  return "1.6.7";
+  return "1.6.8";
 }
 
 const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : readManifestVersionFallback();
@@ -325,6 +327,8 @@ async function handlePreview(body = {}) {
   }
 
   const isRemoteFile = Boolean(remoteMeta);
+  const viewStateKey = remoteMeta ? remoteMeta.canonicalKey : realPath;
+  const savedViewState = getViewState(viewStateKey);
   const meta = {
     path: remoteMeta ? remoteMeta.displayUri : realPath,
     name,
@@ -334,6 +338,8 @@ async function handlePreview(body = {}) {
     mtimeMs: remoteMeta ? remoteMeta.mtimeMs : st.mtimeMs,
     capabilities: caps,
     isRemote: isRemoteFile,
+    viewStateKey,
+    ...(savedViewState ? { viewState: savedViewState } : {}),
     ...(remoteMeta ? { remote: remoteMeta } : {}),
   };
 
@@ -345,6 +351,7 @@ async function handlePreview(body = {}) {
         source: isRemoteFile ? "remote" : "local",
         allowLocalAssetInlining: !isRemoteFile,
         isRemote: isRemoteFile,
+        initialViewState: savedViewState,
       });
       // Route-level `isRemoteFile` is authoritative: fail closed if renderer classification is missing or disagrees!
       if (typeof rendered?.isRemote !== "boolean" || rendered.isRemote !== isRemoteFile) {
@@ -1217,6 +1224,21 @@ async function handleClipboardWrite(body = {}) {
   return { status: 200, body: { ok: true } };
 }
 
+function handleViewState(body = {}) {
+  const action = String(body?.action || "get");
+  const key = typeof body?.key === "string" ? body.key.trim() : "";
+  const fallbackKey = typeof body?.fallbackKey === "string" ? body.fallbackKey.trim() : "";
+  if (!key && !fallbackKey) {
+    return { status: 400, body: { ok: false, error: "缺少 view-state key。" } };
+  }
+  if (action === "save") {
+    const saved = saveViewState(key, body?.viewState || {}, { fallbackKey });
+    return { status: 200, body: { ok: Boolean(saved), viewState: saved || null } };
+  }
+  const viewState = getViewState(key, fallbackKey);
+  return { status: 200, body: { ok: true, viewState: viewState || null } };
+}
+
 function handleSettings(body = {}) {
   try {
     const st = updateSettings(
@@ -1261,14 +1283,14 @@ async function handleApplyUpdate(scheduleRestart = null) {
 }
 
 async function handleState() {
-  const state = readState();
+  const { viewStates: _ignoredViewStates, ...publicState } = readState();
   const capabilities = getCachedOfficeCapabilities();
   return {
     status: 200,
     body: {
       ok: true,
       version: VERSION,
-      ...state,
+      ...publicState,
       capabilities,
     },
   };
@@ -1378,6 +1400,7 @@ async function startSidecarSdkMode() {
   app.api("/api/open-url", async (data) => jsonResp(await handleOpenUrl(data || {})), "POST");
   app.api("/api/clipboard", async (data) => jsonResp(await handleClipboardWrite(data || {})), "POST");
   app.api("/api/set-active", async (data) => jsonResp(await handleSetActive(data || {})), "POST");
+  app.api("/api/view-state", async (data) => jsonResp(handleViewState(data || {})), "POST");
   app.api("/api/settings", async (data) => jsonResp(handleSettings(data || {})), "POST");
   app.api("/api/ssh/hosts", async () => jsonResp(handleSshHosts()), "GET");
   app.api("/api/ssh/list", async (data) => jsonResp(await handleSshList(data || {})), "POST");
@@ -1581,6 +1604,7 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/open-url") return sendJson(await handleOpenUrl(body));
         if (pathname === "/api/clipboard") return sendJson(await handleClipboardWrite(body));
         if (pathname === "/api/set-active") return sendJson(await handleSetActive(body));
+        if (pathname === "/api/view-state") return sendJson(handleViewState(body));
         if (pathname === "/api/settings") return sendJson(handleSettings(body));
         if (pathname === "/api/ssh/list") return sendJson(await handleSshList(body));
         if (pathname === "/api/check-update") return sendJson(await handleCheckUpdate(body));
