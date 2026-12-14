@@ -84,7 +84,7 @@ function readManifestVersionFallback() {
   } catch {
     // ignore
   }
-  return "1.6.8";
+  return "1.6.9";
 }
 
 const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : readManifestVersionFallback();

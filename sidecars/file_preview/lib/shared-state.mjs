@@ -1468,6 +1468,9 @@ export function saveViewState(primaryKey, patch = {}, { fallbackKey = "" } = {})
       if (!k) return;
       const existing = Object.prototype.hasOwnProperty.call(map, k) ? sanitizeViewState(map[k]) : null;
       const merged = { ...(existing || {}), ...cleanPatch, updatedAt: Date.now() };
+      if (cleanPatch.zoomMode === "fit") {
+        delete merged.zoom;
+      }
       if (!existing || !viewStatesEqual(existing, merged)) {
         map[k] = merged;
         changed = true;

@@ -317,10 +317,18 @@ html, body {
   background: rgba(148, 163, 184, 0.72);
 }
 
-.rp-html-outer.fill-mode {
+.rp-html-outer.fill-mode:not(.fill-zoomed) {
   overflow: hidden;
   align-items: stretch;
   justify-content: stretch;
+  background: #ffffff;
+  scrollbar-gutter: auto;
+}
+
+.rp-html-outer.fill-mode.fill-zoomed {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
   background: #ffffff;
   scrollbar-gutter: auto;
 }
@@ -334,10 +342,13 @@ html, body {
 }
 
 .rp-html-outer.fill-mode .rp-html-sizer {
+  box-shadow: none;
+}
+
+.rp-html-outer.fill-mode:not(.fill-zoomed) .rp-html-sizer {
   width: 100% !important;
   height: 100% !important;
   margin: 0 !important;
-  box-shadow: none;
 }
 
 .rp-html-frame {
@@ -350,7 +361,7 @@ html, body {
   flex-shrink: 0;
 }
 
-.rp-html-outer.fill-mode .rp-html-frame {
+.rp-html-outer.fill-mode:not(.fill-zoomed) .rp-html-frame {
   width: 100% !important;
   height: 100% !important;
   transform: none !important;

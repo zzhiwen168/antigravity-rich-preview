@@ -5240,6 +5240,70 @@ try {
       assert.equal(getByContentKey.result.structuredContent.ok, true);
       assert.equal(getByContentKey.result.structuredContent.viewState?.scrollY, 1580);
     });
+
+    await test("v1.6.9 Ctrl/Cmd+wheel zoom shim & viewState zoom persistence across MCP App and Sidecar", async () => {
+      // 1. HTML renderer shim embeds trusted Ctrl/Cmd+wheel forwarding with defaultPrevented & isTrusted guards
+      const rendered = rewriteHtmlSrcdocHead(
+        "<!doctype html><html><head><title>Zoom</title></head><body><h1>Zoom Test</h1></body></html>",
+        { includeShim: true, isRemote: false, allowScripts: true, bridgeToken: "tok_zoom_b", replyToken: "tok_zoom_r" }
+      );
+      assert.match(rendered, /initRpWheelZoom/, "Sidecar HTML shim MUST embed initRpWheelZoom");
+      assert.match(rendered, /!e\.isTrusted\|\|e\.defaultPrevented/, "Wheel zoom shim MUST require e.isTrusted and respect e.defaultPrevented");
+      assert.match(rendered, /type:\s*"wheel-zoom"/, "Wheel zoom shim MUST emit wheel-zoom bridge messages");
+
+      // 2. Built MCP App HTML & Sidecar UI both include Ctrl+wheel zoom handlers & preserve security guards
+      const sidecarUi = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/ui/app.js"), "utf8");
+      const sidecarCss = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/ui/styles.css"), "utf8");
+      const viewerCss = fs.readFileSync(path.join(REPO_ROOT, "mcp/app/viewer.css"), "utf8");
+      const builtViewerHtml = fs.readFileSync(path.join(REPO_ROOT, "mcp/dist/file-viewer.html"), "utf8");
+      for (const [label, src] of [
+        ["sidecar app.js", sidecarUi],
+        ["mcp dist file-viewer.html", builtViewerHtml],
+      ]) {
+        assert.ok(src.includes("wheel-zoom"), `${label} MUST handle wheel-zoom bridge events`);
+        assert.ok(src.includes("initRpWheelZoom") || label === "sidecar app.js", `${label} MUST embed initRpWheelZoom`);
+        assert.ok(src.includes("createCtrlWheelZoomHandler") || src.includes("e.ctrlKey") || src.includes("ctrlKey"), `${label} MUST wire Ctrl+wheel zoom`);
+      }
+      assert.ok(sidecarCss.includes(".fill-mode:not(.fill-zoomed)"), "Sidecar styles.css MUST scope fill-mode !important rules to :not(.fill-zoomed)");
+      assert.ok(viewerCss.includes(".fill-mode:not(.fill-zoomed)"), "MCP viewer.css MUST scope fill-mode !important rules to :not(.fill-zoomed)");
+      assert.ok(sidecarUi.includes("document.activeElement !== matchedIframe"), "Sidecar MUST preserve focus guard on privileged actions");
+      assert.ok(sidecarUi.includes("lastSidecarBridgeZoomAt"), "Sidecar MUST rate-limit wheel-zoom bridge messages");
+
+      // 3. Custom Ctrl+wheel zoom persists & restores via app_session_tabs viewState, and fit-reset clears stale zoom
+      const zoomUri = "antigravity-file://zoom-uuid-1/zoom_doc.html";
+      const zoomCk = "ck_txt:zoom_doc.html|512|1234567890abcdef";
+      const savedZoom = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "save_view_state",
+          resourceUri: zoomUri,
+          contentKey: zoomCk,
+          viewState: { htmlMode: "auto", zoomMode: "custom", zoom: 1.3, scrollY: 240 },
+        },
+      });
+      assert.equal(savedZoom.result.structuredContent.ok, true);
+      assert.equal(savedZoom.result.structuredContent.viewState?.zoom, 1.3);
+      assert.equal(savedZoom.result.structuredContent.viewState?.zoomMode, "custom");
+
+      const reopenZoom = await mcp.rpc("tools/call", {
+        name: "open_rich_file_viewer",
+        arguments: { file: { name: "zoom_doc.html", resourceUri: zoomUri } },
+      });
+      assert.equal(reopenZoom.result.structuredContent.viewState?.zoom, 1.3);
+      assert.equal(reopenZoom.result.structuredContent.viewState?.zoomMode, "custom");
+
+      const resetZoom = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "save_view_state",
+          resourceUri: zoomUri,
+          contentKey: zoomCk,
+          viewState: { htmlMode: "auto", zoomMode: "fit" },
+        },
+      });
+      assert.equal(resetZoom.result.structuredContent.viewState?.zoomMode, "fit");
+      assert.equal(resetZoom.result.structuredContent.viewState?.zoom, undefined, "Resetting zoomMode to fit MUST clear stale zoom value");
+    });
   } finally {
     mcp.close();
   }

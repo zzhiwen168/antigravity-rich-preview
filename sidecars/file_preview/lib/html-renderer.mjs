@@ -542,6 +542,24 @@ function buildOpaqueStorageShim(isRemote = false, bridgeToken = "", replyToken =
       },{once:true});
       _setT0(function(){_bootSettled=true;},1500);
     }
+  })();
+  /* Ctrl/Cmd + Wheel (and trackpad pinch) zoom bridge to parent viewer */
+  (function initRpWheelZoom(){
+    if(!_bt||!_post)return;
+    var _acc=0,_last=0,_now=Date.now,_abs=Math.abs;
+    _addW("wheel",function(e){
+      if(!e||!e.isTrusted||e.defaultPrevented||(!e.ctrlKey&&!e.metaKey))return;
+      var dy=Number(e.deltaY)||0;
+      if(dy===0)return;
+      e.preventDefault();
+      var step=0;
+      if(_abs(dy)>=40){_acc=0;step=dy<0?0.1:-0.1;}
+      else{_acc+=dy;if(_abs(_acc)<25)return;step=_acc<0?0.08:-0.08;_acc=0;}
+      var now=_now();
+      if(now-_last<25)return;
+      _last=now;
+      try{_post({__rpBridge:_bt,type:"wheel-zoom",delta:step},"*");}catch{}
+    },{passive:false});
   })();})();<\\/script>`.replace(
     "<\\/script>",
     "</" + "script>"

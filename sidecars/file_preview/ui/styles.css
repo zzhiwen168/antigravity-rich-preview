@@ -739,10 +739,18 @@ html, body {
   background: rgba(148, 163, 184, 0.72);
 }
 
-.html-viewport-wrap.fill-mode {
+.html-viewport-wrap.fill-mode:not(.fill-zoomed) {
   overflow: hidden;
   align-items: stretch;
   justify-content: stretch;
+  background: #ffffff;
+  scrollbar-gutter: auto;
+}
+
+.html-viewport-wrap.fill-mode.fill-zoomed {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
   background: #ffffff;
   scrollbar-gutter: auto;
 }
@@ -756,10 +764,13 @@ html, body {
 }
 
 .html-viewport-wrap.fill-mode .html-iframe-sizer {
+  box-shadow: none;
+}
+
+.html-viewport-wrap.fill-mode:not(.fill-zoomed) .html-iframe-sizer {
   width: 100% !important;
   height: 100% !important;
   margin: 0 !important;
-  box-shadow: none;
 }
 
 .html-iframe-host {
@@ -769,7 +780,7 @@ html, body {
   flex-shrink: 0;
 }
 
-.html-viewport-wrap.fill-mode .html-iframe-host {
+.html-viewport-wrap.fill-mode:not(.fill-zoomed) .html-iframe-host {
   width: 100% !important;
   height: 100% !important;
   transform: none !important;

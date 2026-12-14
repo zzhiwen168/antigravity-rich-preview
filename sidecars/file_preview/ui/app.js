@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.8" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.9" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -595,7 +595,7 @@ function syncSettingsUi() {
   }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.8";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.9";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -702,6 +702,9 @@ function scheduleSaveTabViewState(tab, patch, { immediate = false, fromIframe = 
     if (v === undefined) continue;
     merged[k] = v;
   }
+  if (patch.zoomMode === "fit" && patch.zoom === undefined) {
+    delete merged.zoom;
+  }
   tab.viewState = merged;
   const key = tab.viewStateKey || tab.canonicalKey || tab.path;
   const sig = `${key}|${viewStateSignature(merged)}`;
@@ -732,6 +735,36 @@ function captureAndFlushTab(tab) {
   return flushTabViewState(tab);
 }
 
+function clampZoomStep(cur, delta, min = 0.25, max = 3.0) {
+  const raw = Math.min(max, Math.max(min, Math.round((cur + delta) * 100) / 100));
+  return Math.abs(raw - 1) <= 0.02 ? 1 : raw;
+}
+
+function createCtrlWheelZoomHandler(onStep) {
+  let acc = 0;
+  let lastAt = 0;
+  return (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    const dy = Number(e.deltaY) || 0;
+    if (dy === 0) return;
+    e.preventDefault();
+    let step = 0;
+    if (Math.abs(dy) >= 40) {
+      acc = 0;
+      step = dy < 0 ? 0.1 : -0.1;
+    } else {
+      acc += dy;
+      if (Math.abs(acc) < 25) return;
+      step = acc < 0 ? 0.08 : -0.08;
+      acc = 0;
+    }
+    const now = performance.now();
+    if (now - lastAt < 25) return;
+    lastAt = now;
+    onStep(step, e);
+  };
+}
+
 function applySavedViewStateToTab(tab, vs) {
   if (!tab) return;
   tab.viewState = vs && typeof vs === "object" ? { ...vs } : {};
@@ -746,12 +779,22 @@ function applySavedViewStateToTab(tab, vs) {
     st.pptZoom = "fit";
     st.docxZoom = "fit";
     st.pdfZoom = "fit";
-  } else if (Number.isFinite(Number(vs.zoom))) {
+    st.imgZoom = "fit";
+    st.excelZoom = 1;
+    st.mdZoom = 1;
+    st.textZoom = 1;
+  } else if (vs.zoom != null && Number.isFinite(Number(vs.zoom))) {
     const z = Number(vs.zoom);
-    if (z >= 0.1 && z <= 2) st.htmlZoom = z;
-    if (z >= 0.25 && z <= 2.5) st.pptZoom = z;
-    if (z >= 0.35 && z <= 2.2) st.docxZoom = z;
+    if (z >= 0.1 && z <= 3) st.htmlZoom = z;
+    if (z >= 0.25 && z <= 3) st.pptZoom = z;
+    if (z >= 0.3 && z <= 3) st.docxZoom = z;
     if (z >= 0.4 && z <= 3) st.pdfZoom = z;
+    if (z >= 0.5 && z <= 2) st.excelZoom = z;
+    if (z >= 0.5 && z <= 2.5) {
+      st.mdZoom = z;
+      st.textZoom = z;
+    }
+    if (z >= 0.2 && z <= 4) st.imgZoom = z;
   }
   if (Number.isInteger(vs.slideIdx) && vs.slideIdx >= 0) st.pptSlideIdx = vs.slideIdx;
   if (typeof vs.pptShowThumbs === "boolean") st.pptShowThumbs = vs.pptShowThumbs;
@@ -831,6 +874,7 @@ function createTabSession(filePath, mode = "auto") {
     lastViewStateFlushSig: "",
     captureViewState: null,
     restoreViewState: null,
+    applyWheelZoom: null,
     paneEl,
     headerEl,
     toolbarEl,
@@ -859,8 +903,11 @@ function createTabSession(filePath, mode = "auto") {
       excelSortDir: "none",
       excelDelimiter: "auto",
       excelSearch: "",
+      excelZoom: 1,
       excelCustomWidths: new Map(),
       mdShowSource: false,
+      mdZoom: 1,
+      textZoom: 1,
       svgShowSource: false,
       imgZoom: "fit",
       imgChecker: true,
@@ -908,6 +955,7 @@ function renderPaneHeader(tab) {
 function clearPaneViewer(tab) {
   tab.captureViewState = null;
   tab.restoreViewState = null;
+  tab.applyWheelZoom = null;
   if (typeof tab.cleanup === "function") {
     try {
       tab.cleanup();
@@ -1482,7 +1530,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.8")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.9")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -2269,34 +2317,55 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   const syncZoomUi = () => {
     const pctEl = tab.toolbarEl.querySelector("[data-role='html-zoom-pct']");
     if (pctEl) pctEl.textContent = `${Math.round(lastScale * 100)}%`;
+    const isFillMode = st.htmlViewMode === "fill";
     tab.toolbarEl.querySelector("[data-hz='fit']")?.classList.toggle("active", st.htmlZoom === "fit");
     tab.toolbarEl
       .querySelector("[data-hz='100']")
-      ?.classList.toggle("active", typeof st.htmlZoom === "number" && Math.abs(st.htmlZoom - 1) < 0.01);
+      ?.classList.toggle(
+        "active",
+        (isFillMode && (st.htmlZoom === "fit" || Math.abs((Number(st.htmlZoom) || 1) - 1) < 0.01)) ||
+          (typeof st.htmlZoom === "number" && Math.abs(st.htmlZoom - 1) < 0.01)
+      );
+  };
+
+  const stepHtmlZoom = (delta, fromIframe = false) => {
+    if (st.htmlViewMode === "source") return;
+    const minZoom = st.htmlViewMode === "fill" ? 0.25 : 0.1;
+    const cur = typeof st.htmlZoom === "number" ? st.htmlZoom : lastScale || 1;
+    st.htmlZoom = clampZoomStep(cur, delta, minZoom, 3.0);
+    if (applyScaleRef) applyScaleRef();
+    scheduleSaveTabViewState(
+      tab,
+      { htmlMode: st.htmlViewMode, zoomMode: "custom", zoom: st.htmlZoom },
+      { fromIframe }
+    );
   };
 
   const updateToolbar = () => {
     const m = st.htmlViewMode;
     const hasVpZoom = m === "deck" || m === "desktop" || m === "mobile";
+    const showZoom = m !== "source";
     const isFit = st.htmlZoom === "fit";
-    const isOneToOne = typeof st.htmlZoom === "number" && Math.abs(st.htmlZoom - 1) < 0.01;
+    const isOneToOne =
+      (!hasVpZoom && (isFit || Math.abs((Number(st.htmlZoom) || 1) - 1) < 0.01)) ||
+      (typeof st.htmlZoom === "number" && Math.abs(st.htmlZoom - 1) < 0.01);
     tab.toolbarEl.classList.remove("hidden");
     const jsToggleHtml = hasClassificationConflict
       ? `<span class="tb-label" title="来源分类不一致，已锁定零脚本安全沙箱">JS: 锁定关</span>`
       : `<button class="tb-btn ${effectiveAllowScripts ? "active" : ""}" data-role="js-toggle" title="切换隔离沙箱内是否允许执行页面脚本">JS: ${effectiveAllowScripts ? "开" : "关"}</button>`;
     tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
-        <button class="tb-btn ${m === "fill" ? "active" : ""}" data-hm="fill" title="自适应宽度并保留宽表底部横向滚动条">自适应</button>
+        <button class="tb-btn ${m === "fill" ? "active" : ""}" data-hm="fill" title="自适应宽度并支持 Ctrl+滚轮缩放与宽表底部横向滚动条">自适应</button>
         <button class="tb-btn ${m === "deck" ? "active" : ""}" data-hm="deck" title="将 1280×720 演示页等比缩放至窗格宽度">16:9</button>
         <button class="tb-btn ${m === "desktop" ? "active" : ""}" data-hm="desktop" title="按 1440px 桌面宽度预览（可切适应或 1:1 横向滚动）">1440</button>
         <button class="tb-btn ${m === "mobile" ? "active" : ""}" data-hm="mobile">移动</button>
         <button class="tb-btn ${m === "source" ? "active" : ""}" data-hm="source">源码</button>
         ${
-          hasVpZoom
-            ? `<button class="tb-btn" data-hz="out" title="缩小">−</button>
-        <button class="tb-btn ${isFit ? "active" : ""}" data-hz="fit" title="按窗格宽度等比缩放">适应</button>
-        <button class="tb-btn ${isOneToOne ? "active" : ""}" data-hz="100" title="1:1 原尺寸并通过底部滑轨横向滚动">1:1</button>
-        <button class="tb-btn" data-hz="in" title="放大">+</button>
+          showZoom
+            ? `<button class="tb-btn" data-hz="out" title="缩小 (Ctrl+滚轮下)">−</button>
+        ${hasVpZoom ? `<button class="tb-btn ${isFit ? "active" : ""}" data-hz="fit" title="按窗格宽度等比缩放">适应</button>` : ""}
+        <button class="tb-btn ${isOneToOne ? "active" : ""}" data-hz="100" title="恢复 100% 原尺寸">${hasVpZoom ? "1:1" : "100%"}</button>
+        <button class="tb-btn" data-hz="in" title="放大 (Ctrl+滚轮上)">+</button>
         <span class="tb-label" data-role="html-zoom-pct"></span>`
             : ""
         }
@@ -2327,16 +2396,18 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
         if (act === "fit") {
           st.htmlZoom = "fit";
           scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "fit" });
+          if (applyScaleRef) applyScaleRef();
         } else if (act === "100") {
-          st.htmlZoom = 1;
-          scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "custom", zoom: 1 });
+          st.htmlZoom = hasVpZoom ? 1 : "fit";
+          scheduleSaveTabViewState(tab, {
+            htmlMode: st.htmlViewMode,
+            zoomMode: hasVpZoom ? "custom" : "fit",
+            ...(hasVpZoom ? { zoom: 1 } : {}),
+          });
+          if (applyScaleRef) applyScaleRef();
         } else {
-          const cur = typeof st.htmlZoom === "number" ? st.htmlZoom : lastScale;
-          const delta = act === "in" ? 0.15 : -0.15;
-          st.htmlZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
-          scheduleSaveTabViewState(tab, { htmlMode: st.htmlViewMode, zoomMode: "custom", zoom: st.htmlZoom });
+          stepHtmlZoom(act === "in" ? 0.15 : -0.15, false);
         }
-        if (applyScaleRef) applyScaleRef();
       });
     });
     tab.toolbarEl.querySelector("[data-role='js-toggle']")?.addEventListener("click", () => {
@@ -2378,6 +2449,13 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
     pre.textContent = data.source || "";
     scroll.appendChild(pre);
     tab.mountEl.appendChild(scroll);
+    let srcZoom = 1;
+    const onSrcWheel = createCtrlWheelZoomHandler((step) => {
+      srcZoom = clampZoomStep(srcZoom, step, 0.5, 2.5);
+      pre.style.zoom = srcZoom === 1 ? "" : String(srcZoom);
+    });
+    scroll.addEventListener("wheel", onSrcWheel, { passive: false });
+    tab.cleanup = () => scroll.removeEventListener("wheel", onSrcWheel);
     return;
   }
 
@@ -2444,14 +2522,45 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   const applyScale = () => {
     const mode = st.htmlViewMode;
     if (mode === "fill") {
-      sizer.style.width = "100%";
-      sizer.style.height = "100%";
+      const customScale =
+        typeof st.htmlZoom === "number" &&
+        Number.isFinite(st.htmlZoom) &&
+        Math.abs(st.htmlZoom - 1) > 0.005
+          ? Math.min(3, Math.max(0.25, st.htmlZoom))
+          : 1;
+      lastScale = customScale;
+      wrap.classList.toggle("fill-zoomed", customScale !== 1);
+      if (customScale === 1) {
+        sizer.style.width = "100%";
+        sizer.style.height = "100%";
+        sizer.style.margin = "0";
+        host.style.position = "static";
+        host.style.width = "100%";
+        host.style.height = "100%";
+        host.style.transform = "none";
+        syncZoomUi();
+        return;
+      }
+      const availW = Math.max(220, wrap.clientWidth);
+      const fullH = Math.max(180, wrap.offsetHeight);
+      const availH = Math.max(180, wrap.clientHeight);
+      const hScrollTaken = wrap.offsetHeight - wrap.clientHeight >= 6;
+      const virtualW = Math.max(240, Math.floor(availW / customScale));
+      const scaledW = Math.floor(virtualW * customScale);
+      const overflowsX = scaledW > availW;
+      const effAvailH = overflowsX ? (hScrollTaken ? availH : Math.max(180, availH - 14)) : fullH;
+      const virtualH = Math.max(200, Math.floor(effAvailH / customScale));
+      const scaledH = Math.floor(virtualH * customScale);
+      sizer.style.width = `${scaledW}px`;
+      sizer.style.height = `${scaledH}px`;
       sizer.style.margin = "0";
-      host.style.position = "static";
-      host.style.width = "100%";
-      host.style.height = "100%";
-      host.style.transform = "none";
-      lastScale = 1;
+      host.style.position = "absolute";
+      host.style.top = "0";
+      host.style.left = "0";
+      host.style.width = `${virtualW}px`;
+      host.style.height = `${virtualH}px`;
+      host.style.transform = `scale(${customScale})`;
+      syncZoomUi();
       return;
     }
 
@@ -2474,7 +2583,7 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
         : Math.min(1, availW / virtualW);
     const scale =
       typeof st.htmlZoom === "number" && Number.isFinite(st.htmlZoom)
-        ? Math.min(2, Math.max(0.1, st.htmlZoom))
+        ? Math.min(3, Math.max(0.1, st.htmlZoom))
         : fitScale;
     lastScale = scale;
 
@@ -2573,6 +2682,49 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
     tab.viewState = { ...(tab.viewState || {}), ...patch };
   };
   tab.restoreViewState = restoreHtmlView;
+  tab.applyWheelZoom = (delta, fromIframe = false) => stepHtmlZoom(delta, fromIframe);
+  const onWrapWheel = createCtrlWheelZoomHandler((step) => stepHtmlZoom(step, false));
+  wrap.addEventListener("wheel", onWrapWheel, { passive: false });
+
+  // For scriptless sandbox="" iframes (remote default / JS: 关), wheel events inside the iframe do not bubble;
+  // temporarily passing pointer-events through while Ctrl/Meta is held lets Ctrl+wheel hit wrap natively without relaxing sandbox=""!
+  // Self-heals on keyup, blur, contextmenu, visibilitychange, and any non-modifier pointer/wheel event so interaction can NEVER get stuck!
+  let onModKeyDown = null;
+  let onModKeyUp = null;
+  let onModReset = null;
+  let onVisReset = null;
+  let onModHeal = null;
+  if (!effectiveAllowScripts) {
+    onModKeyDown = (e) => {
+      if (e.key === "Control" || e.key === "Meta" || e.ctrlKey || e.metaKey) {
+        iframe.style.pointerEvents = "none";
+      }
+    };
+    onModKeyUp = (e) => {
+      if (!e.ctrlKey && !e.metaKey) {
+        iframe.style.pointerEvents = "";
+      }
+    };
+    onModReset = () => {
+      iframe.style.pointerEvents = "";
+    };
+    onVisReset = () => {
+      if (document.hidden) iframe.style.pointerEvents = "";
+    };
+    onModHeal = (e) => {
+      if (!e.ctrlKey && !e.metaKey && iframe.style.pointerEvents === "none") {
+        iframe.style.pointerEvents = "";
+      }
+    };
+    window.addEventListener("keydown", onModKeyDown, true);
+    window.addEventListener("keyup", onModKeyUp, true);
+    window.addEventListener("blur", onModReset);
+    window.addEventListener("contextmenu", onModReset, true);
+    document.addEventListener("visibilitychange", onVisReset);
+    wrap.addEventListener("pointerdown", onModHeal, { passive: true });
+    wrap.addEventListener("pointermove", onModHeal, { passive: true });
+    wrap.addEventListener("wheel", onModHeal, { passive: true });
+  }
 
   applyScale();
   requestAnimationFrame(() => {
@@ -2583,6 +2735,19 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   ro.observe(wrap);
   tab.cleanup = () => {
     wrap.removeEventListener("scroll", onWrapScroll);
+    wrap.removeEventListener("wheel", onWrapWheel);
+    if (onModKeyDown) window.removeEventListener("keydown", onModKeyDown, true);
+    if (onModKeyUp) window.removeEventListener("keyup", onModKeyUp, true);
+    if (onModReset) {
+      window.removeEventListener("blur", onModReset);
+      window.removeEventListener("contextmenu", onModReset, true);
+    }
+    if (onVisReset) document.removeEventListener("visibilitychange", onVisReset);
+    if (onModHeal) {
+      wrap.removeEventListener("pointerdown", onModHeal);
+      wrap.removeEventListener("pointermove", onModHeal);
+      wrap.removeEventListener("wheel", onModHeal);
+    }
     ro.disconnect();
     try {
       iframe.srcdoc = "";
@@ -2671,14 +2836,18 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
     return Math.min(availW / baseW, availH / baseH);
   }
 
+  let lastPptScale = 1;
   function updateSlideLayout() {
     const scale = st.pptZoom === "fit" ? computeFitScale() : st.pptZoom;
+    lastPptScale = scale;
     const w = Math.max(140, Math.round(baseW * scale));
     const h = Math.max(80, Math.round(baseH * scale));
     frameEl.style.width = `${w}px`;
     frameEl.style.height = `${h}px`;
     const scaler = frameEl.querySelector(".ppt-ooxml-scaler");
     if (scaler) scaler.style.transform = `scale(${scale})`;
+    const pctEl = tab.toolbarEl.querySelector("[data-role='ppt-zoom-pct']");
+    if (pctEl) pctEl.textContent = `${Math.round(scale * 100)}%`;
   }
 
   const savePptState = (immediate = false) => {
@@ -2695,6 +2864,14 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
     );
   };
 
+  const stepPptZoom = (delta) => {
+    const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
+    st.pptZoom = clampZoomStep(curS, delta, 0.25, 3.0);
+    updateSlideLayout();
+    tab.toolbarEl.querySelector("[data-role='fit']")?.classList.remove("active");
+    savePptState(false);
+  };
+
   const updateToolbar = () => {
     const cur = st.pptSlideIdx + 1;
     tab.toolbarEl.classList.remove("hidden");
@@ -2707,8 +2884,9 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
       </div>
       <div class="subtoolbar-group">
         <button class="tb-btn ${st.pptZoom === "fit" ? "active" : ""}" data-role="fit">适应</button>
-        <button class="tb-btn" data-role="zout">-</button>
-        <button class="tb-btn" data-role="zin">+</button>
+        <button class="tb-btn" data-role="zout" title="缩小 (Ctrl+滚轮下)">−</button>
+        <button class="tb-btn" data-role="zin" title="放大 (Ctrl+滚轮上)">+</button>
+        <span class="tb-label" data-role="ppt-zoom-pct">${Math.round(lastPptScale * 100)}%</span>
       </div>
       <div class="subtoolbar-group">
         <button class="tb-btn ${st.pptShowThumbs ? "active" : ""}" data-role="thumbs">缩略图</button>
@@ -2744,18 +2922,10 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
       savePptState(false);
     });
     tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
-      const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
-      st.pptZoom = Math.max(0.25, +(curS - 0.15).toFixed(2));
-      updateSlideLayout();
-      updateToolbar();
-      savePptState(false);
+      stepPptZoom(-0.15);
     });
     tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
-      const curS = typeof st.pptZoom === "number" ? st.pptZoom : computeFitScale();
-      st.pptZoom = Math.min(2.5, +(curS + 0.15).toFixed(2));
-      updateSlideLayout();
-      updateToolbar();
-      savePptState(false);
+      stepPptZoom(0.15);
     });
     tab.toolbarEl.querySelector("[data-role='thumbs']")?.addEventListener("click", () => {
       st.pptShowThumbs = !st.pptShowThumbs;
@@ -2871,6 +3041,8 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
     }
   };
 
+  const onPptWheel = createCtrlWheelZoomHandler((step) => stepPptZoom(step));
+  layout.addEventListener("wheel", onPptWheel, { passive: false });
   window.addEventListener("keydown", onKeyDown);
   const ro = new ResizeObserver(updateSlideLayout);
   ro.observe(stageEl);
@@ -2890,6 +3062,7 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
   };
 
   tab.cleanup = () => {
+    layout.removeEventListener("wheel", onPptWheel);
     window.removeEventListener("keydown", onKeyDown);
     ro.disconnect();
   };
@@ -2931,17 +3104,47 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
   });
   if (myGen !== tab.loadGen) return;
 
+  let lastDocxScale = 1;
+  let docxUserMoved = false;
+  let docxRestoring = false;
+  const syncDocxZoomUi = () => {
+    const pctEl = tab.toolbarEl.querySelector("[data-role='docx-zoom-pct']");
+    if (pctEl) pctEl.textContent = `${Math.round(lastDocxScale * 100)}%`;
+    tab.toolbarEl.querySelector("[data-role='fit']")?.classList.toggle("active", st.docxZoom === "fit");
+    tab.toolbarEl
+      .querySelector("[data-role='z100']")
+      ?.classList.toggle("active", typeof st.docxZoom === "number" && Math.abs(st.docxZoom - 1) < 0.01);
+  };
   const applyScale = () => {
     const pageEl = inner.querySelector("section.docx") || inner.firstElementChild;
     const naturalW = pageEl ? pageEl.offsetWidth || 794 : 794;
     const naturalH = inner.scrollHeight || 1000;
     const availW = Math.max(200, scroll.clientWidth - 24);
     const scale = st.docxZoom === "fit" ? Math.min(1.15, availW / naturalW) : st.docxZoom;
+    lastDocxScale = scale;
 
     inner.style.width = `${naturalW}px`;
     inner.style.transform = `scale(${scale})`;
     outer.style.width = `${Math.round(naturalW * scale)}px`;
     outer.style.height = `${Math.round(naturalH * scale)}px`;
+    syncDocxZoomUi();
+  };
+
+  const stepDocxZoom = (delta) => {
+    const prevMaxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const prevRatioY = prevMaxY > 0 ? scroll.scrollTop / prevMaxY : 0;
+    const base = typeof st.docxZoom === "number" ? st.docxZoom : lastDocxScale || 0.8;
+    st.docxZoom = clampZoomStep(base, delta, 0.3, 3.0);
+    applyScale();
+    if (prevMaxY > 0) {
+      const nextMaxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      docxRestoring = true;
+      scroll.scrollTop = Math.round(prevRatioY * nextMaxY);
+      setTimeout(() => {
+        docxRestoring = false;
+      }, 60);
+    }
+    scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.docxZoom });
   };
 
   const updateToolbar = () => {
@@ -2949,9 +3152,10 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
     tab.toolbarEl.innerHTML = `
       <div class="subtoolbar-group">
         <button class="tb-btn ${st.docxZoom === "fit" ? "active" : ""}" data-role="fit">适应宽度</button>
-        <button class="tb-btn" data-role="zout">-</button>
+        <button class="tb-btn" data-role="zout" title="缩小 (Ctrl+滚轮下)">−</button>
         <button class="tb-btn ${st.docxZoom === 1 ? "active" : ""}" data-role="z100">100%</button>
-        <button class="tb-btn" data-role="zin">+</button>
+        <button class="tb-btn" data-role="zin" title="放大 (Ctrl+滚轮上)">+</button>
+        <span class="tb-label" data-role="docx-zoom-pct">${Math.round(lastDocxScale * 100)}%</span>
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
@@ -2962,36 +3166,24 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
     tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
       st.docxZoom = "fit";
       applyScale();
-      updateToolbar();
       scheduleSaveTabViewState(tab, { zoomMode: "fit" });
     });
     tab.toolbarEl.querySelector("[data-role='z100']")?.addEventListener("click", () => {
       st.docxZoom = 1;
       applyScale();
-      updateToolbar();
       scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: 1 });
     });
     tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
-      const base = typeof st.docxZoom === "number" ? st.docxZoom : 0.8;
-      st.docxZoom = Math.max(0.35, +(base - 0.15).toFixed(2));
-      applyScale();
-      updateToolbar();
-      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.docxZoom });
+      stepDocxZoom(-0.15);
     });
     tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
-      const base = typeof st.docxZoom === "number" ? st.docxZoom : 0.8;
-      st.docxZoom = Math.min(2.2, +(base + 0.15).toFixed(2));
-      applyScale();
-      updateToolbar();
-      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.docxZoom });
+      stepDocxZoom(0.15);
     });
     tab.toolbarEl.querySelector("[data-role='office']")?.addEventListener("click", () => {
       loadTabContent(tab, { mode: "office" });
     });
   };
 
-  let docxUserMoved = false;
-  let docxRestoring = false;
   const markDocxUser = () => {
     docxUserMoved = true;
   };
@@ -3030,6 +3222,8 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
       zoom: typeof st.docxZoom === "number" ? st.docxZoom : undefined,
     });
   };
+  const onDocxWheel = createCtrlWheelZoomHandler((step) => stepDocxZoom(step));
+  scroll.addEventListener("wheel", onDocxWheel, { passive: false });
   scroll.addEventListener("wheel", markDocxUser, { passive: true });
   scroll.addEventListener("touchstart", markDocxUser, { passive: true });
   scroll.addEventListener("pointerdown", markDocxUser, { passive: true });
@@ -3067,6 +3261,7 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
   ro.observe(scroll);
   tab.cleanup = () => {
     clearTimeout(docxSettleTimer);
+    scroll.removeEventListener("wheel", onDocxWheel);
     scroll.removeEventListener("wheel", markDocxUser);
     scroll.removeEventListener("touchstart", markDocxUser);
     scroll.removeEventListener("pointerdown", markDocxUser);
@@ -3103,7 +3298,9 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
   let scrollHandler = null;
   let scrollRaf = 0;
   let resizeTimer = null;
+  let pdfWheelTimer = null;
   let lastLayoutWidth = 0;
+  let lastPdfScale = 1;
   let cachedFirstPage = null;
   let pdfRestoring = false;
   let lastValidAnchor = {
@@ -3196,10 +3393,37 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
     }, 180);
   });
 
+  const syncPdfZoomUi = (displayScale = lastPdfScale) => {
+    const pctEl = tab.toolbarEl.querySelector("[data-role='pdf-zoom-pct']");
+    if (pctEl) pctEl.textContent = `${Math.round(displayScale * 100)}%`;
+    tab.toolbarEl.querySelector("[data-role='fit']")?.classList.toggle("active", st.pdfZoom === "fit");
+  };
+
+  const stepPdfZoom = (delta, immediate = false) => {
+    const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : lastPdfScale || 1;
+    st.pdfZoom = clampZoomStep(cur, delta, 0.4, 3.0);
+    lastPdfScale = st.pdfZoom;
+    syncPdfZoomUi(st.pdfZoom);
+    scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.pdfZoom });
+    clearTimeout(pdfWheelTimer);
+    if (immediate) {
+      renderAllPages();
+    } else {
+      pdfWheelTimer = setTimeout(() => {
+        if (!cancelled) renderAllPages();
+      }, 120);
+    }
+  };
+
+  const onPdfWheel = createCtrlWheelZoomHandler((step) => stepPdfZoom(step, false));
+  scroll.addEventListener("wheel", onPdfWheel, { passive: false });
+
   tab.cleanup = () => {
     cancelled = true;
     renderGen++;
     clearTimeout(resizeTimer);
+    clearTimeout(pdfWheelTimer);
+    scroll.removeEventListener("wheel", onPdfWheel);
     cancelPendingRenders();
     ro.disconnect();
     pdfDoc.destroy?.();
@@ -3220,6 +3444,8 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
     lastLayoutWidth = scroll.clientWidth;
     const availW = Math.max(200, lastLayoutWidth - 28);
     const scale = st.pdfZoom === "fit" ? Math.min(1.6, availW / vp1.width) : st.pdfZoom;
+    lastPdfScale = scale;
+    syncPdfZoomUi(scale);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const estW = Math.round(vp1.width * scale);
     const estH = Math.round(vp1.height * scale);
@@ -3516,8 +3742,9 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
       </div>
       <div class="subtoolbar-group">
         <button class="tb-btn ${st.pdfZoom === "fit" ? "active" : ""}" data-role="fit">适应宽度</button>
-        <button class="tb-btn" data-role="zout">-</button>
-        <button class="tb-btn" data-role="zin">+</button>
+        <button class="tb-btn" data-role="zout" title="缩小 (Ctrl+滚轮下)">−</button>
+        <button class="tb-btn" data-role="zin" title="放大 (Ctrl+滚轮上)">+</button>
+        <span class="tb-label" data-role="pdf-zoom-pct">${Math.round(lastPdfScale * 100)}%</span>
       </div>
       <div class="subtoolbar-spacer"></div>
       <div class="subtoolbar-group">
@@ -3542,24 +3769,17 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
       pageWraps[n - 1]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
+      clearTimeout(pdfWheelTimer);
       st.pdfZoom = "fit";
-      updateToolbar();
+      syncPdfZoomUi();
       renderAllPages();
       scheduleSaveTabViewState(tab, { zoomMode: "fit" });
     });
     tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
-      const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : 1;
-      st.pdfZoom = Math.max(0.4, +(cur - 0.2).toFixed(2));
-      updateToolbar();
-      renderAllPages();
-      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.pdfZoom });
+      stepPdfZoom(-0.2, true);
     });
     tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
-      const cur = typeof st.pdfZoom === "number" ? st.pdfZoom : 1;
-      st.pdfZoom = Math.min(3.0, +(cur + 0.2).toFixed(2));
-      updateToolbar();
-      renderAllPages();
-      scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.pdfZoom });
+      stepPdfZoom(0.2, true);
     });
     tab.toolbarEl.querySelector("[data-role='fast']")?.addEventListener("click", () => {
       loadTabContent(tab, { mode: "fast" });
@@ -3659,6 +3879,7 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
       </select>
     </div>
     <div class="subtoolbar-spacer"></div>
+    <button class="tb-btn hidden" data-role="xl-zoom-reset" title="点击恢复 100%（支持 Ctrl+滚轮缩放）">100%</button>
     <span class="tb-label" data-role="stats-lbl"></span>
   `;
 
@@ -3687,7 +3908,20 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
   layout.appendChild(sheetBar);
   tab.mountEl.appendChild(layout);
 
+  const xlZoomBtn = tab.toolbarEl.querySelector("[data-role='xl-zoom-reset']");
+  const applyXlZoom = () => {
+    const z = Number.isFinite(Number(st.excelZoom)) ? Math.min(2, Math.max(0.5, Number(st.excelZoom))) : 1;
+    st.excelZoom = z;
+    gridCanvas.style.zoom = Math.abs(z - 1) < 0.005 ? "" : String(z);
+    if (xlZoomBtn) {
+      xlZoomBtn.textContent = `${Math.round(z * 100)}%`;
+      xlZoomBtn.classList.toggle("hidden", Math.abs(z - 1) < 0.005);
+    }
+  };
+  applyXlZoom();
+
   function emitXlState(immediate = false) {
+    const z = Number.isFinite(Number(st.excelZoom)) ? Number(st.excelZoom) : 1;
     scheduleSaveTabViewState(
       tab,
       {
@@ -3699,6 +3933,8 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
         xlSortCol: st.excelSortCol,
         xlSortDir: st.excelSortDir || "none",
         xlSearch: st.excelSearch || "",
+        zoomMode: Math.abs(z - 1) < 0.005 ? "fit" : "custom",
+        ...(Math.abs(z - 1) >= 0.005 ? { zoom: z } : {}),
         scrollY: Math.max(0, Math.round(gridScroll.scrollTop || 0)),
         scrollX: Math.max(0, Math.round(gridScroll.scrollLeft || 0)),
       },
@@ -4087,6 +4323,19 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
     queryGridOnly();
   });
 
+  xlZoomBtn?.addEventListener("click", () => {
+    st.excelZoom = 1;
+    applyXlZoom();
+    emitXlState(false);
+  });
+
+  const onXlWheel = createCtrlWheelZoomHandler((step) => {
+    st.excelZoom = clampZoomStep(st.excelZoom || 1, step, 0.5, 2.0);
+    applyXlZoom();
+    emitXlState(false);
+  });
+  gridScroll.addEventListener("wheel", onXlWheel, { passive: false });
+
   const onXlScroll = () => {
     if (xlRestoringScroll || xlInitialScrollPending || document.hidden || gridScroll.clientHeight <= 40 || gridScroll.clientWidth <= 40) return;
     emitXlState(false);
@@ -4094,6 +4343,7 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
   gridScroll.addEventListener("scroll", onXlScroll, { passive: true });
   tab.captureViewState = () => {
     if (gridScroll.clientHeight <= 40 || gridScroll.clientWidth <= 40) return;
+    const z = Number.isFinite(Number(st.excelZoom)) ? Number(st.excelZoom) : 1;
     tab.viewState = {
       ...(tab.viewState || {}),
       xlSheet: st.excelSheet || "",
@@ -4104,6 +4354,8 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
       xlSortCol: st.excelSortCol,
       xlSortDir: st.excelSortDir || "none",
       xlSearch: st.excelSearch || "",
+      zoomMode: Math.abs(z - 1) < 0.005 ? "fit" : "custom",
+      ...(Math.abs(z - 1) >= 0.005 ? { zoom: z } : {}),
       ...(xlInitialScrollPending
         ? {}
         : {
@@ -4129,6 +4381,7 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
 
   tab.cleanup = () => {
     clearTimeout(searchTimer);
+    gridScroll.removeEventListener("wheel", onXlWheel);
     gridScroll.removeEventListener("scroll", onXlScroll);
   };
 }
@@ -4148,8 +4401,25 @@ function renderMarkdownViewer(tab, data, meta) {
       <button class="tb-btn ${st.mdShowSource ? "active" : ""}" data-role="md-src">源码视图</button>
     </div>
     <div class="subtoolbar-spacer"></div>
+    <button class="tb-btn hidden" data-role="md-zoom-reset" title="点击恢复 100%（支持 Ctrl+滚轮缩放）">100%</button>
     <span class="tb-label">${formatBytes(meta.size)}</span>
   `;
+
+  const mdZoomBtn = tab.toolbarEl.querySelector("[data-role='md-zoom-reset']");
+  const mdZoomPatch = () => {
+    const z = Number.isFinite(Number(st.mdZoom)) ? Math.min(2.5, Math.max(0.5, Number(st.mdZoom))) : 1;
+    st.mdZoom = z;
+    return Math.abs(z - 1) < 0.005 ? { zoomMode: "fit" } : { zoomMode: "custom", zoom: z };
+  };
+  const applyMdZoom = (targetEl) => {
+    const z = Number.isFinite(Number(st.mdZoom)) ? Math.min(2.5, Math.max(0.5, Number(st.mdZoom))) : 1;
+    st.mdZoom = z;
+    if (targetEl) targetEl.style.zoom = Math.abs(z - 1) < 0.005 ? "" : String(z);
+    if (mdZoomBtn) {
+      mdZoomBtn.textContent = `${Math.round(z * 100)}%`;
+      mdZoomBtn.classList.toggle("hidden", Math.abs(z - 1) < 0.005);
+    }
+  };
 
   tab.toolbarEl.querySelector("[data-role='md-render']")?.addEventListener("click", () => {
     st.mdShowSource = false;
@@ -4168,20 +4438,39 @@ function renderMarkdownViewer(tab, data, meta) {
     pre.textContent = data.content || "";
     scroll.appendChild(pre);
     tab.mountEl.appendChild(scroll);
+    applyMdZoom(pre);
+    mdZoomBtn?.addEventListener("click", () => {
+      st.mdZoom = 1;
+      applyMdZoom(pre);
+      scheduleSaveTabViewState(tab, mdZoomPatch());
+    });
+    const onSrcWheel = createCtrlWheelZoomHandler((step) => {
+      st.mdZoom = clampZoomStep(st.mdZoom || 1, step, 0.5, 2.5);
+      applyMdZoom(pre);
+      scheduleSaveTabViewState(tab, mdZoomPatch());
+    });
+    scroll.addEventListener("wheel", onSrcWheel, { passive: false });
     const onSrcScroll = () => {
       if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
-      scheduleSaveTabViewState(tab, { scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)) });
+      scheduleSaveTabViewState(tab, { scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)), ...mdZoomPatch() });
     };
     scroll.addEventListener("scroll", onSrcScroll, { passive: true });
     tab.captureViewState = () => {
       if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
-      tab.viewState = { ...(tab.viewState || {}), scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)) };
+      tab.viewState = {
+        ...(tab.viewState || {}),
+        scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
+        ...mdZoomPatch(),
+      };
     };
     tab.restoreViewState = () => {
       const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
       if (sy > 0) scroll.scrollTop = sy;
     };
-    tab.cleanup = () => scroll.removeEventListener("scroll", onSrcScroll);
+    tab.cleanup = () => {
+      scroll.removeEventListener("wheel", onSrcWheel);
+      scroll.removeEventListener("scroll", onSrcScroll);
+    };
     if (Number(tab.viewState?.scrollY) > 0) {
       requestAnimationFrame(() => {
         scroll.scrollTop = Number(tab.viewState.scrollY);
@@ -4298,6 +4587,18 @@ function renderMarkdownViewer(tab, data, meta) {
   }
   scroll.appendChild(body);
   tab.mountEl.appendChild(scroll);
+  applyMdZoom(body);
+  mdZoomBtn?.addEventListener("click", () => {
+    st.mdZoom = 1;
+    applyMdZoom(body);
+    scheduleSaveTabViewState(tab, mdZoomPatch());
+  });
+  const onMdWheel = createCtrlWheelZoomHandler((step) => {
+    st.mdZoom = clampZoomStep(st.mdZoom || 1, step, 0.5, 2.5);
+    applyMdZoom(body);
+    scheduleSaveTabViewState(tab, mdZoomPatch());
+  });
+  scroll.addEventListener("wheel", onMdWheel, { passive: false });
   const onMdScroll = () => {
     if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
     const maxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
@@ -4305,6 +4606,7 @@ function renderMarkdownViewer(tab, data, meta) {
     scheduleSaveTabViewState(tab, {
       scrollY: sy,
       ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+      ...mdZoomPatch(),
     });
   };
   scroll.addEventListener("scroll", onMdScroll, { passive: true });
@@ -4316,13 +4618,17 @@ function renderMarkdownViewer(tab, data, meta) {
       ...(tab.viewState || {}),
       scrollY: sy,
       ratioY: maxY > 0 ? Math.min(1, Math.max(0, Number((sy / maxY).toFixed(4)))) : 0,
+      ...mdZoomPatch(),
     };
   };
   tab.restoreViewState = () => {
     const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
     if (sy > 0) scroll.scrollTop = sy;
   };
-  tab.cleanup = () => scroll.removeEventListener("scroll", onMdScroll);
+  tab.cleanup = () => {
+    scroll.removeEventListener("wheel", onMdWheel);
+    scroll.removeEventListener("scroll", onMdScroll);
+  };
   if (Number(tab.viewState?.scrollY) > 0) {
     requestAnimationFrame(() => {
       scroll.scrollTop = Number(tab.viewState.scrollY);
@@ -4341,49 +4647,33 @@ function renderImageViewer(tab, data, meta) {
   clearPaneViewer(tab);
   const st = tab.state;
   const isSvg = data.kind === "svg";
+  const inSvgSource = Boolean(isSvg && st.svgShowSource);
 
   tab.toolbarEl.classList.remove("hidden");
   tab.toolbarEl.innerHTML = `
     <div class="subtoolbar-group">
-      <button class="tb-btn ${st.imgZoom === "fit" ? "active" : ""}" data-role="fit">适应</button>
-      <button class="tb-btn" data-role="zout">-</button>
+      ${
+        !inSvgSource
+          ? `<button class="tb-btn ${st.imgZoom === "fit" ? "active" : ""}" data-role="fit">适应</button>
+      <button class="tb-btn" data-role="zout" title="缩小 (Ctrl+滚轮下)">−</button>
       <button class="tb-btn ${st.imgZoom === 1 ? "active" : ""}" data-role="z100">100%</button>
-      <button class="tb-btn" data-role="zin">+</button>
-      <button class="tb-btn ${st.imgChecker ? "active" : ""}" data-role="checker">棋盘底纹</button>
+      <button class="tb-btn" data-role="zin" title="放大 (Ctrl+滚轮上)">+</button>
+      <span class="tb-label" data-role="img-zoom-pct"></span>
+      <button class="tb-btn ${st.imgChecker ? "active" : ""}" data-role="checker">棋盘底纹</button>`
+          : ""
+      }
       ${isSvg ? `<button class="tb-btn ${st.svgShowSource ? "active" : ""}" data-role="svg-src">SVG源码</button>` : ""}
     </div>
     <div class="subtoolbar-spacer"></div>
     <span class="tb-label">${formatBytes(meta.size)}</span>
   `;
 
-  tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
-    st.imgZoom = "fit";
-    renderImageViewer(tab, data, meta);
-  });
-  tab.toolbarEl.querySelector("[data-role='z100']")?.addEventListener("click", () => {
-    st.imgZoom = 1;
-    renderImageViewer(tab, data, meta);
-  });
-  tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
-    const cur = typeof st.imgZoom === "number" ? st.imgZoom : 1;
-    st.imgZoom = Math.max(0.2, +(cur - 0.25).toFixed(2));
-    renderImageViewer(tab, data, meta);
-  });
-  tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
-    const cur = typeof st.imgZoom === "number" ? st.imgZoom : 1;
-    st.imgZoom = Math.min(4, +(cur + 0.25).toFixed(2));
-    renderImageViewer(tab, data, meta);
-  });
-  tab.toolbarEl.querySelector("[data-role='checker']")?.addEventListener("click", () => {
-    st.imgChecker = !st.imgChecker;
-    renderImageViewer(tab, data, meta);
-  });
   tab.toolbarEl.querySelector("[data-role='svg-src']")?.addEventListener("click", () => {
     st.svgShowSource = !st.svgShowSource;
     renderImageViewer(tab, data, meta);
   });
 
-  if (isSvg && st.svgShowSource) {
+  if (inSvgSource) {
     const scroll = document.createElement("div");
     scroll.className = "source-scroll";
     const pre = document.createElement("pre");
@@ -4391,6 +4681,13 @@ function renderImageViewer(tab, data, meta) {
     pre.textContent = data.content || "";
     scroll.appendChild(pre);
     tab.mountEl.appendChild(scroll);
+    let svgSrcZoom = 1;
+    const onSvgSrcWheel = createCtrlWheelZoomHandler((step) => {
+      svgSrcZoom = clampZoomStep(svgSrcZoom, step, 0.5, 2.5);
+      pre.style.zoom = svgSrcZoom === 1 ? "" : String(svgSrcZoom);
+    });
+    scroll.addEventListener("wheel", onSvgSrcWheel, { passive: false });
+    tab.cleanup = () => scroll.removeEventListener("wheel", onSvgSrcWheel);
     return;
   }
 
@@ -4399,7 +4696,13 @@ function renderImageViewer(tab, data, meta) {
   const img = document.createElement("img");
   img.src = data.dataUri;
   img.alt = meta.name;
-  const applyImgZoom = () => {
+
+  const getCurrentImgScale = () => {
+    if (typeof st.imgZoom === "number" && Number.isFinite(st.imgZoom)) return st.imgZoom;
+    if (img.naturalWidth > 0 && img.clientWidth > 0) return img.clientWidth / img.naturalWidth;
+    return 1;
+  };
+  const applyImgZoomAndUi = () => {
     if (st.imgZoom === "fit") {
       img.style.width = "";
       img.style.height = "";
@@ -4420,11 +4723,60 @@ function renderImageViewer(tab, data, meta) {
         img.style.height = "auto";
       }
     }
+    const pctEl = tab.toolbarEl.querySelector("[data-role='img-zoom-pct']");
+    if (pctEl) {
+      pctEl.textContent = st.imgZoom === "fit" ? "适应" : `${Math.round(st.imgZoom * 100)}%`;
+    }
+    tab.toolbarEl.querySelector("[data-role='fit']")?.classList.toggle("active", st.imgZoom === "fit");
+    tab.toolbarEl
+      .querySelector("[data-role='z100']")
+      ?.classList.toggle("active", typeof st.imgZoom === "number" && Math.abs(st.imgZoom - 1) < 0.01);
   };
-  img.addEventListener("load", applyImgZoom);
-  applyImgZoom();
+  const stepImgZoom = (delta) => {
+    st.imgZoom = clampZoomStep(getCurrentImgScale(), delta, 0.2, 4.0);
+    applyImgZoomAndUi();
+    scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: st.imgZoom });
+  };
+
+  tab.toolbarEl.querySelector("[data-role='fit']")?.addEventListener("click", () => {
+    st.imgZoom = "fit";
+    applyImgZoomAndUi();
+    scheduleSaveTabViewState(tab, { zoomMode: "fit" });
+  });
+  tab.toolbarEl.querySelector("[data-role='z100']")?.addEventListener("click", () => {
+    st.imgZoom = 1;
+    applyImgZoomAndUi();
+    scheduleSaveTabViewState(tab, { zoomMode: "custom", zoom: 1 });
+  });
+  tab.toolbarEl.querySelector("[data-role='zout']")?.addEventListener("click", () => {
+    stepImgZoom(-0.25);
+  });
+  tab.toolbarEl.querySelector("[data-role='zin']")?.addEventListener("click", () => {
+    stepImgZoom(0.25);
+  });
+  tab.toolbarEl.querySelector("[data-role='checker']")?.addEventListener("click", (e) => {
+    st.imgChecker = !st.imgChecker;
+    stage.classList.toggle("checker", st.imgChecker);
+    e.currentTarget.classList.toggle("active", st.imgChecker);
+  });
+
+  const onImgWheel = createCtrlWheelZoomHandler((step) => stepImgZoom(step));
+  stage.addEventListener("wheel", onImgWheel, { passive: false });
+  img.addEventListener("load", applyImgZoomAndUi);
   stage.appendChild(img);
   tab.mountEl.appendChild(stage);
+  applyImgZoomAndUi();
+  tab.captureViewState = () => {
+    tab.viewState = {
+      ...(tab.viewState || {}),
+      zoomMode: st.imgZoom === "fit" ? "fit" : "custom",
+      ...(typeof st.imgZoom === "number" ? { zoom: st.imgZoom } : {}),
+    };
+  };
+  tab.cleanup = () => {
+    img.removeEventListener("load", applyImgZoomAndUi);
+    stage.removeEventListener("wheel", onImgWheel);
+  };
 }
 
 // =========================================================================
@@ -4433,10 +4785,12 @@ function renderImageViewer(tab, data, meta) {
 
 function renderTextViewer(tab, data, meta) {
   clearPaneViewer(tab);
+  const st = tab.state;
   tab.toolbarEl.classList.remove("hidden");
   tab.toolbarEl.innerHTML = `
     <span class="tb-label">文本 / 代码预览</span>
     <div class="subtoolbar-spacer"></div>
+    <button class="tb-btn hidden" data-role="text-zoom-reset" title="点击恢复 100%（支持 Ctrl+滚轮缩放）">100%</button>
     <button class="tb-btn" data-role="copy">复制内容</button>
     <span class="tb-label">${formatBytes(meta.size)}</span>
   `;
@@ -4457,11 +4811,41 @@ function renderTextViewer(tab, data, meta) {
   pre.textContent = displayText;
   scroll.appendChild(pre);
   tab.mountEl.appendChild(scroll);
+
+  const textZoomBtn = tab.toolbarEl.querySelector("[data-role='text-zoom-reset']");
+  const textZoomPatch = () => {
+    const z = Number.isFinite(Number(st.textZoom)) ? Math.min(2.5, Math.max(0.5, Number(st.textZoom))) : 1;
+    st.textZoom = z;
+    return Math.abs(z - 1) < 0.005 ? { zoomMode: "fit" } : { zoomMode: "custom", zoom: z };
+  };
+  const applyTextZoom = () => {
+    const z = Number.isFinite(Number(st.textZoom)) ? Math.min(2.5, Math.max(0.5, Number(st.textZoom))) : 1;
+    st.textZoom = z;
+    pre.style.zoom = Math.abs(z - 1) < 0.005 ? "" : String(z);
+    if (textZoomBtn) {
+      textZoomBtn.textContent = `${Math.round(z * 100)}%`;
+      textZoomBtn.classList.toggle("hidden", Math.abs(z - 1) < 0.005);
+    }
+  };
+  applyTextZoom();
+  textZoomBtn?.addEventListener("click", () => {
+    st.textZoom = 1;
+    applyTextZoom();
+    scheduleSaveTabViewState(tab, textZoomPatch());
+  });
+  const onTextWheel = createCtrlWheelZoomHandler((step) => {
+    st.textZoom = clampZoomStep(st.textZoom || 1, step, 0.5, 2.5);
+    applyTextZoom();
+    scheduleSaveTabViewState(tab, textZoomPatch());
+  });
+  scroll.addEventListener("wheel", onTextWheel, { passive: false });
+
   const onTextScroll = () => {
     if (document.hidden || scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
     scheduleSaveTabViewState(tab, {
       scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
       scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+      ...textZoomPatch(),
     });
   };
   scroll.addEventListener("scroll", onTextScroll, { passive: true });
@@ -4471,6 +4855,7 @@ function renderTextViewer(tab, data, meta) {
       ...(tab.viewState || {}),
       scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
       scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
+      ...textZoomPatch(),
     };
   };
   tab.restoreViewState = () => {
@@ -4479,7 +4864,10 @@ function renderTextViewer(tab, data, meta) {
     if (sy > 0) scroll.scrollTop = sy;
     if (sx > 0) scroll.scrollLeft = sx;
   };
-  tab.cleanup = () => scroll.removeEventListener("scroll", onTextScroll);
+  tab.cleanup = () => {
+    scroll.removeEventListener("wheel", onTextWheel);
+    scroll.removeEventListener("scroll", onTextScroll);
+  };
   if (Number(tab.viewState?.scrollY) > 0 || Number(tab.viewState?.scrollX) > 0) {
     requestAnimationFrame(() => {
       if (Number(tab.viewState?.scrollY) > 0) scroll.scrollTop = Number(tab.viewState.scrollY);
@@ -4591,7 +4979,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.8"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.9"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;
@@ -4831,10 +5219,11 @@ els.chkAutoUpdate?.addEventListener("change", (e) => {
   applySettings({ autoUpdate: Boolean(e.target.checked) }, true);
 });
 
-// One-way nonce-authenticated iframe postMessage bridge for HTML clipboard-write and local external http(s) link opening
+// One-way nonce-authenticated iframe postMessage bridge for HTML clipboard-write, Ctrl+wheel zoom, and local external http(s) link opening
 let lastSidecarBridgeOpenAt = 0;
 let lastSidecarBridgeCopyAt = 0;
 let lastSidecarBridgeNotifyAt = 0;
+let lastSidecarBridgeZoomAt = 0;
 window.addEventListener("message", (ev) => {
   const d = ev.data;
   if (!d || typeof d !== "object" || typeof d.__rpBridge !== "string" || !d.__rpBridge) return;
@@ -4866,6 +5255,27 @@ window.addEventListener("message", (ev) => {
       },
       { immediate: Boolean(d.immediate), fromIframe: true }
     );
+    return;
+  }
+  // Nonce-authenticated Ctrl/Cmd+wheel zoom forwarding from a visible interactive HTML iframe
+  // (allowed on hover without prior click focus; rate-limited & clamped; zero privilege impact)
+  if (d.type === "wheel-zoom") {
+    let zTab = null;
+    for (const t of getVisibleTabs()) {
+      const ifr = t.mountEl?.querySelector("iframe.html-iframe");
+      if (ifr && ifr.contentWindow && ifr.contentWindow === ev.source && ifr._rpBridgeToken === d.__rpBridge) {
+        zTab = t;
+        break;
+      }
+    }
+    if (!zTab || typeof zTab.applyWheelZoom !== "function") return;
+    const now = performance.now();
+    if (lastSidecarBridgeZoomAt > 0 && now - lastSidecarBridgeZoomAt < 25) return;
+    const rawDelta = Number(d.delta);
+    if (!Number.isFinite(rawDelta) || rawDelta === 0) return;
+    lastSidecarBridgeZoomAt = now;
+    const clampedDelta = Math.max(-0.25, Math.min(0.25, rawDelta));
+    zTab.applyWheelZoom(clampedDelta, true);
     return;
   }
   // Strictly accept privileged actions ONLY from a currently visible & focused HTML iframe (never background tabs or unfocused panes!)

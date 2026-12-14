@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.8";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.9";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -86,6 +86,7 @@ const state = {
   lastBridgeOpenUrlAt: 0,
   lastBridgeClipboardAt: 0,
   lastBridgeNotifyAt: 0,
+  lastBridgeZoomAt: 0,
   htmlStaticMode: "auto", // auto | w1440 | mobile | source
   htmlStaticZoom: "fit", // "fit" | numeric scale (0.1..2.0)
   htmlMode: "auto", // auto | native | w1440 | w1600 | w1920 | mobile | source
@@ -128,6 +129,7 @@ const state = {
   xlSortDir: "none",
   xlDelimiter: "auto",
   xlSearch: "",
+  xlZoom: 1,
   xlCustomWidths: new Map(),
   csvRawText: null,
   csvParsed: null,
@@ -144,6 +146,7 @@ const state = {
   lastViewStateFlushAt: 0,
   lastViewStateFlushSig: "",
   htmlStageScrollHandler: null,
+  htmlStageWheelHandler: null,
 };
 
 const PassthroughSchema = {
@@ -958,6 +961,9 @@ function scheduleSaveViewState(patch, { immediate = false, fromIframe = false } 
     if (v === undefined) continue;
     merged[k] = v;
   }
+  if (patch.zoomMode === "fit" && patch.zoom === undefined) {
+    delete merged.zoom;
+  }
   state.liveViewState = merged;
   state.viewStateDirty = true;
   const ck = state.contentKey || "";
@@ -1019,6 +1025,36 @@ async function fetchSavedViewState(file, contentKey, myGen) {
   return null;
 }
 
+function clampZoomStep(cur, delta, min = 0.25, max = 3.0) {
+  const raw = Math.min(max, Math.max(min, Math.round((cur + delta) * 100) / 100));
+  return Math.abs(raw - 1) <= 0.02 ? 1 : raw;
+}
+
+function createCtrlWheelZoomHandler(onStep) {
+  let acc = 0;
+  let lastAt = 0;
+  return (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    const dy = Number(e.deltaY) || 0;
+    if (dy === 0) return;
+    e.preventDefault();
+    let step = 0;
+    if (Math.abs(dy) >= 40) {
+      acc = 0;
+      step = dy < 0 ? 0.1 : -0.1;
+    } else {
+      acc += dy;
+      if (Math.abs(acc) < 25) return;
+      step = acc < 0 ? 0.08 : -0.08;
+      acc = 0;
+    }
+    const now = performance.now();
+    if (now - lastAt < 25) return;
+    lastAt = now;
+    onStep(step, e);
+  };
+}
+
 function applySavedViewStateToDefaults(vs) {
   state.savedViewState = vs && typeof vs === "object" ? { ...vs } : null;
   state.liveViewState = vs && typeof vs === "object" ? { ...vs } : {};
@@ -1031,22 +1067,22 @@ function applySavedViewStateToDefaults(vs) {
     if (vs.zoomMode === "fit") {
       state.htmlInteractiveZoom = "fit";
       state.htmlStaticZoom = "fit";
-    } else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.1 && Number(vs.zoom) <= 2) {
+    } else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.1 && Number(vs.zoom) <= 3) {
       state.htmlInteractiveZoom = Number(vs.zoom);
       state.htmlStaticZoom = Number(vs.zoom);
     }
   } else if (state.category === "ppt") {
     if (Number.isInteger(vs.slideIdx) && vs.slideIdx >= 0) state.pptSlideIdx = vs.slideIdx;
     if (vs.zoomMode === "fit") state.pptZoom = "fit";
-    else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.2 && Number(vs.zoom) <= 2.5) state.pptZoom = Number(vs.zoom);
+    else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.2 && Number(vs.zoom) <= 3) state.pptZoom = Number(vs.zoom);
     if (typeof vs.pptShowThumbs === "boolean") state.pptShowThumbs = vs.pptShowThumbs;
     if (typeof vs.pptShowNotes === "boolean") state.pptShowNotes = vs.pptShowNotes;
   } else if (state.category === "word") {
     if (vs.zoomMode === "fit") {
       state.docxZoom = "fit";
       state.pdfZoom = "fit";
-    } else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.35 && Number(vs.zoom) <= 3) {
-      state.docxZoom = Math.min(2.2, Number(vs.zoom));
+    } else if (Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.3 && Number(vs.zoom) <= 3) {
+      state.docxZoom = Number(vs.zoom);
       state.pdfZoom = Math.max(0.4, Number(vs.zoom));
     }
   } else if (state.category === "excel") {
@@ -1058,6 +1094,11 @@ function applySavedViewStateToDefaults(vs) {
     if (Number.isInteger(vs.xlSortCol) && vs.xlSortCol >= -1) state.xlSortCol = vs.xlSortCol;
     if (["none", "asc", "desc"].includes(vs.xlSortDir)) state.xlSortDir = vs.xlSortDir;
     if (typeof vs.xlSearch === "string") state.xlSearch = vs.xlSearch;
+    if (vs.zoomMode === "fit") {
+      state.xlZoom = 1;
+    } else if (vs.zoom != null && Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.5 && Number(vs.zoom) <= 2) {
+      state.xlZoom = Number(vs.zoom);
+    }
   }
 }
 
@@ -1525,6 +1566,24 @@ function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "", initialVi
       },{once:true});
       _setT0(function(){_bootSettled=true;},1500);
     }
+  })();
+  /* Ctrl/Cmd + Wheel (and trackpad pinch) zoom bridge to parent viewer */
+  (function initRpWheelZoom(){
+    if(!_bt||!_post)return;
+    var _acc=0,_last=0,_now=Date.now,_abs=Math.abs;
+    _addW("wheel",function(e){
+      if(!e||!e.isTrusted||e.defaultPrevented||(!e.ctrlKey&&!e.metaKey))return;
+      var dy=Number(e.deltaY)||0;
+      if(dy===0)return;
+      e.preventDefault();
+      var step=0;
+      if(_abs(dy)>=40){_acc=0;step=dy<0?0.1:-0.1;}
+      else{_acc+=dy;if(_abs(_acc)<25)return;step=_acc<0?0.08:-0.08;_acc=0;}
+      var now=_now();
+      if(now-_last<25)return;
+      _last=now;
+      try{_post({__rpBridge:_bt,type:"wheel-zoom",delta:step},"*");}catch{}
+    },{passive:false});
   })();})();<\\/script>`.replace(
     "<\\/script>",
     "</" + "script>"
@@ -1836,6 +1895,16 @@ function ensureHtmlHud() {
     updateHtmlHud();
   });
 
+  const srcTaEl = shadow.getElementById("srcTa");
+  if (srcTaEl) {
+    let hudSrcZoom = 1;
+    const onHudSrcWheel = createCtrlWheelZoomHandler((step) => {
+      hudSrcZoom = clampZoomStep(hudSrcZoom, step, 0.5, 2.5);
+      srcTaEl.style.fontSize = hudSrcZoom === 1 ? "" : `${Math.round(11.5 * hudSrcZoom * 10) / 10}px`;
+    });
+    srcTaEl.addEventListener("wheel", onHudSrcWheel, { passive: false });
+  }
+
   shadow.getElementById("srcCopy")?.addEventListener("click", async () => {
     const val = shadow.getElementById("srcTa").value;
     const ok = await copyTextReliably(val);
@@ -1909,6 +1978,25 @@ function ensureHtmlHud() {
   });
 }
 
+function stepInteractiveHtmlZoom(delta, { showToast = false, fromIframe = false } = {}) {
+  const minZoom = computeHtmlTargetWidth() ? 0.1 : 0.25;
+  const cur =
+    typeof state.htmlInteractiveZoom === "number"
+      ? state.htmlInteractiveZoom
+      : virtualViewport?.scale || 1;
+  const next = clampZoomStep(cur, delta, minZoom, 3.0);
+  state.htmlInteractiveZoom = next;
+  applyHtmlViewportMode();
+  updateHtmlHud();
+  scheduleSaveViewState(
+    { htmlMode: state.htmlMode, zoomMode: "custom", zoom: next },
+    { fromIframe }
+  );
+  if (showToast) {
+    showHtmlFeedbackToast(`缩放 ${Math.round(next * 100)}%`, { durationMs: 900 });
+  }
+}
+
 function updateHtmlHud() {
   if (!state.htmlHudShadow) return;
   const wrap = state.htmlHudShadow.getElementById("hudWrap");
@@ -1916,8 +2004,12 @@ function updateHtmlHud() {
 
   if (state.htmlHudCollapsed) {
     wrap.className = "hud-wrap collapsed";
-    const tag = virtualViewport ? `${virtualViewport.width} (${Math.round(virtualViewport.scale * 100)}%)` : "预览";
-    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开视口缩放、源码与安全静态切换">${tag} ▾</button>`;
+    const tag = virtualViewport
+      ? virtualViewport.autoZoom
+        ? `${Math.round(virtualViewport.scale * 100)}%`
+        : `${virtualViewport.width} (${Math.round(virtualViewport.scale * 100)}%)`
+      : "预览";
+    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开视口缩放、源码与安全静态切换（支持 Ctrl+滚轮缩放）">${tag} ▾</button>`;
     state.htmlHudShadow.getElementById("hudExpand")?.addEventListener("click", () => {
       state.htmlHudCollapsed = false;
       state.htmlHudUserCollapsed = false;
@@ -1928,28 +2020,30 @@ function updateHtmlHud() {
 
   const m = state.htmlMode;
   const pct = virtualViewport ? `${Math.round(virtualViewport.scale * 100)}%` : "100%";
-  const dim = virtualViewport ? `${virtualViewport.width}×${virtualViewport.height} (${pct})` : `${getRealWindowWidth()}×${getRealWindowHeight()}`;
+  const dim = virtualViewport
+    ? virtualViewport.autoZoom
+      ? `${pct}`
+      : `${virtualViewport.width}×${virtualViewport.height} (${pct})`
+    : `${getRealWindowWidth()}×${getRealWindowHeight()} (${pct})`;
   const hasVpZoom = Boolean(computeHtmlTargetWidth());
   const isFitZoom = state.htmlInteractiveZoom === "fit";
-  const isOneToOne = typeof state.htmlInteractiveZoom === "number" && Math.abs(state.htmlInteractiveZoom - 1) < 0.01;
+  const isOneToOne =
+    (!hasVpZoom && (isFitZoom || Math.abs((Number(state.htmlInteractiveZoom) || 1) - 1) < 0.01)) ||
+    (typeof state.htmlInteractiveZoom === "number" && Math.abs(state.htmlInteractiveZoom - 1) < 0.01);
 
   wrap.className = "hud-wrap";
   wrap.innerHTML = `
     <div class="hud-row">
-      <button class="hud-btn ${m === "auto" || m === "native" ? "active" : ""}" data-m="auto" title="原生 1:1 自适应渲染（含宽表底部横向滚动条）">自适应</button>
+      <button class="hud-btn ${m === "auto" || m === "native" ? "active" : ""}" data-m="auto" title="原生 1:1 自适应渲染（支持 Ctrl+滚轮缩放与宽表底部横向滚动条）">自适应</button>
       <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口浏览（可切适应或 1:1 横向滚动）">1440</button>
       <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口浏览">1600</button>
       <button class="hud-btn ${m === "w1920" ? "active" : ""}" data-m="w1920" title="按 1920px 全高清虚拟视口浏览">1920</button>
       <button class="hud-btn ${m === "mobile" ? "active" : ""}" data-m="mobile" title="390px 移动端视口">移动</button>
-      ${
-        hasVpZoom
-          ? `<span class="hud-sep"></span>
-      <button class="hud-btn" id="hudZoomOut" title="缩小">−</button>
-      <button class="hud-btn ${isFitZoom ? "active" : ""}" id="hudZoomFit" title="按窗格宽度等比缩放">适应</button>
-      <button class="hud-btn ${isOneToOne ? "active" : ""}" id="hudZoom100" title="1:1 原尺寸浏览并通过底部滑轨横向滚动">1:1</button>
-      <button class="hud-btn" id="hudZoomIn" title="放大">+</button>`
-          : ""
-      }
+      <span class="hud-sep"></span>
+      <button class="hud-btn" id="hudZoomOut" title="缩小 (Ctrl+滚轮下)">−</button>
+      ${hasVpZoom ? `<button class="hud-btn ${isFitZoom ? "active" : ""}" id="hudZoomFit" title="按窗格宽度等比缩放">适应</button>` : ""}
+      <button class="hud-btn ${isOneToOne ? "active" : ""}" id="hudZoom100" title="恢复 100% 原尺寸">${hasVpZoom ? "1:1" : "100%"}</button>
+      <button class="hud-btn" id="hudZoomIn" title="放大 (Ctrl+滚轮上)">+</button>
       <span class="hud-sep"></span>
       <span class="hud-info">${dim}</span>
       <span class="hud-sep"></span>
@@ -1974,18 +2068,8 @@ function updateHtmlHud() {
     });
   });
 
-  const stepInteractiveZoom = (delta) => {
-    const cur =
-      typeof state.htmlInteractiveZoom === "number"
-        ? state.htmlInteractiveZoom
-        : virtualViewport?.scale || 1;
-    state.htmlInteractiveZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
-    scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "custom", zoom: state.htmlInteractiveZoom });
-    applyHtmlViewportMode();
-    updateHtmlHud();
-  };
-  state.htmlHudShadow.getElementById("hudZoomOut")?.addEventListener("click", () => stepInteractiveZoom(-0.15));
-  state.htmlHudShadow.getElementById("hudZoomIn")?.addEventListener("click", () => stepInteractiveZoom(0.15));
+  state.htmlHudShadow.getElementById("hudZoomOut")?.addEventListener("click", () => stepInteractiveHtmlZoom(-0.15));
+  state.htmlHudShadow.getElementById("hudZoomIn")?.addEventListener("click", () => stepInteractiveHtmlZoom(0.15));
   state.htmlHudShadow.getElementById("hudZoomFit")?.addEventListener("click", () => {
     state.htmlInteractiveZoom = "fit";
     scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "fit" });
@@ -1993,8 +2077,12 @@ function updateHtmlHud() {
     updateHtmlHud();
   });
   state.htmlHudShadow.getElementById("hudZoom100")?.addEventListener("click", () => {
-    state.htmlInteractiveZoom = 1;
-    scheduleSaveViewState({ htmlMode: state.htmlMode, zoomMode: "custom", zoom: 1 });
+    state.htmlInteractiveZoom = hasVpZoom ? 1 : "fit";
+    scheduleSaveViewState({
+      htmlMode: state.htmlMode,
+      zoomMode: hasVpZoom ? "custom" : "fit",
+      ...(hasVpZoom ? { zoom: 1 } : {}),
+    });
     applyHtmlViewportMode();
     updateHtmlHud();
   });
@@ -2071,7 +2159,7 @@ function applyHtmlViewportMode() {
     const fitScale = Math.min(1, (isMobile ? Math.max(240, realW - 16) : realW) / targetW);
     const scale =
       typeof state.htmlInteractiveZoom === "number" && Number.isFinite(state.htmlInteractiveZoom)
-        ? Math.min(2, Math.max(0.1, state.htmlInteractiveZoom))
+        ? Math.min(3, Math.max(0.1, state.htmlInteractiveZoom))
         : fitScale;
     const willScrollX = Math.round(targetW * scale) > realW;
     const availH = willScrollX
@@ -2080,14 +2168,27 @@ function applyHtmlViewportMode() {
     const vh = isMobile
       ? Math.max(760, Math.round(availH / scale))
       : Math.max(200, Math.round(availH / scale));
-    targetVp = { width: targetW, height: vh, scale, mobile: isMobile };
+    targetVp = { width: targetW, height: vh, scale, mobile: isMobile, autoZoom: false };
+  } else if (
+    typeof state.htmlInteractiveZoom === "number" &&
+    Number.isFinite(state.htmlInteractiveZoom) &&
+    Math.abs(state.htmlInteractiveZoom - 1) > 0.005
+  ) {
+    const scale = Math.min(3, Math.max(0.25, state.htmlInteractiveZoom));
+    const vw = Math.max(240, Math.floor(realW / scale));
+    const willScrollX = Math.floor(vw * scale) > realW;
+    const availH = willScrollX
+      ? (hScrollTaken ? clientH : Math.max(200, clientH - 14))
+      : fullStageH;
+    const vh = Math.max(200, Math.floor(availH / scale));
+    targetVp = { width: vw, height: vh, scale, mobile: false, autoZoom: true };
   }
 
   virtualViewport = targetVp;
 
   if (targetVp) {
-    const scaledW = Math.round(targetVp.width * targetVp.scale);
-    const scaledH = Math.round(targetVp.height * targetVp.scale);
+    const scaledW = targetVp.autoZoom ? Math.floor(targetVp.width * targetVp.scale) : Math.round(targetVp.width * targetVp.scale);
+    const scaledH = targetVp.autoZoom ? Math.floor(targetVp.height * targetVp.scale) : Math.round(targetVp.height * targetVp.scale);
     const overflowsX = scaledW > realW;
     sizer.style.position = "relative";
     sizer.style.flexShrink = "0";
@@ -2533,6 +2634,10 @@ function teardownInteractiveHtml() {
     state.htmlStageHost.removeEventListener("scroll", state.htmlStageScrollHandler);
     state.htmlStageScrollHandler = null;
   }
+  if (state.htmlStageHost && state.htmlStageWheelHandler) {
+    state.htmlStageHost.removeEventListener("wheel", state.htmlStageWheelHandler);
+    state.htmlStageWheelHandler = null;
+  }
   clearTimeout(state.htmlHudToastTimer);
   state.htmlHudToastTimer = null;
   state.htmlBridgeToken = "";
@@ -2575,8 +2680,11 @@ function renderHtmlSafeStatic() {
   const hasScripts = /<script\b/i.test(state.rawText || "");
   const m = state.htmlStaticMode;
   const hasStaticZoom = m === "w1440" || m === "mobile";
+  const showStaticZoom = m !== "source";
   const isStaticFit = state.htmlStaticZoom === "fit";
-  const isStaticOneToOne = typeof state.htmlStaticZoom === "number" && Math.abs(state.htmlStaticZoom - 1) < 0.01;
+  const isStaticOneToOne =
+    (!hasStaticZoom && (isStaticFit || Math.abs((Number(state.htmlStaticZoom) || 1) - 1) < 0.01)) ||
+    (typeof state.htmlStaticZoom === "number" && Math.abs(state.htmlStaticZoom - 1) < 0.01);
 
   const canOptInInteractive = isCurrentLoadHostVerified(state.file, state.loadGen, state.htmlContentVer);
   els.controls.innerHTML = `
@@ -2587,11 +2695,11 @@ function renderHtmlSafeStatic() {
       <button class="rp-btn ${m === "mobile" ? "active" : ""}" data-sm="mobile">移动</button>
       <button class="rp-btn ${m === "source" ? "active" : ""}" data-sm="source">源码</button>
       ${
-        hasStaticZoom
-          ? `<button class="rp-btn" id="rpStaticZoomOut" title="缩小">−</button>
-      <button class="rp-btn ${isStaticFit ? "active" : ""}" id="rpStaticZoomFit" title="按窗格宽度等比缩放">适应</button>
-      <button class="rp-btn ${isStaticOneToOne ? "active" : ""}" id="rpStaticZoom100" title="1:1 原尺寸并通过底部滑轨横向滚动">1:1</button>
-      <button class="rp-btn" id="rpStaticZoomIn" title="放大">+</button>
+        showStaticZoom
+          ? `<button class="rp-btn" id="rpStaticZoomOut" title="缩小 (Ctrl+滚轮下)">−</button>
+      ${hasStaticZoom ? `<button class="rp-btn ${isStaticFit ? "active" : ""}" id="rpStaticZoomFit" title="按窗格宽度等比缩放">适应</button>` : ""}
+      <button class="rp-btn ${isStaticOneToOne ? "active" : ""}" id="rpStaticZoom100" title="恢复 100% 原尺寸">${hasStaticZoom ? "1:1" : "100%"}</button>
+      <button class="rp-btn" id="rpStaticZoomIn" title="放大 (Ctrl+滚轮上)">+</button>
       <span class="rp-label" id="rpStaticZoomPct"></span>`
           : ""
       }
@@ -2754,6 +2862,16 @@ function renderHtmlSafeStatic() {
     wrap.appendChild(ta);
     els.mount.appendChild(wrap);
 
+    let staticSrcZoom = 1;
+    const onStaticSrcWheel = createCtrlWheelZoomHandler((step) => {
+      staticSrcZoom = clampZoomStep(staticSrcZoom, step, 0.5, 2.5);
+      ta.style.fontSize = staticSrcZoom === 1 ? "" : `${Math.round(13 * staticSrcZoom * 10) / 10}px`;
+    });
+    ta.addEventListener("wheel", onStaticSrcWheel, { passive: false });
+    state.cleanup = () => {
+      ta.removeEventListener("wheel", onStaticSrcWheel);
+    };
+
     document.getElementById("rpStaticCopy")?.addEventListener("click", async () => {
       const ok = await copyTextReliably(ta.value);
       showNotice(ok ? "源码已复制到剪贴板 ✓" : "复制失败，请手动 Ctrl+C");
@@ -2834,19 +2952,54 @@ function renderHtmlSafeStatic() {
     document.getElementById("rpStaticZoomFit")?.classList.toggle("active", state.htmlStaticZoom === "fit");
     document
       .getElementById("rpStaticZoom100")
-      ?.classList.toggle("active", typeof state.htmlStaticZoom === "number" && Math.abs(state.htmlStaticZoom - 1) < 0.01);
+      ?.classList.toggle(
+        "active",
+        (!hasStaticZoom && (state.htmlStaticZoom === "fit" || Math.abs((Number(state.htmlStaticZoom) || 1) - 1) < 0.01)) ||
+          (typeof state.htmlStaticZoom === "number" && Math.abs(state.htmlStaticZoom - 1) < 0.01)
+      );
   };
 
   const applyStaticScale = () => {
     if (m === "auto") {
-      sizer.style.width = "100%";
-      sizer.style.height = "100%";
+      const customScale =
+        typeof state.htmlStaticZoom === "number" &&
+        Number.isFinite(state.htmlStaticZoom) &&
+        Math.abs(state.htmlStaticZoom - 1) > 0.005
+          ? Math.min(3, Math.max(0.25, state.htmlStaticZoom))
+          : 1;
+      lastScale = customScale;
+      outer.classList.toggle("fill-zoomed", customScale !== 1);
+      if (customScale === 1) {
+        sizer.style.width = "100%";
+        sizer.style.height = "100%";
+        sizer.style.margin = "0";
+        frame.style.position = "static";
+        frame.style.width = "100%";
+        frame.style.height = "100%";
+        frame.style.transform = "none";
+        syncStaticZoomButtons();
+        return;
+      }
+      const availW = Math.max(240, outer.clientWidth);
+      const fullH = Math.max(200, outer.offsetHeight);
+      const availH = Math.max(200, outer.clientHeight);
+      const hScrollTaken = outer.offsetHeight - outer.clientHeight >= 6;
+      const vw = Math.max(240, Math.floor(availW / customScale));
+      const scaledW = Math.floor(vw * customScale);
+      const overflowsX = scaledW > availW;
+      const effAvailH = overflowsX ? (hScrollTaken ? availH : Math.max(200, availH - 14)) : fullH;
+      const vh = Math.max(200, Math.floor(effAvailH / customScale));
+      const scaledH = Math.floor(vh * customScale);
+      sizer.style.width = `${scaledW}px`;
+      sizer.style.height = `${scaledH}px`;
       sizer.style.margin = "0";
-      frame.style.position = "static";
-      frame.style.width = "100%";
-      frame.style.height = "100%";
-      frame.style.transform = "none";
-      lastScale = 1;
+      frame.style.position = "absolute";
+      frame.style.top = "0";
+      frame.style.left = "0";
+      frame.style.width = `${vw}px`;
+      frame.style.height = `${vh}px`;
+      frame.style.transform = `scale(${customScale})`;
+      syncStaticZoomButtons();
       return;
     }
     const availW = Math.max(240, outer.clientWidth - 16);
@@ -2857,7 +3010,7 @@ function renderHtmlSafeStatic() {
     const fitScale = Math.min(1, availW / vw);
     const scale =
       typeof state.htmlStaticZoom === "number" && Number.isFinite(state.htmlStaticZoom)
-        ? Math.min(2, Math.max(0.1, state.htmlStaticZoom))
+        ? Math.min(3, Math.max(0.1, state.htmlStaticZoom))
         : fitScale;
     lastScale = scale;
     const scaledW = Math.round(vw * scale);
@@ -2882,7 +3035,7 @@ function renderHtmlSafeStatic() {
 
   const stepStaticZoom = (delta) => {
     const cur = typeof state.htmlStaticZoom === "number" ? state.htmlStaticZoom : lastScale;
-    state.htmlStaticZoom = Math.min(2, Math.max(0.1, Math.round((cur + delta) * 100) / 100));
+    state.htmlStaticZoom = clampZoomStep(cur, delta, hasStaticZoom ? 0.1 : 0.25, 3.0);
     scheduleSaveViewState({ htmlMode: state.htmlStaticMode, zoomMode: "custom", zoom: state.htmlStaticZoom });
     applyStaticScale();
   };
@@ -2894,10 +3047,48 @@ function renderHtmlSafeStatic() {
     applyStaticScale();
   });
   document.getElementById("rpStaticZoom100")?.addEventListener("click", () => {
-    state.htmlStaticZoom = 1;
-    scheduleSaveViewState({ htmlMode: state.htmlStaticMode, zoomMode: "custom", zoom: 1 });
+    state.htmlStaticZoom = hasStaticZoom ? 1 : "fit";
+    scheduleSaveViewState({
+      htmlMode: state.htmlStaticMode,
+      zoomMode: hasStaticZoom ? "custom" : "fit",
+      ...(hasStaticZoom ? { zoom: 1 } : {}),
+    });
     applyStaticScale();
   });
+  const onStaticWheel = createCtrlWheelZoomHandler((step) => stepStaticZoom(step));
+  outer.addEventListener("wheel", onStaticWheel, { passive: false });
+  // While Ctrl/Meta is held over the scriptless sandbox="" iframe, temporarily pass pointer-events through
+  // so wheel events reach outer natively without ever relaxing sandbox=""!
+  // Self-heals on keyup, blur, contextmenu, visibilitychange, and any non-modifier pointer/wheel event.
+  const onStaticModDown = (e) => {
+    if (e.key === "Control" || e.key === "Meta" || e.ctrlKey || e.metaKey) {
+      frame.style.pointerEvents = "none";
+    }
+  };
+  const onStaticModUp = (e) => {
+    if (!e.ctrlKey && !e.metaKey) {
+      frame.style.pointerEvents = "";
+    }
+  };
+  const onStaticModReset = () => {
+    frame.style.pointerEvents = "";
+  };
+  const onStaticVisReset = () => {
+    if (document.hidden) frame.style.pointerEvents = "";
+  };
+  const onStaticModHeal = (e) => {
+    if (!e.ctrlKey && !e.metaKey && frame.style.pointerEvents === "none") {
+      frame.style.pointerEvents = "";
+    }
+  };
+  nativeWinAddEvt("keydown", onStaticModDown, true);
+  nativeWinAddEvt("keyup", onStaticModUp, true);
+  nativeWinAddEvt("blur", onStaticModReset);
+  nativeWinAddEvt("contextmenu", onStaticModReset, true);
+  nativeDocAddEvt("visibilitychange", onStaticVisReset);
+  outer.addEventListener("pointerdown", onStaticModHeal, { passive: true });
+  outer.addEventListener("pointermove", onStaticModHeal, { passive: true });
+  outer.addEventListener("wheel", onStaticModHeal, { passive: true });
 
   const onOuterScroll = () => {
     if (document.hidden || outer.clientHeight <= 40 || outer.clientWidth <= 40) return;
@@ -2935,6 +3126,15 @@ function renderHtmlSafeStatic() {
   ro.observe(outer);
   state.cleanup = () => {
     outer.removeEventListener("scroll", onOuterScroll);
+    outer.removeEventListener("wheel", onStaticWheel);
+    outer.removeEventListener("pointerdown", onStaticModHeal);
+    outer.removeEventListener("pointermove", onStaticModHeal);
+    outer.removeEventListener("wheel", onStaticModHeal);
+    nativeWinRemEvt("keydown", onStaticModDown, true);
+    nativeWinRemEvt("keyup", onStaticModUp, true);
+    nativeWinRemEvt("blur", onStaticModReset);
+    nativeWinRemEvt("contextmenu", onStaticModReset, true);
+    nativeDocRemEvt("visibilitychange", onStaticVisReset);
     ro.disconnect();
     try {
       frame.srcdoc = "";
@@ -2960,6 +3160,9 @@ async function mountNativeHtmlDocument(isReload = false) {
   state.htmlRenderId++;
   state.htmlMounted = true;
   hideLoading();
+
+  // Tear down any previous Safe Static mount/listeners/ResizeObserver before hiding viewer shell!
+  clearMount();
 
   // Keep viewer shell intact in DOM (hidden) — NEVER execute untrusted document scripts in the viewer's own window!
   if (els.root) {
@@ -3047,6 +3250,19 @@ async function mountNativeHtmlDocument(isReload = false) {
         },
         { immediate: Boolean(d.immediate), fromIframe: true }
       );
+      return;
+    }
+
+    // Ctrl/Cmd + wheel zoom forwarded from verified interactive HTML iframe (does not require prior focus click!)
+    if (d.type === "wheel-zoom") {
+      if (document.hidden || state.htmlSourceOpen) return;
+      const rawDelta = Number(d.delta);
+      if (!Number.isFinite(rawDelta) || rawDelta === 0) return;
+      const now = performance.now();
+      if (state.lastBridgeZoomAt > 0 && now - state.lastBridgeZoomAt < 25) return;
+      state.lastBridgeZoomAt = now;
+      const clampedDelta = Math.max(-0.25, Math.min(0.25, rawDelta));
+      stepInteractiveHtmlZoom(clampedDelta, { showToast: true, fromIframe: true });
       return;
     }
 
@@ -3149,6 +3365,15 @@ async function mountNativeHtmlDocument(isReload = false) {
     };
     state.htmlStageScrollHandler = onStageScroll;
     stage.addEventListener("scroll", onStageScroll, { passive: true });
+    if (state.htmlStageWheelHandler) {
+      stage.removeEventListener("wheel", state.htmlStageWheelHandler);
+    }
+    const onStageWheel = createCtrlWheelZoomHandler((step) => {
+      if (!state.htmlMounted) return;
+      stepInteractiveHtmlZoom(step, { showToast: true });
+    });
+    state.htmlStageWheelHandler = onStageWheel;
+    stage.addEventListener("wheel", onStageWheel, { passive: false });
     if (initVS && (Number(initVS.outerScrollTop) > 0 || Number(initVS.outerScrollLeft) > 0)) {
       requestAnimationFrame(() => {
         if (myGen !== state.loadGen || !state.htmlMounted) return;
@@ -3434,14 +3659,14 @@ function mountPptPlayer(data, myGen = state.loadGen) {
     });
     document.getElementById("pOut")?.addEventListener("click", () => {
       const curS = typeof state.pptZoom === "number" ? state.pptZoom : computeFit();
-      state.pptZoom = Math.max(0.2, +(curS - 0.15).toFixed(2));
+      state.pptZoom = clampZoomStep(curS, -0.15, 0.2, 3.0);
       updateScale();
       renderControls();
       savePptViewState(false);
     });
     document.getElementById("pIn")?.addEventListener("click", () => {
       const curS = typeof state.pptZoom === "number" ? state.pptZoom : computeFit();
-      state.pptZoom = Math.min(2.5, +(curS + 0.15).toFixed(2));
+      state.pptZoom = clampZoomStep(curS, 0.15, 0.2, 3.0);
       updateScale();
       renderControls();
       savePptViewState(false);
@@ -3542,6 +3767,14 @@ function mountPptPlayer(data, myGen = state.loadGen) {
       goTo(state.pptSlideIdx - 1);
     }
   };
+  const onPptWheel = createCtrlWheelZoomHandler((step) => {
+    const curS = typeof state.pptZoom === "number" ? state.pptZoom : computeFit();
+    state.pptZoom = clampZoomStep(curS, step, 0.2, 3.0);
+    updateScale();
+    renderControls();
+    savePptViewState(false);
+  });
+  layout.addEventListener("wheel", onPptWheel, { passive: false });
   window.addEventListener("keydown", onKey);
   const ro = new ResizeObserver(updateScale);
   ro.observe(stage);
@@ -3561,6 +3794,7 @@ function mountPptPlayer(data, myGen = state.loadGen) {
   };
 
   state.cleanup = () => {
+    layout.removeEventListener("wheel", onPptWheel);
     window.removeEventListener("keydown", onKey);
     ro.disconnect();
   };
@@ -3599,25 +3833,42 @@ async function renderDocxFast(myGen = ++state.loadGen) {
     if (myGen !== state.loadGen) return;
     hideLoading();
 
+    let lastDocxScale = 1;
     const applyScale = () => {
       const pageEl = inner.querySelector("section.docx") || inner.firstElementChild;
       const nw = pageEl ? pageEl.offsetWidth || 794 : 794;
       const nh = inner.scrollHeight || 1000;
       const aw = Math.max(220, scroll.clientWidth - 20);
       const s = state.docxZoom === "fit" ? Math.min(1.15, aw / nw) : state.docxZoom;
+      lastDocxScale = s;
       inner.style.width = `${nw}px`;
       inner.style.transform = `scale(${s})`;
       outer.style.width = `${Math.round(nw * s)}px`;
       outer.style.height = `${Math.round(nh * s)}px`;
+      const pctEl = document.getElementById("dPct");
+      if (pctEl) pctEl.textContent = `${Math.round(s * 100)}%`;
+    };
+
+    const stepDocxZoom = (delta) => {
+      const prevMaxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      const prevRatio = prevMaxY > 0 ? scroll.scrollTop / prevMaxY : 0;
+      const base = typeof state.docxZoom === "number" ? state.docxZoom : lastDocxScale || 0.8;
+      state.docxZoom = clampZoomStep(base, delta, 0.3, 3.0);
+      applyScale();
+      renderControls();
+      const nextMaxY = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      if (prevRatio > 0 && nextMaxY > 0) scroll.scrollTop = Math.round(prevRatio * nextMaxY);
+      scheduleSaveViewState({ zoomMode: "custom", zoom: state.docxZoom });
     };
 
     const renderControls = () => {
       els.controls.innerHTML = `
         <div class="rp-group">
           <button class="rp-btn ${state.docxZoom === "fit" ? "active" : ""}" id="dFit">适应宽度</button>
-          <button class="rp-btn" id="dOut">-</button>
+          <button class="rp-btn" id="dOut" title="缩小 (Ctrl+滚轮下)">-</button>
           <button class="rp-btn ${state.docxZoom === 1 ? "active" : ""}" id="d100">100%</button>
-          <button class="rp-btn" id="dIn">+</button>
+          <button class="rp-btn" id="dIn" title="放大 (Ctrl+滚轮上)">+</button>
+          <span class="rp-label" id="dPct">${Math.round(lastDocxScale * 100)}%</span>
         </div>
         <div class="rp-spacer"></div>
         <div class="rp-group">
@@ -3637,20 +3888,8 @@ async function renderDocxFast(myGen = ++state.loadGen) {
         renderControls();
         scheduleSaveViewState({ zoomMode: "custom", zoom: 1 });
       });
-      document.getElementById("dOut")?.addEventListener("click", () => {
-        const b = typeof state.docxZoom === "number" ? state.docxZoom : 0.8;
-        state.docxZoom = Math.max(0.35, +(b - 0.15).toFixed(2));
-        applyScale();
-        renderControls();
-        scheduleSaveViewState({ zoomMode: "custom", zoom: state.docxZoom });
-      });
-      document.getElementById("dIn")?.addEventListener("click", () => {
-        const b = typeof state.docxZoom === "number" ? state.docxZoom : 0.8;
-        state.docxZoom = Math.min(2.2, +(b + 0.15).toFixed(2));
-        applyScale();
-        renderControls();
-        scheduleSaveViewState({ zoomMode: "custom", zoom: state.docxZoom });
-      });
+      document.getElementById("dOut")?.addEventListener("click", () => stepDocxZoom(-0.15));
+      document.getElementById("dIn")?.addEventListener("click", () => stepDocxZoom(0.15));
       document.getElementById("dOffice")?.addEventListener("click", () => renderWordOfficePdf());
     };
 
@@ -3694,6 +3933,8 @@ async function renderDocxFast(myGen = ++state.loadGen) {
         zoom: typeof state.docxZoom === "number" ? state.docxZoom : undefined,
       });
     };
+    const onDocxWheel = createCtrlWheelZoomHandler((step) => stepDocxZoom(step));
+    scroll.addEventListener("wheel", onDocxWheel, { passive: false });
     scroll.addEventListener("wheel", markDocxUser, { passive: true });
     scroll.addEventListener("touchstart", markDocxUser, { passive: true });
     scroll.addEventListener("pointerdown", markDocxUser, { passive: true });
@@ -3731,6 +3972,7 @@ async function renderDocxFast(myGen = ++state.loadGen) {
     ro.observe(scroll);
     state.cleanup = () => {
       clearTimeout(docxSettleTimer);
+      scroll.removeEventListener("wheel", onDocxWheel);
       scroll.removeEventListener("wheel", markDocxUser);
       scroll.removeEventListener("touchstart", markDocxUser);
       scroll.removeEventListener("pointerdown", markDocxUser);
@@ -3797,6 +4039,8 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   let scrollRaf = 0;
   let timer = null;
   let lastLayoutWidth = 0;
+  let lastPdfScale = 1;
+  let pdfWheelTimer = null;
   let cachedFirstPage = null;
   let pdfRestoring = false;
   let lastValidAnchor = {
@@ -3890,10 +4134,37 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     }, 180);
   });
 
+  const syncPdfZoomUi = (displayScale = lastPdfScale) => {
+    const pctEl = document.getElementById("pdfPct");
+    if (pctEl) pctEl.textContent = `${Math.round(displayScale * 100)}%`;
+    document.getElementById("pdfFit")?.classList.toggle("active", state.pdfZoom === "fit");
+  };
+
+  const stepPdfZoom = (delta, immediate = false) => {
+    const cur = typeof state.pdfZoom === "number" ? state.pdfZoom : lastPdfScale || 1;
+    state.pdfZoom = clampZoomStep(cur, delta, 0.4, 3.0);
+    lastPdfScale = state.pdfZoom;
+    syncPdfZoomUi(state.pdfZoom);
+    scheduleSaveViewState({ zoomMode: "custom", zoom: state.pdfZoom });
+    clearTimeout(pdfWheelTimer);
+    if (immediate) {
+      paintPages();
+    } else {
+      pdfWheelTimer = setTimeout(() => {
+        if (!cancelled) paintPages();
+      }, 120);
+    }
+  };
+
+  const onPdfWheel = createCtrlWheelZoomHandler((step) => stepPdfZoom(step, false));
+  scroll.addEventListener("wheel", onPdfWheel, { passive: false });
+
   state.cleanup = () => {
     cancelled = true;
     renderGen++;
     clearTimeout(timer);
+    clearTimeout(pdfWheelTimer);
+    scroll.removeEventListener("wheel", onPdfWheel);
     cancelPending();
     ro.disconnect();
     pdfDoc.destroy?.();
@@ -3914,6 +4185,8 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     lastLayoutWidth = scroll.clientWidth;
     const aw = Math.max(200, lastLayoutWidth - 24);
     const scale = state.pdfZoom === "fit" ? Math.min(1.6, aw / vp1.width) : state.pdfZoom;
+    lastPdfScale = scale;
+    syncPdfZoomUi(scale);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const estW = Math.round(vp1.width * scale);
     const estH = Math.round(vp1.height * scale);
@@ -4196,6 +4469,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   }
 
   const renderControls = () => {
+    const shownScale = typeof state.pdfZoom === "number" ? state.pdfZoom : lastPdfScale;
     els.controls.innerHTML = `
       <div class="rp-group">
         <span class="rp-label">共 ${numPages} 页</span>
@@ -4203,8 +4477,9 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       </div>
       <div class="rp-group">
         <button class="rp-btn ${state.pdfZoom === "fit" ? "active" : ""}" id="pdfFit">适应宽度</button>
-        <button class="rp-btn" id="pdfOut">-</button>
-        <button class="rp-btn" id="pdfIn">+</button>
+        <button class="rp-btn" id="pdfOut" title="缩小 (Ctrl+滚轮下)">-</button>
+        <button class="rp-btn" id="pdfIn" title="放大 (Ctrl+滚轮上)">+</button>
+        <span class="rp-label" id="pdfPct">${Math.round(shownScale * 100)}%</span>
       </div>
       <div class="rp-spacer"></div>
       <div class="rp-group">
@@ -4229,24 +4504,17 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       wraps[n - 1]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     document.getElementById("pdfFit")?.addEventListener("click", () => {
+      clearTimeout(pdfWheelTimer);
       state.pdfZoom = "fit";
-      renderControls();
+      syncPdfZoomUi();
       paintPages();
       scheduleSaveViewState({ zoomMode: "fit" });
     });
     document.getElementById("pdfOut")?.addEventListener("click", () => {
-      const c = typeof state.pdfZoom === "number" ? state.pdfZoom : 1;
-      state.pdfZoom = Math.max(0.4, +(c - 0.2).toFixed(2));
-      renderControls();
-      paintPages();
-      scheduleSaveViewState({ zoomMode: "custom", zoom: state.pdfZoom });
+      stepPdfZoom(-0.2, true);
     });
     document.getElementById("pdfIn")?.addEventListener("click", () => {
-      const c = typeof state.pdfZoom === "number" ? state.pdfZoom : 1;
-      state.pdfZoom = Math.min(3.0, +(c + 0.2).toFixed(2));
-      renderControls();
-      paintPages();
-      scheduleSaveViewState({ zoomMode: "custom", zoom: state.pdfZoom });
+      stepPdfZoom(0.2, true);
     });
     document.getElementById("pdfBackFast")?.addEventListener("click", () => {
       if (sourceKind === "word") renderDocxFast();
@@ -4392,11 +4660,24 @@ function mountSpreadsheetShell(initialData, myGen) {
         xlSortCol: state.xlSortCol,
         xlSortDir: state.xlSortDir || "none",
         xlSearch: state.xlSearch || "",
+        zoomMode: state.xlZoom === 1 ? "fit" : "custom",
+        zoom: state.xlZoom || 1,
         scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
         scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
       },
       { immediate }
     );
+  }
+
+  function applyXlZoom() {
+    const z = Number.isFinite(state.xlZoom) ? Math.min(2, Math.max(0.5, state.xlZoom)) : 1;
+    state.xlZoom = z;
+    canvas.style.zoom = z === 1 ? "" : String(z);
+    const btn = document.getElementById("xlZoomReset");
+    if (btn) {
+      btn.textContent = `${Math.round(z * 100)}%`;
+      btn.classList.toggle("rp-hidden", z === 1);
+    }
   }
 
   els.controls.innerHTML = `
@@ -4425,6 +4706,7 @@ function mountSpreadsheetShell(initialData, myGen) {
         <option value="100" ${state.xlPageSize === 100 ? "selected" : ""}>100行/页</option>
         <option value="200" ${state.xlPageSize === 200 ? "selected" : ""}>200行/页</option>
       </select>
+      <button class="rp-btn ${state.xlZoom === 1 ? "rp-hidden" : ""}" id="xlZoomReset" title="点击恢复 100%（支持 Ctrl+滚轮缩放）">${Math.round((state.xlZoom || 1) * 100)}%</button>
     </div>
     <div class="rp-spacer"></div>
     <span class="rp-label" id="xlStats"></span>
@@ -4839,6 +5121,18 @@ function mountSpreadsheetShell(initialData, myGen) {
     emitXlViewState(false);
   };
   scroll.addEventListener("scroll", onXlScroll, { passive: true });
+  const onXlWheel = createCtrlWheelZoomHandler((step) => {
+    state.xlZoom = clampZoomStep(state.xlZoom || 1, step, 0.5, 2.0);
+    applyXlZoom();
+    emitXlViewState(false);
+  });
+  scroll.addEventListener("wheel", onXlWheel, { passive: false });
+  document.getElementById("xlZoomReset")?.addEventListener("click", () => {
+    state.xlZoom = 1;
+    applyXlZoom();
+    emitXlViewState(false);
+  });
+  applyXlZoom();
 
   state.activeViewCapture = () => {
     if (scroll.clientHeight <= 40 || scroll.clientWidth <= 40) return;
@@ -4852,6 +5146,8 @@ function mountSpreadsheetShell(initialData, myGen) {
       xlSortCol: state.xlSortCol,
       xlSortDir: state.xlSortDir || "none",
       xlSearch: state.xlSearch || "",
+      zoomMode: state.xlZoom === 1 ? "fit" : "custom",
+      zoom: state.xlZoom || 1,
       scrollY: Math.max(0, Math.round(scroll.scrollTop || 0)),
       scrollX: Math.max(0, Math.round(scroll.scrollLeft || 0)),
     };
@@ -4874,6 +5170,7 @@ function mountSpreadsheetShell(initialData, myGen) {
   state.cleanup = () => {
     clearTimeout(searchTimer);
     scroll.removeEventListener("scroll", onXlScroll);
+    scroll.removeEventListener("wheel", onXlWheel);
   };
 }
 
@@ -5352,25 +5649,48 @@ async function renderLoadedState(myGen) {
     ta.className = "rp-source-editor";
     ta.readOnly = true;
     ta.value = state.rawText || decodeUtf8(getRawBytes());
+    let textZoom =
+      state.savedViewState?.zoomMode !== "fit" &&
+      state.savedViewState?.zoom != null &&
+      Number.isFinite(Number(state.savedViewState.zoom)) &&
+      Number(state.savedViewState.zoom) >= 0.5 &&
+      Number(state.savedViewState.zoom) <= 2.5
+        ? Number(state.savedViewState.zoom)
+        : 1;
+    const applyTextZoom = () => {
+      ta.style.fontSize = textZoom === 1 ? "" : `${Math.round(13 * textZoom * 10) / 10}px`;
+    };
+    applyTextZoom();
     wrap.appendChild(ta);
     els.mount.appendChild(wrap);
     const onTaScroll = () => {
       if (document.hidden || ta.clientHeight <= 40 || ta.clientWidth <= 40) return;
       scheduleSaveViewState({ scrollY: Math.max(0, Math.round(ta.scrollTop || 0)) });
     };
+    const onTaWheel = createCtrlWheelZoomHandler((step) => {
+      textZoom = clampZoomStep(textZoom, step, 0.5, 2.5);
+      applyTextZoom();
+      scheduleSaveViewState({ zoomMode: textZoom === 1 ? "fit" : "custom", zoom: textZoom });
+    });
     ta.addEventListener("scroll", onTaScroll, { passive: true });
+    ta.addEventListener("wheel", onTaWheel, { passive: false });
     state.activeViewCapture = () => {
       if (ta.clientHeight <= 40 || ta.clientWidth <= 40) return;
       state.liveViewState = {
         ...(state.liveViewState || {}),
         scrollY: Math.max(0, Math.round(ta.scrollTop || 0)),
+        zoomMode: textZoom === 1 ? "fit" : "custom",
+        zoom: textZoom,
       };
     };
     state.activeViewRestore = () => {
       const sy = Math.max(0, Math.round(Number((state.liveViewState || state.savedViewState)?.scrollY) || 0));
       if (sy > 0) ta.scrollTop = sy;
     };
-    state.cleanup = () => ta.removeEventListener("scroll", onTaScroll);
+    state.cleanup = () => {
+      ta.removeEventListener("scroll", onTaScroll);
+      ta.removeEventListener("wheel", onTaWheel);
+    };
     if (Number(state.savedViewState?.scrollY) > 0) {
       requestAnimationFrame(() => {
         ta.scrollTop = Number(state.savedViewState.scrollY);
@@ -5432,6 +5752,7 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   state.xlSortDir = "none";
   state.xlDelimiter = "auto";
   state.xlSearch = "";
+  state.xlZoom = 1;
   state.xlCustomWidths.clear();
   state.csvRawText = null;
   state.csvParsed = null;
