@@ -2615,6 +2615,8 @@ try {
       const exts = viewerTool._meta["com.google.antigravity/ui"].entrypoints[0].extensions;
       assert.ok(exts.includes(".html"));
       assert.ok(exts.includes(".xlsx"));
+      assert.ok(exts.includes(".pdf"), "open_rich_file_viewer must claim .pdf so clicked PDFs get Ctrl+wheel zoom & Space+drag pan");
+      assert.ok(exts.includes(".png") && exts.includes(".jpg") && exts.includes(".svg") && exts.includes(".webp"), "open_rich_file_viewer must claim image/SVG extensions");
       assert.ok(!exts.includes(".xls"), ".xls must not be claimed when ExcelJS does not parse BIFF8");
       assert.ok(tl.result.tools.some((t) => t.name === "update_plugin"), "update_plugin MCP tool must be registered");
 
@@ -5327,6 +5329,32 @@ try {
       assert.ok(sidecarCss.includes("body.rp-space-pan") && sidecarCss.includes("rp-space-pan-dragging"), "Sidecar styles.css MUST define Space-pan grab/grabbing cursors");
       assert.ok(viewerCss.includes("body.rp-space-pan") && viewerCss.includes("rp-space-pan-dragging"), "MCP viewer.css MUST define Space-pan grab/grabbing cursors");
       assert.ok(sidecarUi.includes("document.activeElement !== matchedIframe"), "Sidecar MUST preserve focus guard on privileged actions");
+    });
+
+    await test("v1.6.11 MCP App claims and natively renders PDF & Image/SVG with Ctrl+wheel zoom and Space+drag pan", async () => {
+      const builtViewerHtml = fs.readFileSync(path.join(REPO_ROOT, "mcp/dist/file-viewer.html"), "utf8");
+      assert.ok(builtViewerHtml.includes("rp-img-stage"), "Built MCP App HTML MUST include native image stage styles & viewer");
+      assert.ok(builtViewerHtml.includes("image/svg+xml"), "Built MCP App HTML MUST render SVG via sandboxed image/svg+xml Blob URL");
+      assert.ok(builtViewerHtml.includes("PDF.js"), "Built MCP App HTML MUST include native PDF.js viewer path");
+
+      // Verify app_session_tabs viewState persistence works for clicked .pdf & .png URIs
+      const imgUri = "antigravity-file://v1611-img/chart.png";
+      const pdfUri = "antigravity-file://v1611-pdf/paper.pdf";
+      const sImg = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "save_view_state", resourceUri: imgUri, viewState: { zoomMode: "custom", zoom: 2.2, scrollX: 140, scrollY: 95 } },
+      });
+      assert.equal(sImg.result.structuredContent.ok, true);
+      assert.equal(sImg.result.structuredContent.viewState?.zoom, 2.2);
+      assert.equal(sImg.result.structuredContent.viewState?.scrollX, 140);
+
+      const sPdf = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "save_view_state", resourceUri: pdfUri, viewState: { pageIdx: 2, pageFrac: 0.35, zoomMode: "custom", zoom: 1.6, scrollX: 80 } },
+      });
+      assert.equal(sPdf.result.structuredContent.ok, true);
+      assert.equal(sPdf.result.structuredContent.viewState?.pageIdx, 2);
+      assert.equal(sPdf.result.structuredContent.viewState?.zoom, 1.6);
     });
   } finally {
     mcp.close();

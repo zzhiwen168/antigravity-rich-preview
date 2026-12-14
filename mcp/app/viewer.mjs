@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.10";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.11";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -118,6 +118,10 @@ const state = {
   docxZoom: "fit",
   // PDF state
   pdfZoom: "fit",
+  // Image / SVG state
+  imgZoom: "fit",
+  imgChecker: true,
+  svgShowSource: false,
   // Excel / CSV state
   xlCacheKey: null,
   xlSheet: null,
@@ -236,16 +240,30 @@ function extOf(name) {
   return i >= 0 ? name.slice(i).toLowerCase() : "";
 }
 
+const IMAGE_EXT_MIME = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".avif": "image/avif",
+};
+
 function categoryOf(ext) {
   if ([".html", ".htm", ".xhtml"].includes(ext)) return "html";
   if ([".pptx", ".ppt"].includes(ext)) return "ppt";
   if ([".docx", ".doc", ".rtf"].includes(ext)) return "word";
   if ([".xlsx", ".xls", ".xlsm", ".ods", ".csv", ".tsv"].includes(ext)) return "excel";
+  if (ext === ".pdf") return "pdf";
+  if (Object.prototype.hasOwnProperty.call(IMAGE_EXT_MIME, ext)) return "image";
   return "other";
 }
 
 function badgeLabel(cat) {
-  return { html: "HTML", ppt: "PPT", word: "WORD", excel: "XLSX" }[cat] || "FILE";
+  return { html: "HTML", ppt: "PPT", word: "WORD", excel: "XLSX", pdf: "PDF", image: "IMG" }[cat] || "FILE";
 }
 
 function showLoading(msg) {
@@ -302,6 +320,7 @@ function isServerRenderedFormat(category, ext) {
 function showError(msg, opts = {}) {
   hideLoading();
   clearMount();
+  if (els.controls) els.controls.innerHTML = "";
   if (!els.mount) return;
   const errorGen = state.loadGen;
   const allowPicker =
@@ -332,7 +351,7 @@ function showError(msg, opts = {}) {
         </div>
         ${
           allowPicker
-            ? `<input type="file" id="rp-local-file-input" style="display:none" accept=".xlsx,.xlsm,.xls,.csv,.tsv,.pptx,.ppt,.docx,.doc,.rtf,.html,.htm" />
+            ? `<input type="file" id="rp-local-file-input" style="display:none" accept=".xlsx,.xlsm,.xls,.csv,.tsv,.pptx,.ppt,.docx,.doc,.rtf,.html,.htm,.pdf,.png,.jpg,.jpeg,.gif,.webp,.svg,.bmp,.ico,.avif" />
                <div style="margin-top:8px;font-size:12px;opacity:0.75;">也可直接将本地文件拖拽到此卡片区域预览（支持最大 50 MiB）</div>`
             : ""
         }
@@ -898,7 +917,11 @@ function computeFastContentKey() {
     const safeName = String(state.file?.name || "file")
       .replace(/[\u0000-\u001f\u007f|]/g, "_")
       .slice(0, 140);
-    if ((state.category === "html" || state.category === "other") && typeof state.rawText === "string" && state.rawText.length > 0) {
+    if (
+      (state.category === "html" || state.category === "other" || state.category === "image") &&
+      typeof state.rawText === "string" &&
+      state.rawText.length > 0
+    ) {
       return `ck_txt:${safeName}|${state.rawText.length}|${fnv1a64SampleText(state.rawText)}`;
     }
     if (state.rawBytes && state.rawBytes.length > 0) {
@@ -1331,6 +1354,16 @@ function applySavedViewStateToDefaults(vs) {
       state.xlZoom = 1;
     } else if (vs.zoom != null && Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.5 && Number(vs.zoom) <= 2) {
       state.xlZoom = Number(vs.zoom);
+    }
+  } else if (state.category === "pdf") {
+    if (vs.zoomMode === "fit") state.pdfZoom = "fit";
+    else if (vs.zoom != null && Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.4 && Number(vs.zoom) <= 3) {
+      state.pdfZoom = Number(vs.zoom);
+    }
+  } else if (state.category === "image") {
+    if (vs.zoomMode === "fit") state.imgZoom = "fit";
+    else if (vs.zoom != null && Number.isFinite(Number(vs.zoom)) && Number(vs.zoom) >= 0.1 && Number(vs.zoom) <= 4) {
+      state.imgZoom = Number(vs.zoom);
     }
   }
 }
@@ -4543,9 +4576,18 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     myGen
   );
   if (!full || myGen !== state.loadGen) return;
+  await mountPdfBytesViewer(full, meta, sourceKind, myGen);
+}
 
+async function mountPdfBytesViewer(pdfBytes, meta = {}, sourceKind = "pdf", myGen = state.loadGen) {
+  if (!pdfBytes || pdfBytes.length === 0) {
+    throw new Error("PDF 文件为空，无法渲染。");
+  }
+  showLoading("正在解析 PDF 页面...");
   clearMount();
-  const pdfDoc = await pdfjsLib.getDocument({ data: full, disableWorker: true }).promise;
+  // Copy slice so PDF.js worker/parser never detaches or mutates state.rawBytes
+  const safeBytes = pdfBytes instanceof Uint8Array ? pdfBytes.slice() : new Uint8Array(pdfBytes);
+  const pdfDoc = await pdfjsLib.getDocument({ data: safeBytes, disableWorker: true }).promise;
   if (myGen !== state.loadGen) {
     pdfDoc.destroy?.();
     return;
@@ -4568,6 +4610,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   let pdfWheelTimer = null;
   let cachedFirstPage = null;
   let pdfRestoring = false;
+  let pdfRestoreTimer = null;
   let lastValidAnchor = {
     pageIdx: Number.isInteger(state.savedViewState?.pageIdx)
       ? Math.max(0, Math.min(numPages - 1, state.savedViewState.pageIdx))
@@ -4606,8 +4649,12 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     const w = wraps[Math.max(0, Math.min(wraps.length - 1, anchor.pageIdx))];
     if (!w) return;
     pdfRestoring = true;
+    clearTimeout(pdfRestoreTimer);
     scroll.scrollTop = Math.round(w.offsetTop + w.offsetHeight * anchor.frac);
-    setTimeout(() => {
+    const sx = Math.max(0, Math.round(Number((state.liveViewState || state.savedViewState)?.scrollX) || 0));
+    scroll.scrollLeft = sx;
+    pdfRestoreTimer = setTimeout(() => {
+      pdfRestoreTimer = null;
       pdfRestoring = false;
     }, 60);
   }
@@ -4666,6 +4713,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   };
 
   const stepPdfZoom = (delta, immediate = false) => {
+    if (cancelled) return;
     const cur = typeof state.pdfZoom === "number" ? state.pdfZoom : lastPdfScale || 1;
     state.pdfZoom = clampZoomStep(cur, delta, 0.4, 3.0);
     lastPdfScale = state.pdfZoom;
@@ -4691,6 +4739,8 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     renderGen++;
     clearTimeout(timer);
     clearTimeout(pdfWheelTimer);
+    clearTimeout(pdfRestoreTimer);
+    pdfRestoreTimer = null;
     scroll.removeEventListener("wheel", onPdfWheel);
     cancelPending();
     ro.disconnect();
@@ -4698,6 +4748,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   };
 
   async function paintPages() {
+    if (cancelled) return;
     const anchor = captureScrollAnchor();
     const curGen = ++renderGen;
     cancelPending();
@@ -5010,7 +5061,9 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       </div>
       <div class="rp-spacer"></div>
       <div class="rp-group">
-        <span class="rp-label">Office 高保真 (${escapeHtml(meta.engine || "PDF")})</span>
+        <span class="rp-label">${
+          sourceKind === "pdf" ? "PDF.js" : `Office 高保真 (${escapeHtml(meta.engine || "PDF")})`
+        }</span>
         ${
           sourceKind === "word" && state.ext === ".docx"
             ? `<button class="rp-btn" id="pdfBackFast">切极速排版</button>`
@@ -5022,6 +5075,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     `;
     let lastValidPdfPage = 1;
     document.getElementById("pdfJump")?.addEventListener("change", (e) => {
+      if (cancelled) return;
       const n = e.target.valueAsNumber;
       if (!Number.isInteger(n) || n < 1 || n > numPages) {
         e.target.value = String(lastValidPdfPage);
@@ -5031,11 +5085,13 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       wraps[n - 1]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     document.getElementById("pdfFit")?.addEventListener("click", () => {
+      if (cancelled) return;
       clearTimeout(pdfWheelTimer);
       state.pdfZoom = "fit";
+      scheduleSaveViewState({ zoomMode: "fit", scrollX: 0 });
+      scroll.scrollLeft = 0;
       syncPdfZoomUi();
       paintPages();
-      scheduleSaveViewState({ zoomMode: "fit" });
     });
     document.getElementById("pdfOut")?.addEventListener("click", () => {
       stepPdfZoom(-0.2, true);
@@ -5044,6 +5100,7 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
       stepPdfZoom(0.2, true);
     });
     document.getElementById("pdfBackFast")?.addEventListener("click", () => {
+      if (cancelled) return;
       if (sourceKind === "word") renderDocxFast();
       else renderPptFlow("fast");
     });
@@ -5063,7 +5120,11 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
     };
   };
   state.activeViewRestore = () => {
-    if (scroll.scrollTop <= 2 && (lastValidAnchor.pageIdx > 0 || lastValidAnchor.frac > 0.01)) {
+    const sx = Math.max(0, Math.round(Number((state.liveViewState || state.savedViewState)?.scrollX) || 0));
+    if (
+      (scroll.scrollTop <= 2 && (lastValidAnchor.pageIdx > 0 || lastValidAnchor.frac > 0.01)) ||
+      (scroll.scrollLeft <= 2 && sx > 2)
+    ) {
       restoreScrollAnchor(lastValidAnchor);
     }
   };
@@ -5071,6 +5132,256 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
   renderControls();
   ro.observe(scroll);
   await paintPages();
+}
+
+// =========================================================================
+// 3B. Native Image & SVG Viewer (Ctrl+Wheel Zoom + Space+Drag Pan)
+// =========================================================================
+
+function renderImageViewer() {
+  hideLoading();
+  clearMount();
+  const isSvg = state.ext === ".svg";
+  const inSvgSource = Boolean(isSvg && state.svgShowSource);
+  const bytes = getRawBytes();
+  if (!bytes || bytes.length === 0) {
+    showError("图片文件为空，无法预览。");
+    return;
+  }
+
+  const sizeLabel =
+    bytes.length >= 1048576
+      ? `${(bytes.length / 1048576).toFixed(2)} MB`
+      : bytes.length >= 1024
+      ? `${(bytes.length / 1024).toFixed(1)} KB`
+      : `${bytes.length} B`;
+
+  els.controls.innerHTML = `
+    <div class="rp-group">
+      ${
+        !inSvgSource
+          ? `<button class="rp-btn ${state.imgZoom === "fit" ? "active" : ""}" id="imgFit">适应</button>
+      <button class="rp-btn" id="imgOut" title="缩小 (Ctrl+滚轮下)">−</button>
+      <button class="rp-btn ${state.imgZoom === 1 ? "active" : ""}" id="img100">100%</button>
+      <button class="rp-btn" id="imgIn" title="放大 (Ctrl+滚轮上)">+</button>
+      <span class="rp-label" id="imgPct"></span>
+      <button class="rp-btn ${state.imgChecker ? "active" : ""}" id="imgChecker">棋盘底纹</button>`
+          : ""
+      }
+      ${isSvg ? `<button class="rp-btn ${inSvgSource ? "active" : ""}" id="imgSvgSrc">SVG源码</button>` : ""}
+    </div>
+    <div class="rp-spacer"></div>
+    <span class="rp-label">${escapeHtml(state.ext.slice(1).toUpperCase() || "IMG")} · ${sizeLabel}</span>
+  `;
+
+  document.getElementById("imgSvgSrc")?.addEventListener("click", () => {
+    state.svgShowSource = !state.svgShowSource;
+    renderImageViewer();
+  });
+
+  if (inSvgSource) {
+    const wrap = document.createElement("div");
+    wrap.className = "rp-source-wrap";
+    const ta = document.createElement("textarea");
+    ta.className = "rp-source-editor";
+    ta.readOnly = true;
+    ta.value = state.rawText || decodeUtf8(bytes);
+    let svgSrcZoom = 1;
+    const onSvgSrcWheel = createCtrlWheelZoomHandler((step) => {
+      svgSrcZoom = clampZoomStep(svgSrcZoom, step, 0.5, 2.5);
+      ta.style.fontSize = svgSrcZoom === 1 ? "" : `${Math.round(13 * svgSrcZoom * 10) / 10}px`;
+    });
+    ta.addEventListener("wheel", onSvgSrcWheel, { passive: false });
+    const disposeSvgSrcPan = attachSpacePan(ta);
+    wrap.appendChild(ta);
+    els.mount.appendChild(wrap);
+    state.cleanup = () => {
+      disposeSvgSrcPan();
+      ta.removeEventListener("wheel", onSvgSrcWheel);
+    };
+    return;
+  }
+
+  // Always render raster images and SVG via sandboxed <img> + Blob URL (zero inline SVG script execution!)
+  const mime = IMAGE_EXT_MIME[state.ext] || "image/png";
+  const objUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  state.objectUrls.push(objUrl);
+
+  const stage = document.createElement("div");
+  stage.className = "rp-img-stage" + (state.imgChecker ? " checker" : "");
+  const img = document.createElement("img");
+  img.alt = state.file?.name || "image";
+  img.draggable = false;
+
+  let imgRestoring = false;
+  let imgRestoreTimer = null;
+  let imgRestoreRaf = 0;
+  let initialScrollApplied = false;
+  const getCurrentImgScale = () => {
+    if (typeof state.imgZoom === "number" && Number.isFinite(state.imgZoom)) return state.imgZoom;
+    if (img.naturalWidth > 0 && img.clientWidth > 0) return img.clientWidth / img.naturalWidth;
+    return 1;
+  };
+
+  const applyImgZoomAndUi = () => {
+    if (state.imgZoom === "fit") {
+      img.style.width = "";
+      img.style.height = "";
+      img.style.maxWidth = "100%";
+      img.style.maxHeight = "100%";
+    } else {
+      img.style.maxWidth = "none";
+      img.style.maxHeight = "none";
+      const nw = img.naturalWidth || 0;
+      if (nw > 0) {
+        img.style.width = `${Math.max(16, Math.round(nw * state.imgZoom))}px`;
+        img.style.height = "auto";
+      } else {
+        const baseW = Math.max(240, stage.clientWidth - 32);
+        img.style.width = `${Math.max(32, Math.round(baseW * state.imgZoom))}px`;
+        img.style.height = "auto";
+      }
+    }
+    const pctEl = document.getElementById("imgPct");
+    if (pctEl) {
+      pctEl.textContent = state.imgZoom === "fit" ? "适应" : `${Math.round(state.imgZoom * 100)}%`;
+    }
+    document.getElementById("imgFit")?.classList.toggle("active", state.imgZoom === "fit");
+    document
+      .getElementById("img100")
+      ?.classList.toggle("active", typeof state.imgZoom === "number" && Math.abs(state.imgZoom - 1) < 0.01);
+  };
+
+  const restoreImgScroll = () => {
+    if (!stage.isConnected) return;
+    const vs = state.liveViewState || state.savedViewState;
+    if (!vs) return;
+    const sy = Math.max(0, Math.round(Number(vs.scrollY) || 0));
+    const sx = Math.max(0, Math.round(Number(vs.scrollX) || 0));
+    if (sy > 0 || sx > 0) {
+      imgRestoring = true;
+      clearTimeout(imgRestoreTimer);
+      stage.scrollTop = sy;
+      stage.scrollLeft = sx;
+      imgRestoreTimer = setTimeout(() => {
+        imgRestoreTimer = null;
+        imgRestoring = false;
+      }, 60);
+    }
+  };
+
+  const stepImgZoom = (delta) => {
+    if (!stage.isConnected) return;
+    const prevMaxX = Math.max(0, stage.scrollWidth - stage.clientWidth);
+    const prevMaxY = Math.max(0, stage.scrollHeight - stage.clientHeight);
+    const ratioX = prevMaxX > 0 ? stage.scrollLeft / prevMaxX : 0.5;
+    const ratioY = prevMaxY > 0 ? stage.scrollTop / prevMaxY : 0.5;
+    state.imgZoom = clampZoomStep(getCurrentImgScale(), delta, 0.1, 4.0);
+    applyImgZoomAndUi();
+    const nextMaxX = Math.max(0, stage.scrollWidth - stage.clientWidth);
+    const nextMaxY = Math.max(0, stage.scrollHeight - stage.clientHeight);
+    if (nextMaxX > 0 || nextMaxY > 0) {
+      imgRestoring = true;
+      clearTimeout(imgRestoreTimer);
+      if (nextMaxX > 0) stage.scrollLeft = Math.round(ratioX * nextMaxX);
+      if (nextMaxY > 0) stage.scrollTop = Math.round(ratioY * nextMaxY);
+      imgRestoreTimer = setTimeout(() => {
+        imgRestoreTimer = null;
+        imgRestoring = false;
+      }, 60);
+    }
+    scheduleSaveViewState({
+      zoomMode: "custom",
+      zoom: state.imgZoom,
+      scrollY: Math.max(0, Math.round(stage.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(stage.scrollLeft || 0)),
+    });
+  };
+
+  document.getElementById("imgFit")?.addEventListener("click", () => {
+    if (!stage.isConnected) return;
+    state.imgZoom = "fit";
+    applyImgZoomAndUi();
+    stage.scrollLeft = 0;
+    stage.scrollTop = 0;
+    scheduleSaveViewState({ zoomMode: "fit", scrollY: 0, scrollX: 0 });
+  });
+  document.getElementById("img100")?.addEventListener("click", () => {
+    if (!stage.isConnected) return;
+    state.imgZoom = 1;
+    applyImgZoomAndUi();
+    scheduleSaveViewState({ zoomMode: "custom", zoom: 1 });
+  });
+  document.getElementById("imgOut")?.addEventListener("click", () => stepImgZoom(-0.25));
+  document.getElementById("imgIn")?.addEventListener("click", () => stepImgZoom(0.25));
+  document.getElementById("imgChecker")?.addEventListener("click", (e) => {
+    if (!stage.isConnected) return;
+    state.imgChecker = !state.imgChecker;
+    stage.classList.toggle("checker", state.imgChecker);
+    e.currentTarget.classList.toggle("active", state.imgChecker);
+  });
+
+  const onImgLoad = () => {
+    if (!stage.isConnected) return;
+    applyImgZoomAndUi();
+    if (!initialScrollApplied) {
+      initialScrollApplied = true;
+      cancelAnimationFrame(imgRestoreRaf);
+      imgRestoreRaf = requestAnimationFrame(() => {
+        imgRestoreRaf = 0;
+        restoreImgScroll();
+      });
+    }
+  };
+  const onImgError = () => {
+    if (!stage.isConnected) return;
+    showError(`无法解码图片「${state.file?.name || ""}」，文件可能已损坏或浏览器不支持该图片编码。`);
+  };
+  const onImgWheel = createCtrlWheelZoomHandler((step) => stepImgZoom(step));
+  const onImgScroll = () => {
+    if (imgRestoring || document.hidden || stage.clientHeight <= 40 || stage.clientWidth <= 40) return;
+    scheduleSaveViewState({
+      scrollY: Math.max(0, Math.round(stage.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(stage.scrollLeft || 0)),
+      zoomMode: state.imgZoom === "fit" ? "fit" : "custom",
+      ...(typeof state.imgZoom === "number" ? { zoom: state.imgZoom } : {}),
+    });
+  };
+
+  img.addEventListener("load", onImgLoad);
+  img.addEventListener("error", onImgError);
+  stage.addEventListener("wheel", onImgWheel, { passive: false });
+  stage.addEventListener("scroll", onImgScroll, { passive: true });
+  const disposeImgPan = attachSpacePan(stage);
+
+  stage.appendChild(img);
+  els.mount.appendChild(stage);
+  img.src = objUrl;
+  applyImgZoomAndUi();
+  if (img.complete && img.naturalWidth > 0) onImgLoad();
+
+  state.activeViewCapture = () => {
+    if (stage.clientHeight <= 40 || stage.clientWidth <= 40) return;
+    state.liveViewState = {
+      ...(state.liveViewState || {}),
+      scrollY: Math.max(0, Math.round(stage.scrollTop || 0)),
+      scrollX: Math.max(0, Math.round(stage.scrollLeft || 0)),
+      zoomMode: state.imgZoom === "fit" ? "fit" : "custom",
+      ...(typeof state.imgZoom === "number" ? { zoom: state.imgZoom } : {}),
+    };
+  };
+  state.activeViewRestore = restoreImgScroll;
+  state.cleanup = () => {
+    disposeImgPan();
+    clearTimeout(imgRestoreTimer);
+    imgRestoreTimer = null;
+    cancelAnimationFrame(imgRestoreRaf);
+    imgRestoreRaf = 0;
+    img.removeEventListener("load", onImgLoad);
+    img.removeEventListener("error", onImgError);
+    stage.removeEventListener("wheel", onImgWheel);
+    stage.removeEventListener("scroll", onImgScroll);
+  };
 }
 
 // =========================================================================
@@ -6169,6 +6480,10 @@ async function renderLoadedState(myGen) {
     }
   } else if (state.category === "excel") {
     await renderExcelFlow(state.xlSheet, state.xlPage, state.xlPageSize, myGen);
+  } else if (state.category === "pdf") {
+    await mountPdfBytesViewer(getRawBytes(), { engine: "PDF.js" }, "pdf", myGen);
+  } else if (state.category === "image") {
+    renderImageViewer();
   } else {
     hideLoading();
     clearMount();
@@ -6269,6 +6584,9 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   state.pptShowNotes = false;
   state.docxZoom = "fit";
   state.pdfZoom = "fit";
+  state.imgZoom = "fit";
+  state.imgChecker = true;
+  state.svgShowSource = false;
   state.sessionBlobKey = null;
   state.sessionBlobPromise = null;
   state.serverBackedBlobKey = null;
@@ -6346,7 +6664,7 @@ async function loadConfirmedLargeFile(candidate) {
       if (!full) throw new Error("大文件流式读取未完成。");
       state.rawBytes = full;
       // Preserve rawBytes for CSV/TSV so ensureLocalCsvParsed() runs decodeBytesSmart() (GBK/UTF-16/UTF-8 parity!)
-      if (category === "html" || category === "other") {
+      if (category === "html" || category === "other" || ext === ".svg") {
         state.rawText = decodeUtf8(full);
       }
       if (category === "html") {
@@ -6426,7 +6744,7 @@ async function loadPickedLocalFile(pickedFile) {
     } else {
       state.rawBytes = bytes;
       // Preserve rawBytes for CSV/TSV so ensureLocalCsvParsed() runs decodeBytesSmart() (GBK/UTF-16/UTF-8 parity!)
-      if (category === "html" || category === "other") {
+      if (category === "html" || category === "other" || ext === ".svg") {
         state.rawText = decodeUtf8(bytes);
       }
       if (category === "html") {
@@ -6475,7 +6793,7 @@ async function loadFile(file) {
     if (typeof item.blob === "string") {
       state.rawBase64 = item.blob;
       if (item._bytes) state.rawBytes = item._bytes;
-      if (state.category === "html") {
+      if (state.category === "html" || state.ext === ".svg") {
         state.rawBytes = item._bytes || base64ToUint8Array(item.blob);
         state.rawText = decodeUtf8(state.rawBytes);
       }

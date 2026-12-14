@@ -63,7 +63,7 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.10";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.11";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
@@ -104,6 +104,16 @@ const CLAIMED_EXTENSIONS = [
   ".xlsm",
   ".csv",
   ".tsv",
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".bmp",
+  ".ico",
+  ".avif",
 ];
 
 const VIEWER_RESOURCE_META = {
@@ -135,7 +145,7 @@ const TOOLS = [
     name: "open_rich_file_viewer",
     title: "Rich File Preview",
     description:
-      "Custom Antigravity side-pane file viewer that automatically renders clicked HTML, PowerPoint, Word, and Excel files.",
+      "Custom Antigravity side-pane file viewer that automatically renders clicked HTML, PowerPoint, Word, Excel/CSV, PDF, and image/SVG files with Ctrl+wheel zoom and Space+drag panning.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2464,7 +2474,7 @@ async function handleRequest(req) {
         {
           uri: VIEWER_RESOURCE_URI,
           name: "Rich File Preview Viewer",
-          description: "Single-file MCP App viewer for HTML, PPTX/PPT, DOCX/DOC, and Excel/CSV files.",
+          description: "Single-file MCP App viewer for HTML, PDF, Image/SVG, PPTX/PPT, DOCX/DOC, and Excel/CSV files.",
           mimeType: VIEWER_MIME,
           _meta: VIEWER_RESOURCE_META,
         },
