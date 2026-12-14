@@ -786,6 +786,23 @@ html, body {
   transform: none !important;
 }
 
+/* Space + Drag hand-pan cursor & selection guard */
+body.rp-space-pan [data-rp-pan-target="1"],
+body.rp-space-pan [data-rp-pan-target="1"] * {
+  cursor: grab !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -webkit-user-drag: none !important;
+}
+
+body.rp-space-pan-dragging,
+body.rp-space-pan-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -webkit-user-drag: none !important;
+}
+
 .html-iframe {
   width: 100%;
   height: 100%;

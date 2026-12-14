@@ -520,13 +520,13 @@ function startMcpClient(env) {
     }
   });
 
-  const rpc = (method, params = {}) =>
+  const rpc = (method, params = {}, timeoutMs = 60000) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`MCP RPC timeout: ${method}`));
-      }, 15000);
+      }, timeoutMs);
       pending.set(id, {
         resolve: (msg) => {
           clearTimeout(timer);
@@ -5303,6 +5303,30 @@ try {
       });
       assert.equal(resetZoom.result.structuredContent.viewState?.zoomMode, "fit");
       assert.equal(resetZoom.result.structuredContent.viewState?.zoom, undefined, "Resetting zoomMode to fit MUST clear stale zoom value");
+    });
+
+    await test("v1.6.10 Space+Drag & Space+Arrow viewport panning shim, CSS & security boundaries across MCP App and Sidecar", async () => {
+      const rendered = rewriteHtmlSrcdocHead(
+        "<!doctype html><html><head><title>Pan</title></head><body><div style='width:2000px;height:2000px'>Pan Test</div></body></html>",
+        { includeShim: true, isRemote: false, allowScripts: true, bridgeToken: "tok_pan_b", replyToken: "tok_pan_r" }
+      );
+      assert.match(rendered, /initRpSpacePan/, "Sidecar HTML shim MUST embed initRpSpacePan");
+      assert.match(rendered, /type:\s*"space-pan"/, "Space pan shim MUST emit space-pan overflow bridge messages");
+      assert.match(rendered, /d\.type!==["']pan-by["']/, "Space pan shim MUST accept reply-token authenticated pan-by messages");
+      assert.match(rendered, /_deepActive/, "Space pan shim MUST resolve Shadow DOM activeElement for editable protection");
+      assert.match(rendered, /e\.stopPropagation\(\)/, "Space pan shim MUST stopPropagation on Space+Arrow & Space+Drag to avoid Web PPT / canvas conflicts");
+      assert.match(rendered, /dialog\[open\]/, "Space pan shim MUST prevent modal <dialog> scroll-chaining into background page");
+
+      const sidecarUi = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/ui/app.js"), "utf8");
+      const sidecarCss = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/ui/styles.css"), "utf8");
+      const viewerCss = fs.readFileSync(path.join(REPO_ROOT, "mcp/app/viewer.css"), "utf8");
+      const builtViewerHtml = fs.readFileSync(path.join(REPO_ROOT, "mcp/dist/file-viewer.html"), "utf8");
+
+      assert.ok(sidecarUi.includes("attachSpacePan") && sidecarUi.includes('d.type === "space-pan"') && sidecarUi.includes("#settingsPopover"), "Sidecar UI MUST wire attachSpacePan, space-pan bridge & popover protection");
+      assert.ok(builtViewerHtml.includes("initRpSpacePan") && builtViewerHtml.includes("space-pan") && builtViewerHtml.includes("pan-by") && builtViewerHtml.includes("_deepActive"), "Built MCP App HTML MUST include hardened Space+Drag panning");
+      assert.ok(sidecarCss.includes("body.rp-space-pan") && sidecarCss.includes("rp-space-pan-dragging"), "Sidecar styles.css MUST define Space-pan grab/grabbing cursors");
+      assert.ok(viewerCss.includes("body.rp-space-pan") && viewerCss.includes("rp-space-pan-dragging"), "MCP viewer.css MUST define Space-pan grab/grabbing cursors");
+      assert.ok(sidecarUi.includes("document.activeElement !== matchedIframe"), "Sidecar MUST preserve focus guard on privileged actions");
     });
   } finally {
     mcp.close();

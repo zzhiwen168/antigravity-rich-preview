@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.9" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.10" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -595,7 +595,7 @@ function syncSettingsUi() {
   }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.9";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.10";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -765,6 +765,240 @@ function createCtrlWheelZoomHandler(onStep) {
   };
 }
 
+function getDeepActiveElement() {
+  let a = document.activeElement;
+  try {
+    while (a && a.shadowRoot && a.shadowRoot.activeElement && a.shadowRoot.activeElement !== a) {
+      a = a.shadowRoot.activeElement;
+    }
+  } catch {
+    // ignore
+  }
+  return a;
+}
+
+function isSpacePanEditable(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "SELECT") return true;
+  if (tag === "TEXTAREA") return !el.readOnly;
+  return Boolean(
+    el.closest?.(
+      "input, select, #settingsPopover, #fileContextMenu, .file-item, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']"
+    )
+  );
+}
+
+const spacePanState = {
+  held: false,
+  dragging: false,
+  usedPan: false,
+  repeated: false,
+  suppressClickUntil: 0,
+  targets: new Set(),
+  activeStopDrag: null,
+};
+
+function setSpacePanHeld(next) {
+  if (spacePanState.held === next) return;
+  spacePanState.held = next;
+  document.body?.classList.toggle("rp-space-pan", next);
+  for (const t of spacePanState.targets) {
+    try {
+      t.onToggle?.(next);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function resetSpacePan() {
+  if (typeof spacePanState.activeStopDrag === "function") {
+    try {
+      spacePanState.activeStopDrag();
+    } catch {
+      // ignore
+    }
+  }
+  spacePanState.dragging = false;
+  document.body?.classList.remove("rp-space-pan-dragging");
+  setSpacePanHeld(false);
+}
+
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (!e || e.defaultPrevented) return;
+    if (spacePanState.held && e.key === "Escape") {
+      resetSpacePan();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code === "Space" || e.key === " ") {
+      if (spacePanState.targets.size === 0) return;
+      const firstTarget = typeof e.composedPath === "function" ? e.composedPath()[0] : e.target;
+      if (isSpacePanEditable(firstTarget) || isSpacePanEditable(e.target) || isSpacePanEditable(getDeepActiveElement())) return;
+      e.preventDefault();
+      if (!spacePanState.held) {
+        spacePanState.usedPan = false;
+        spacePanState.repeated = false;
+        setSpacePanHeld(true);
+      } else if (e.repeat) {
+        spacePanState.repeated = true;
+      }
+      return;
+    }
+    if (
+      spacePanState.held &&
+      (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight")
+    ) {
+      let target = null;
+      for (const t of spacePanState.targets) {
+        if (!t.isActive || t.isActive()) {
+          target = t;
+          break;
+        }
+      }
+      if (!target) return;
+      e.preventDefault();
+      e.stopPropagation();
+      spacePanState.usedPan = true;
+      const dx = e.key === "ArrowLeft" ? 90 : e.key === "ArrowRight" ? -90 : 0;
+      const dy = e.key === "ArrowUp" ? 90 : e.key === "ArrowDown" ? -90 : 0;
+      target.pan(dx, dy, null);
+    }
+  },
+  true
+);
+window.addEventListener(
+  "keyup",
+  (e) => {
+    if (!e) return;
+    if (e.code === "Space" || e.key === " ") {
+      if (!spacePanState.held) return;
+      const wasUsed = spacePanState.usedPan || spacePanState.repeated;
+      const tapCbs = [];
+      if (!wasUsed) {
+        for (const t of spacePanState.targets) {
+          if (typeof t.onSpaceTap === "function" && (!t.isActive || t.isActive())) {
+            tapCbs.push(t.onSpaceTap);
+          }
+        }
+      }
+      resetSpacePan();
+      for (const cb of tapCbs) {
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  },
+  true
+);
+window.addEventListener("blur", resetSpacePan);
+window.addEventListener("contextmenu", resetSpacePan, true);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) resetSpacePan();
+});
+document.addEventListener(
+  "click",
+  (e) => {
+    if (performance.now() < spacePanState.suppressClickUntil) {
+      spacePanState.suppressClickUntil = 0;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  },
+  true
+);
+
+function attachSpacePan(scrollEl, { onPan = null, onToggle = null, isActive = null, onSpaceTap = null } = {}) {
+  if (!scrollEl) return () => {};
+  scrollEl.dataset.rpPanTarget = "1";
+  const pan = (dx, dy, meta) => {
+    if (typeof onPan === "function") {
+      onPan(dx, dy, meta);
+    } else {
+      scrollEl.scrollLeft -= dx;
+      scrollEl.scrollTop -= dy;
+    }
+  };
+  let dragging = false;
+  let moved = false;
+  let sx = 0;
+  let sy = 0;
+  let lx = 0;
+  let ly = 0;
+  const onMove = (e) => {
+    if (!dragging) return;
+    if ((e.buttons & 1) === 0) {
+      stopDrag();
+      return;
+    }
+    const dx = e.clientX - lx;
+    const dy = e.clientY - ly;
+    lx = e.clientX;
+    ly = e.clientY;
+    if (dx === 0 && dy === 0) return;
+    if (Math.abs(e.clientX - sx) > 2 || Math.abs(e.clientY - sy) > 2) {
+      moved = true;
+      spacePanState.usedPan = true;
+    }
+    pan(dx, dy, { clientX: sx, clientY: sy });
+  };
+  const stopDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    spacePanState.dragging = false;
+    if (spacePanState.activeStopDrag === stopDrag) spacePanState.activeStopDrag = null;
+    window.removeEventListener("pointermove", onMove, true);
+    window.removeEventListener("pointerup", stopDrag, true);
+    window.removeEventListener("pointercancel", stopDrag, true);
+    document.body?.classList.remove("rp-space-pan-dragging");
+    if (moved) spacePanState.suppressClickUntil = performance.now() + 140;
+    moved = false;
+  };
+  const onDown = (e) => {
+    if (!spacePanState.held || e.button !== 0 || e.isPrimary === false) return;
+    e.preventDefault();
+    dragging = true;
+    moved = false;
+    sx = lx = e.clientX;
+    sy = ly = e.clientY;
+    spacePanState.dragging = true;
+    spacePanState.activeStopDrag = stopDrag;
+    document.body?.classList.add("rp-space-pan-dragging");
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", stopDrag, true);
+    window.addEventListener("pointercancel", stopDrag, true);
+  };
+  scrollEl.addEventListener("pointerdown", onDown);
+  const entry = { el: scrollEl, pan, onToggle, isActive, onSpaceTap };
+  spacePanState.targets.add(entry);
+  if (spacePanState.held) {
+    try {
+      onToggle?.(true);
+    } catch {
+      // ignore
+    }
+  }
+  return () => {
+    stopDrag();
+    scrollEl.removeEventListener("pointerdown", onDown);
+    delete scrollEl.dataset.rpPanTarget;
+    spacePanState.targets.delete(entry);
+    try {
+      onToggle?.(false);
+    } catch {
+      // ignore
+    }
+    if (spacePanState.targets.size === 0 && spacePanState.held) resetSpacePan();
+  };
+}
+
 function applySavedViewStateToTab(tab, vs) {
   if (!tab) return;
   tab.viewState = vs && typeof vs === "object" ? { ...vs } : {};
@@ -875,6 +1109,7 @@ function createTabSession(filePath, mode = "auto") {
     captureViewState: null,
     restoreViewState: null,
     applyWheelZoom: null,
+    applySpacePan: null,
     paneEl,
     headerEl,
     toolbarEl,
@@ -956,6 +1191,7 @@ function clearPaneViewer(tab) {
   tab.captureViewState = null;
   tab.restoreViewState = null;
   tab.applyWheelZoom = null;
+  tab.applySpacePan = null;
   if (typeof tab.cleanup === "function") {
     try {
       tab.cleanup();
@@ -1530,7 +1766,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.9")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.10")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -2455,7 +2691,11 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
       pre.style.zoom = srcZoom === 1 ? "" : String(srcZoom);
     });
     scroll.addEventListener("wheel", onSrcWheel, { passive: false });
-    tab.cleanup = () => scroll.removeEventListener("wheel", onSrcWheel);
+    const disposeSrcPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
+    tab.cleanup = () => {
+      disposeSrcPan();
+      scroll.removeEventListener("wheel", onSrcWheel);
+    };
     return;
   }
 
@@ -2683,12 +2923,23 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   };
   tab.restoreViewState = restoreHtmlView;
   tab.applyWheelZoom = (delta, fromIframe = false) => stepHtmlZoom(delta, fromIframe);
+  tab.applySpacePan = (dx, dy) => {
+    const s = Math.max(0.1, lastScale || 1);
+    wrap.scrollLeft -= dx * s;
+    wrap.scrollTop -= dy * s;
+  };
   const onWrapWheel = createCtrlWheelZoomHandler((step) => stepHtmlZoom(step, false));
   wrap.addEventListener("wheel", onWrapWheel, { passive: false });
 
-  // For scriptless sandbox="" iframes (remote default / JS: 关), wheel events inside the iframe do not bubble;
-  // temporarily passing pointer-events through while Ctrl/Meta is held lets Ctrl+wheel hit wrap natively without relaxing sandbox=""!
-  // Self-heals on keyup, blur, contextmenu, visibilitychange, and any non-modifier pointer/wheel event so interaction can NEVER get stuck!
+  // Coordinate temporary pointer-events pass-through on the iframe cleanly for:
+  // 1) Ctrl/Meta held over scriptless sandbox="" iframes (remote default / JS: 关) so Ctrl+wheel reaches wrap
+  // 2) Space held in parent window over ANY HTML iframe so Space+drag pans outer + inner seamlessly
+  // Self-heals on keyup, blur, contextmenu, visibilitychange, and any non-modifier pointer/wheel event.
+  let htmlModPass = false;
+  let htmlSpacePass = false;
+  const syncHtmlPass = () => {
+    iframe.style.pointerEvents = htmlModPass || htmlSpacePass ? "none" : "";
+  };
   let onModKeyDown = null;
   let onModKeyUp = null;
   let onModReset = null;
@@ -2697,23 +2948,30 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   if (!effectiveAllowScripts) {
     onModKeyDown = (e) => {
       if (e.key === "Control" || e.key === "Meta" || e.ctrlKey || e.metaKey) {
-        iframe.style.pointerEvents = "none";
+        htmlModPass = true;
+        syncHtmlPass();
       }
     };
     onModKeyUp = (e) => {
       if (!e.ctrlKey && !e.metaKey) {
-        iframe.style.pointerEvents = "";
+        htmlModPass = false;
+        syncHtmlPass();
       }
     };
     onModReset = () => {
-      iframe.style.pointerEvents = "";
+      htmlModPass = false;
+      syncHtmlPass();
     };
     onVisReset = () => {
-      if (document.hidden) iframe.style.pointerEvents = "";
+      if (document.hidden) {
+        htmlModPass = false;
+        syncHtmlPass();
+      }
     };
     onModHeal = (e) => {
-      if (!e.ctrlKey && !e.metaKey && iframe.style.pointerEvents === "none") {
-        iframe.style.pointerEvents = "";
+      if (!e.ctrlKey && !e.metaKey && htmlModPass) {
+        htmlModPass = false;
+        syncHtmlPass();
       }
     };
     window.addEventListener("keydown", onModKeyDown, true);
@@ -2725,6 +2983,35 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
     wrap.addEventListener("pointermove", onModHeal, { passive: true });
     wrap.addEventListener("wheel", onModHeal, { passive: true });
   }
+  const disposeHtmlPan = attachSpacePan(wrap, {
+    isActive: () => appState.activeTabId === tab.id,
+    onToggle: (active) => {
+      htmlSpacePass = Boolean(active);
+      syncHtmlPass();
+    },
+    onPan: (dx, dy, meta) => {
+      const prevL = wrap.scrollLeft;
+      const prevT = wrap.scrollTop;
+      wrap.scrollLeft = prevL - dx;
+      wrap.scrollTop = prevT - dy;
+      const remX = dx - (prevL - wrap.scrollLeft);
+      const remY = dy - (prevT - wrap.scrollTop);
+      if ((Math.abs(remX) > 0.5 || Math.abs(remY) > 0.5) && iframe.contentWindow && iframe._rpReplyToken) {
+        const scale = Math.max(0.1, lastScale || 1);
+        const rect = iframe.getBoundingClientRect();
+        const innerX = meta && Number.isFinite(meta.clientX) ? (meta.clientX - rect.left) / scale : undefined;
+        const innerY = meta && Number.isFinite(meta.clientY) ? (meta.clientY - rect.top) / scale : undefined;
+        try {
+          iframe.contentWindow.postMessage(
+            { __rpReply: iframe._rpReplyToken, type: "pan-by", dx: remX / scale, dy: remY / scale, clientX: innerX, clientY: innerY },
+            "*"
+          );
+        } catch {
+          // ignore
+        }
+      }
+    },
+  });
 
   applyScale();
   requestAnimationFrame(() => {
@@ -2734,6 +3021,7 @@ function renderHtmlViewer(tab, data, meta, isRefresh) {
   const ro = new ResizeObserver(applyScale);
   ro.observe(wrap);
   tab.cleanup = () => {
+    disposeHtmlPan();
     wrap.removeEventListener("scroll", onWrapScroll);
     wrap.removeEventListener("wheel", onWrapWheel);
     if (onModKeyDown) window.removeEventListener("keydown", onModKeyDown, true);
@@ -3024,9 +3312,9 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
   }
 
   const onKeyDown = (e) => {
-    if (appState.activeTabId !== tab.id) return;
+    if (appState.activeTabId !== tab.id || spacePanState.held) return;
     if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
-    if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+    if (e.key === "ArrowRight" || e.key === "PageDown") {
       e.preventDefault();
       goTo(st.pptSlideIdx + 1);
     } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
@@ -3043,6 +3331,10 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
 
   const onPptWheel = createCtrlWheelZoomHandler((step) => stepPptZoom(step));
   layout.addEventListener("wheel", onPptWheel, { passive: false });
+  const disposePptPan = attachSpacePan(stageEl, {
+    isActive: () => appState.activeTabId === tab.id,
+    onSpaceTap: () => goTo(st.pptSlideIdx + 1),
+  });
   window.addEventListener("keydown", onKeyDown);
   const ro = new ResizeObserver(updateSlideLayout);
   ro.observe(stageEl);
@@ -3062,6 +3354,7 @@ function renderPptViewer(tab, data, meta, myGen = tab.loadGen) {
   };
 
   tab.cleanup = () => {
+    disposePptPan();
     layout.removeEventListener("wheel", onPptWheel);
     window.removeEventListener("keydown", onKeyDown);
     ro.disconnect();
@@ -3259,7 +3552,9 @@ async function renderDocxViewer(tab, data, meta, myGen = tab.loadGen) {
   }, 180);
   const ro = new ResizeObserver(applyScale);
   ro.observe(scroll);
+  const disposeDocxPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
   tab.cleanup = () => {
+    disposeDocxPan();
     clearTimeout(docxSettleTimer);
     scroll.removeEventListener("wheel", onDocxWheel);
     scroll.removeEventListener("wheel", markDocxUser);
@@ -3417,8 +3712,10 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
 
   const onPdfWheel = createCtrlWheelZoomHandler((step) => stepPdfZoom(step, false));
   scroll.addEventListener("wheel", onPdfWheel, { passive: false });
+  const disposePdfPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
 
   tab.cleanup = () => {
+    disposePdfPan();
     cancelled = true;
     renderGen++;
     clearTimeout(resizeTimer);
@@ -4379,7 +4676,9 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
     }
   };
 
+  const disposeXlPan = attachSpacePan(gridScroll, { isActive: () => appState.activeTabId === tab.id });
   tab.cleanup = () => {
+    disposeXlPan();
     clearTimeout(searchTimer);
     gridScroll.removeEventListener("wheel", onXlWheel);
     gridScroll.removeEventListener("scroll", onXlScroll);
@@ -4467,7 +4766,9 @@ function renderMarkdownViewer(tab, data, meta) {
       const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
       if (sy > 0) scroll.scrollTop = sy;
     };
+    const disposeMdSrcPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
     tab.cleanup = () => {
+      disposeMdSrcPan();
       scroll.removeEventListener("wheel", onSrcWheel);
       scroll.removeEventListener("scroll", onSrcScroll);
     };
@@ -4625,7 +4926,9 @@ function renderMarkdownViewer(tab, data, meta) {
     const sy = Math.max(0, Math.round(Number(tab.viewState?.scrollY) || 0));
     if (sy > 0) scroll.scrollTop = sy;
   };
+  const disposeMdPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
   tab.cleanup = () => {
+    disposeMdPan();
     scroll.removeEventListener("wheel", onMdWheel);
     scroll.removeEventListener("scroll", onMdScroll);
   };
@@ -4687,7 +4990,11 @@ function renderImageViewer(tab, data, meta) {
       pre.style.zoom = svgSrcZoom === 1 ? "" : String(svgSrcZoom);
     });
     scroll.addEventListener("wheel", onSvgSrcWheel, { passive: false });
-    tab.cleanup = () => scroll.removeEventListener("wheel", onSvgSrcWheel);
+    const disposeSvgSrcPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
+    tab.cleanup = () => {
+      disposeSvgSrcPan();
+      scroll.removeEventListener("wheel", onSvgSrcWheel);
+    };
     return;
   }
 
@@ -4773,7 +5080,9 @@ function renderImageViewer(tab, data, meta) {
       ...(typeof st.imgZoom === "number" ? { zoom: st.imgZoom } : {}),
     };
   };
+  const disposeImgPan = attachSpacePan(stage, { isActive: () => appState.activeTabId === tab.id });
   tab.cleanup = () => {
+    disposeImgPan();
     img.removeEventListener("load", applyImgZoomAndUi);
     stage.removeEventListener("wheel", onImgWheel);
   };
@@ -4864,7 +5173,9 @@ function renderTextViewer(tab, data, meta) {
     if (sy > 0) scroll.scrollTop = sy;
     if (sx > 0) scroll.scrollLeft = sx;
   };
+  const disposeTextPan = attachSpacePan(scroll, { isActive: () => appState.activeTabId === tab.id });
   tab.cleanup = () => {
+    disposeTextPan();
     scroll.removeEventListener("wheel", onTextWheel);
     scroll.removeEventListener("scroll", onTextScroll);
   };
@@ -4979,7 +5290,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.9"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.10"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;
@@ -5276,6 +5587,26 @@ window.addEventListener("message", (ev) => {
     lastSidecarBridgeZoomAt = now;
     const clampedDelta = Math.max(-0.25, Math.min(0.25, rawDelta));
     zTab.applyWheelZoom(clampedDelta, true);
+    return;
+  }
+  // Nonce-authenticated Space + Drag / Arrow outer-pan overflow from a visible interactive HTML iframe
+  if (d.type === "space-pan") {
+    if (document.hidden) return;
+    let pTab = null;
+    for (const t of getVisibleTabs()) {
+      const ifr = t.mountEl?.querySelector("iframe.html-iframe");
+      if (ifr && ifr.contentWindow && ifr.contentWindow === ev.source && ifr._rpBridgeToken === d.__rpBridge) {
+        pTab = t;
+        break;
+      }
+    }
+    if (!pTab || typeof pTab.applySpacePan !== "function") return;
+    const rawDx = Number(d.dx);
+    const rawDy = Number(d.dy);
+    const dx = Number.isFinite(rawDx) ? Math.max(-500, Math.min(500, rawDx)) : 0;
+    const dy = Number.isFinite(rawDy) ? Math.max(-500, Math.min(500, rawDy)) : 0;
+    if (dx === 0 && dy === 0) return;
+    pTab.applySpacePan(dx, dy);
     return;
   }
   // Strictly accept privileged actions ONLY from a currently visible & focused HTML iframe (never background tabs or unfocused panes!)

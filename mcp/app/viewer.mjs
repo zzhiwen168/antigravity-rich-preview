@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.9";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.10";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -147,6 +147,7 @@ const state = {
   lastViewStateFlushSig: "",
   htmlStageScrollHandler: null,
   htmlStageWheelHandler: null,
+  htmlStagePanDispose: null,
 };
 
 const PassthroughSchema = {
@@ -1055,6 +1056,238 @@ function createCtrlWheelZoomHandler(onStep) {
   };
 }
 
+function getDeepActiveElement() {
+  let a = document.activeElement;
+  try {
+    while (a && a.shadowRoot && a.shadowRoot.activeElement && a.shadowRoot.activeElement !== a) {
+      a = a.shadowRoot.activeElement;
+    }
+  } catch {
+    // ignore
+  }
+  return a;
+}
+
+function isSpacePanEditable(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "SELECT") return true;
+  if (tag === "TEXTAREA") return !el.readOnly;
+  return Boolean(
+    el.closest?.("input, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']")
+  );
+}
+
+const spacePanState = {
+  held: false,
+  dragging: false,
+  usedPan: false,
+  repeated: false,
+  suppressClickUntil: 0,
+  targets: new Set(),
+  activeStopDrag: null,
+};
+
+function setSpacePanHeld(next) {
+  if (spacePanState.held === next) return;
+  spacePanState.held = next;
+  document.body?.classList.toggle("rp-space-pan", next);
+  for (const t of spacePanState.targets) {
+    try {
+      t.onToggle?.(next);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function resetSpacePan() {
+  if (typeof spacePanState.activeStopDrag === "function") {
+    try {
+      spacePanState.activeStopDrag();
+    } catch {
+      // ignore
+    }
+  }
+  spacePanState.dragging = false;
+  document.body?.classList.remove("rp-space-pan-dragging");
+  setSpacePanHeld(false);
+}
+
+nativeWinAddEvt(
+  "keydown",
+  (e) => {
+    if (!e || e.defaultPrevented) return;
+    if (spacePanState.held && e.key === "Escape") {
+      resetSpacePan();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code === "Space" || e.key === " ") {
+      if (state.htmlSourceOpen || spacePanState.targets.size === 0) return;
+      const firstTarget = typeof e.composedPath === "function" ? e.composedPath()[0] : e.target;
+      if (isSpacePanEditable(firstTarget) || isSpacePanEditable(e.target) || isSpacePanEditable(getDeepActiveElement())) return;
+      e.preventDefault();
+      if (!spacePanState.held) {
+        spacePanState.usedPan = false;
+        spacePanState.repeated = false;
+        setSpacePanHeld(true);
+      } else if (e.repeat) {
+        spacePanState.repeated = true;
+      }
+      return;
+    }
+    if (
+      spacePanState.held &&
+      (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight")
+    ) {
+      let target = null;
+      for (const t of spacePanState.targets) {
+        if (!t.isActive || t.isActive()) {
+          target = t;
+          break;
+        }
+      }
+      if (!target) return;
+      e.preventDefault();
+      e.stopPropagation();
+      spacePanState.usedPan = true;
+      const dx = e.key === "ArrowLeft" ? 90 : e.key === "ArrowRight" ? -90 : 0;
+      const dy = e.key === "ArrowUp" ? 90 : e.key === "ArrowDown" ? -90 : 0;
+      target.pan(dx, dy, null);
+    }
+  },
+  true
+);
+nativeWinAddEvt(
+  "keyup",
+  (e) => {
+    if (!e) return;
+    if (e.code === "Space" || e.key === " ") {
+      if (!spacePanState.held) return;
+      const wasUsed = spacePanState.usedPan || spacePanState.repeated;
+      const tapCbs = [];
+      if (!wasUsed) {
+        for (const t of spacePanState.targets) {
+          if (typeof t.onSpaceTap === "function" && (!t.isActive || t.isActive())) {
+            tapCbs.push(t.onSpaceTap);
+          }
+        }
+      }
+      resetSpacePan();
+      for (const cb of tapCbs) {
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  },
+  true
+);
+nativeWinAddEvt("blur", resetSpacePan);
+nativeWinAddEvt("contextmenu", resetSpacePan, true);
+nativeDocAddEvt("visibilitychange", () => {
+  if (document.hidden) resetSpacePan();
+});
+nativeDocAddEvt(
+  "click",
+  (e) => {
+    if (performance.now() < spacePanState.suppressClickUntil) {
+      spacePanState.suppressClickUntil = 0;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  },
+  true
+);
+
+function attachSpacePan(scrollEl, { onPan = null, onToggle = null, isActive = null, onSpaceTap = null } = {}) {
+  if (!scrollEl) return () => {};
+  scrollEl.dataset.rpPanTarget = "1";
+  const pan = (dx, dy, meta) => {
+    if (typeof onPan === "function") {
+      onPan(dx, dy, meta);
+    } else {
+      scrollEl.scrollLeft -= dx;
+      scrollEl.scrollTop -= dy;
+    }
+  };
+  let dragging = false;
+  let moved = false;
+  let sx = 0;
+  let sy = 0;
+  let lx = 0;
+  let ly = 0;
+  const onMove = (e) => {
+    if (!dragging) return;
+    if ((e.buttons & 1) === 0) {
+      stopDrag();
+      return;
+    }
+    const dx = e.clientX - lx;
+    const dy = e.clientY - ly;
+    lx = e.clientX;
+    ly = e.clientY;
+    if (dx === 0 && dy === 0) return;
+    if (Math.abs(e.clientX - sx) > 2 || Math.abs(e.clientY - sy) > 2) {
+      moved = true;
+      spacePanState.usedPan = true;
+    }
+    pan(dx, dy, { clientX: sx, clientY: sy });
+  };
+  const stopDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    spacePanState.dragging = false;
+    if (spacePanState.activeStopDrag === stopDrag) spacePanState.activeStopDrag = null;
+    nativeWinRemEvt("pointermove", onMove, true);
+    nativeWinRemEvt("pointerup", stopDrag, true);
+    nativeWinRemEvt("pointercancel", stopDrag, true);
+    document.body?.classList.remove("rp-space-pan-dragging");
+    if (moved) spacePanState.suppressClickUntil = performance.now() + 140;
+    moved = false;
+  };
+  const onDown = (e) => {
+    if (!spacePanState.held || e.button !== 0 || e.isPrimary === false) return;
+    e.preventDefault();
+    dragging = true;
+    moved = false;
+    sx = lx = e.clientX;
+    sy = ly = e.clientY;
+    spacePanState.dragging = true;
+    spacePanState.activeStopDrag = stopDrag;
+    document.body?.classList.add("rp-space-pan-dragging");
+    nativeWinAddEvt("pointermove", onMove, true);
+    nativeWinAddEvt("pointerup", stopDrag, true);
+    nativeWinAddEvt("pointercancel", stopDrag, true);
+  };
+  scrollEl.addEventListener("pointerdown", onDown);
+  const entry = { el: scrollEl, pan, onToggle, isActive, onSpaceTap };
+  spacePanState.targets.add(entry);
+  if (spacePanState.held) {
+    try {
+      onToggle?.(true);
+    } catch {
+      // ignore
+    }
+  }
+  return () => {
+    stopDrag();
+    scrollEl.removeEventListener("pointerdown", onDown);
+    delete scrollEl.dataset.rpPanTarget;
+    spacePanState.targets.delete(entry);
+    try {
+      onToggle?.(false);
+    } catch {
+      // ignore
+    }
+    if (spacePanState.targets.size === 0 && spacePanState.held) resetSpacePan();
+  };
+}
+
 function applySavedViewStateToDefaults(vs) {
   state.savedViewState = vs && typeof vs === "object" ? { ...vs } : null;
   state.liveViewState = vs && typeof vs === "object" ? { ...vs } : {};
@@ -1584,6 +1817,209 @@ function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "", initialVi
       _last=now;
       try{_post({__rpBridge:_bt,type:"wheel-zoom",delta:step},"*");}catch{}
     },{passive:false});
+  })();
+  /* Space + Drag (and Space + Arrow keys) viewport panning inside interactive HTML iframe */
+  (function initRpSpacePan(){
+    var _remW=window.removeEventListener.bind(window),_addD=document.addEventListener.bind(document),_now=Date.now,_abs=Math.abs,_getCS=window.getComputedStyle.bind(window),_scrollTo=typeof window.scrollTo==="function"?window.scrollTo.bind(window):null;
+    var _held=false,_drag=false,_moved=false,_lx=0,_ly=0,_sx=0,_sy=0,_elX=null,_elY=null,_suppressUntil=0,_styleDone=false,_pbFx=0,_pbFy=0;
+    function _ensureStyle(){
+      if(_styleDone)return;
+      try{
+        var head=document.head||document.documentElement;
+        if(!head)return;
+        var st=document.createElement("style");
+        st.setAttribute("data-rp-pan-style","1");
+        st.textContent='html[data-rp-pan="grab"],html[data-rp-pan="grab"] *{cursor:grab!important;user-select:none!important;-webkit-user-select:none!important;-webkit-user-drag:none!important;}html[data-rp-pan="grabbing"],html[data-rp-pan="grabbing"] *{cursor:grabbing!important;user-select:none!important;-webkit-user-select:none!important;-webkit-user-drag:none!important;}';
+        head.appendChild(st);
+        _styleDone=true;
+      }catch{}
+    }
+    function _setAttr(v){
+      try{
+        var de=document.documentElement;
+        if(!de)return;
+        if(v){_ensureStyle();de.setAttribute("data-rp-pan",v);}
+        else de.removeAttribute("data-rp-pan");
+      }catch{}
+    }
+    function _deepActive(){
+      var a=document.activeElement;
+      try{while(a&&a.shadowRoot&&a.shadowRoot.activeElement&&a.shadowRoot.activeElement!==a)a=a.shadowRoot.activeElement;}catch{}
+      return a;
+    }
+    function _isEdit(el){
+      if(!el||el.nodeType!==1)return false;
+      if(el.isContentEditable)return true;
+      var t=el.tagName;
+      if(t==="INPUT"||t==="SELECT"||t==="VIDEO"||t==="AUDIO")return true;
+      if(t==="TEXTAREA")return !el.readOnly;
+      try{return Boolean(el.closest&&el.closest("input,select,video,audio,[contenteditable=''],[contenteditable='true'],[contenteditable='plaintext-only']"));}catch{return false;}
+    }
+    function _findPair(x,y){
+      var root=document.scrollingElement||document.documentElement||document.body;
+      var elX=root,elY=root;
+      try{
+        var px=typeof x==="number"&&Number.isFinite(x)?x:(window.innerWidth||0)/2;
+        var py=typeof y==="number"&&Number.isFinite(y)?y:(window.innerHeight||0)/2;
+        if(px>0&&py>0&&document.elementFromPoint){
+          var cur=document.elementFromPoint(px,py);
+          while(cur&&cur.shadowRoot&&typeof cur.shadowRoot.elementFromPoint==="function"){
+            var inner=cur.shadowRoot.elementFromPoint(px,py);
+            if(!inner||inner===cur)break;
+            cur=inner;
+          }
+          var fx=null,fy=null;
+          while(cur&&cur.nodeType===1&&cur!==root&&cur!==document.documentElement){
+            if(cur.id!=="__rp_hscroll_host__"){
+              var cs=_getCS(cur);
+              if(!fx&&cur.scrollWidth>cur.clientWidth+2&&/(?:auto|scroll|overlay)/.test(cs.overflowX||""))fx=cur;
+              if(!fy&&cur.scrollHeight>cur.clientHeight+2&&/(?:auto|scroll|overlay)/.test(cs.overflowY||""))fy=cur;
+              if(fx&&fy)break;
+            }
+            cur=cur.parentElement||(cur.getRootNode&&cur.getRootNode().host)||null;
+          }
+          if(fx)elX=fx;
+          if(fy)elY=fy;
+        }
+      }catch{}
+      return {x:elX,y:elY};
+    }
+    function _winScrollInstant(left,top){
+      if(_scrollTo){try{_scrollTo({left:left,top:top,behavior:"instant"});return;}catch{try{_scrollTo(left,top);return;}catch{}}}
+      var root=document.scrollingElement||document.documentElement;
+      if(root){root.scrollLeft=left;root.scrollTop=top;}
+    }
+    function _scrollElInstant(el,left,top){
+      try{if(typeof el.scrollTo==="function"){el.scrollTo({left:left,top:top,behavior:"instant"});return;}}catch{}
+      el.scrollLeft=left;el.scrollTop=top;
+    }
+    function _panLocal(dx,dy,elX,elY){
+      var root=document.scrollingElement||document.documentElement||document.body;
+      var tx=elX||root,ty=elY||root,remX=dx,remY=dy;
+      var inModal=false;
+      try{inModal=Boolean((tx&&tx.closest&&tx.closest("dialog[open]"))||(ty&&ty.closest&&ty.closest("dialog[open]")));}catch{}
+      try{
+        if(dx!==0&&tx){
+          var pl=tx===root?(window.scrollX||tx.scrollLeft||0):(tx.scrollLeft||0);
+          if(tx===root){_winScrollInstant(pl-dx,window.scrollY||0);}else{_scrollElInstant(tx,pl-dx,tx.scrollTop||0);}
+          var nl=tx===root?(window.scrollX||tx.scrollLeft||0):(tx.scrollLeft||0);
+          remX=dx-(pl-nl);
+          if(!inModal&&tx!==root&&_abs(remX)>0.5&&root){
+            var rl=window.scrollX||root.scrollLeft||0;
+            _winScrollInstant(rl-remX,window.scrollY||0);
+            var nrl=window.scrollX||root.scrollLeft||0;
+            remX=remX-(rl-nrl);
+          }
+        }
+        if(dy!==0&&ty){
+          var pt=ty===root?(window.scrollY||ty.scrollTop||0):(ty.scrollTop||0);
+          if(ty===root){_winScrollInstant(window.scrollX||0,pt-dy);}else{_scrollElInstant(ty,ty.scrollLeft||0,pt-dy);}
+          var nt=ty===root?(window.scrollY||ty.scrollTop||0):(ty.scrollTop||0);
+          remY=dy-(pt-nt);
+          if(!inModal&&ty!==root&&_abs(remY)>0.5&&root){
+            var rt2=window.scrollY||root.scrollTop||0;
+            _winScrollInstant(window.scrollX||0,rt2-remY);
+            var nrt=window.scrollY||root.scrollTop||0;
+            remY=remY-(rt2-nrt);
+          }
+        }
+      }catch{}
+      return inModal?{remX:0,remY:0}:{remX:remX,remY:remY};
+    }
+    function _stopDrag(){
+      if(!_drag)return;
+      _drag=false;
+      _elX=null;_elY=null;
+      _remW("pointermove",_onMove,true);
+      _remW("pointerup",_onUp,true);
+      _remW("pointercancel",_onUp,true);
+      _setAttr(_held?"grab":"");
+      if(_moved)_suppressUntil=_now()+140;
+      _moved=false;
+    }
+    function _resetAll(){
+      _held=false;
+      _stopDrag();
+      _setAttr("");
+    }
+    function _emitRem(r){
+      if((_abs(r.remX)>0.5||_abs(r.remY)>0.5)&&_bt&&_post){
+        try{_post({__rpBridge:_bt,type:"space-pan",dx:Math.max(-500,Math.min(500,r.remX)),dy:Math.max(-500,Math.min(500,r.remY))},"*");}catch{}
+      }
+    }
+    function _onMove(e){
+      if(!_drag||!e||!e.isTrusted)return;
+      if((e.buttons&1)===0){_stopDrag();return;}
+      e.preventDefault();
+      e.stopPropagation();
+      var dx=e.clientX-_lx,dy=e.clientY-_ly;
+      _lx=e.clientX;_ly=e.clientY;
+      if(dx===0&&dy===0)return;
+      if(_abs(e.clientX-_sx)>2||_abs(e.clientY-_sy)>2)_moved=true;
+      _emitRem(_panLocal(dx,dy,_elX,_elY));
+    }
+    function _onUp(){_stopDrag();}
+    _addW("keydown",function(e){
+      if(!e||!e.isTrusted||e.defaultPrevented)return;
+      if(_held&&e.key==="Escape"){_resetAll();return;}
+      if(e.ctrlKey||e.metaKey||e.altKey)return;
+      if(e.code==="Space"||e.key===" "){
+        var firstTarget=typeof e.composedPath==="function"?e.composedPath()[0]:e.target;
+        if(_isEdit(firstTarget)||_isEdit(e.target)||_isEdit(_deepActive()))return;
+        e.preventDefault();
+        if(!_held){_held=true;_setAttr(_drag?"grabbing":"grab");}
+        return;
+      }
+      if(_held&&(e.key==="ArrowUp"||e.key==="ArrowDown"||e.key==="ArrowLeft"||e.key==="ArrowRight")){
+        e.preventDefault();
+        e.stopPropagation();
+        var dx=e.key==="ArrowLeft"?90:e.key==="ArrowRight"?-90:0;
+        var dy=e.key==="ArrowUp"?90:e.key==="ArrowDown"?-90:0;
+        var pair=_findPair(NaN,NaN);
+        _emitRem(_panLocal(dx,dy,pair.x,pair.y));
+      }
+    },true);
+    _addW("keyup",function(e){
+      if(!e||!e.isTrusted)return;
+      if(e.code==="Space"||e.key===" ")_resetAll();
+    },true);
+    _addW("blur",_resetAll);
+    _addW("contextmenu",_resetAll,true);
+    _addD("visibilitychange",function(){if(document.hidden)_resetAll();});
+    _addW("pointerdown",function(e){
+      if(!_held||!e||!e.isTrusted||e.button!==0||e.isPrimary===false)return;
+      e.preventDefault();
+      e.stopPropagation();
+      var pair=_findPair(e.clientX,e.clientY);
+      _elX=pair.x;_elY=pair.y;
+      _sx=_lx=e.clientX;_sy=_ly=e.clientY;_moved=false;_drag=true;
+      _setAttr("grabbing");
+      _addW("pointermove",_onMove,true);
+      _addW("pointerup",_onUp,true);
+      _addW("pointercancel",_onUp,true);
+    },true);
+    _addD("click",function(e){
+      if(_now()<_suppressUntil){_suppressUntil=0;e.preventDefault();e.stopPropagation();}
+    },true);
+    if(_rt&&_post){
+      _addW("message",function(ev){
+        try{
+          if(ev.source!==window.parent)return;
+          var d=ev.data;
+          if(!d||d.__rpReply!==_rt||d.type!=="pan-by")return;
+          var dx=Number(d.dx),dy=Number(d.dy);
+          dx=Number.isFinite(dx)?Math.max(-2000,Math.min(2000,dx)):0;
+          dy=Number.isFinite(dy)?Math.max(-2000,Math.min(2000,dy)):0;
+          _pbFx+=dx;_pbFy+=dy;
+          var ix=_pbFx>=0?Math.floor(_pbFx):Math.ceil(_pbFx);
+          var iy=_pbFy>=0?Math.floor(_pbFy):Math.ceil(_pbFy);
+          if(ix===0&&iy===0)return;
+          _pbFx-=ix;_pbFy-=iy;
+          var pair=_findPair(Number(d.clientX),Number(d.clientY));
+          _panLocal(ix,iy,pair.x,pair.y);
+        }catch{}
+      });
+    }
   })();})();<\\/script>`.replace(
     "<\\/script>",
     "</" + "script>"
@@ -2089,6 +2525,7 @@ function updateHtmlHud() {
 
   state.htmlHudShadow.getElementById("hudSrc")?.addEventListener("click", () => {
     state.htmlSourceOpen = !state.htmlSourceOpen;
+    if (state.htmlSourceOpen) resetSpacePan();
     const overlay = state.htmlHudShadow.getElementById("srcOverlay");
     const ta = state.htmlHudShadow.getElementById("srcTa");
     const saveBtn = state.htmlHudShadow.getElementById("srcSave");
@@ -2638,6 +3075,14 @@ function teardownInteractiveHtml() {
     state.htmlStageHost.removeEventListener("wheel", state.htmlStageWheelHandler);
     state.htmlStageWheelHandler = null;
   }
+  if (typeof state.htmlStagePanDispose === "function") {
+    try {
+      state.htmlStagePanDispose();
+    } catch {
+      // ignore
+    }
+    state.htmlStagePanDispose = null;
+  }
   clearTimeout(state.htmlHudToastTimer);
   state.htmlHudToastTimer = null;
   state.htmlBridgeToken = "";
@@ -2868,7 +3313,9 @@ function renderHtmlSafeStatic() {
       ta.style.fontSize = staticSrcZoom === 1 ? "" : `${Math.round(13 * staticSrcZoom * 10) / 10}px`;
     });
     ta.addEventListener("wheel", onStaticSrcWheel, { passive: false });
+    const disposeSrcPan = attachSpacePan(ta);
     state.cleanup = () => {
+      disposeSrcPan();
       ta.removeEventListener("wheel", onStaticSrcWheel);
     };
 
@@ -3057,28 +3504,40 @@ function renderHtmlSafeStatic() {
   });
   const onStaticWheel = createCtrlWheelZoomHandler((step) => stepStaticZoom(step));
   outer.addEventListener("wheel", onStaticWheel, { passive: false });
-  // While Ctrl/Meta is held over the scriptless sandbox="" iframe, temporarily pass pointer-events through
-  // so wheel events reach outer natively without ever relaxing sandbox=""!
+  // While Ctrl/Meta or Space is held over the scriptless sandbox="" iframe, temporarily pass pointer-events through
+  // so wheel zoom and Space+drag pan reach outer natively without ever relaxing sandbox=""!
   // Self-heals on keyup, blur, contextmenu, visibilitychange, and any non-modifier pointer/wheel event.
+  let staticModPass = false;
+  let staticSpacePass = false;
+  const syncStaticPass = () => {
+    frame.style.pointerEvents = staticModPass || staticSpacePass ? "none" : "";
+  };
   const onStaticModDown = (e) => {
     if (e.key === "Control" || e.key === "Meta" || e.ctrlKey || e.metaKey) {
-      frame.style.pointerEvents = "none";
+      staticModPass = true;
+      syncStaticPass();
     }
   };
   const onStaticModUp = (e) => {
     if (!e.ctrlKey && !e.metaKey) {
-      frame.style.pointerEvents = "";
+      staticModPass = false;
+      syncStaticPass();
     }
   };
   const onStaticModReset = () => {
-    frame.style.pointerEvents = "";
+    staticModPass = false;
+    syncStaticPass();
   };
   const onStaticVisReset = () => {
-    if (document.hidden) frame.style.pointerEvents = "";
+    if (document.hidden) {
+      staticModPass = false;
+      syncStaticPass();
+    }
   };
   const onStaticModHeal = (e) => {
-    if (!e.ctrlKey && !e.metaKey && frame.style.pointerEvents === "none") {
-      frame.style.pointerEvents = "";
+    if (!e.ctrlKey && !e.metaKey && staticModPass) {
+      staticModPass = false;
+      syncStaticPass();
     }
   };
   nativeWinAddEvt("keydown", onStaticModDown, true);
@@ -3089,6 +3548,12 @@ function renderHtmlSafeStatic() {
   outer.addEventListener("pointerdown", onStaticModHeal, { passive: true });
   outer.addEventListener("pointermove", onStaticModHeal, { passive: true });
   outer.addEventListener("wheel", onStaticModHeal, { passive: true });
+  const disposeStaticPan = attachSpacePan(outer, {
+    onToggle: (active) => {
+      staticSpacePass = Boolean(active);
+      syncStaticPass();
+    },
+  });
 
   const onOuterScroll = () => {
     if (document.hidden || outer.clientHeight <= 40 || outer.clientWidth <= 40) return;
@@ -3125,6 +3590,7 @@ function renderHtmlSafeStatic() {
   const ro = new ResizeObserver(applyStaticScale);
   ro.observe(outer);
   state.cleanup = () => {
+    disposeStaticPan();
     outer.removeEventListener("scroll", onOuterScroll);
     outer.removeEventListener("wheel", onStaticWheel);
     outer.removeEventListener("pointerdown", onStaticModHeal);
@@ -3266,6 +3732,20 @@ async function mountNativeHtmlDocument(isReload = false) {
       return;
     }
 
+    // Space + Drag / Arrow outer-stage pan overflow forwarded from verified interactive HTML iframe
+    if (d.type === "space-pan") {
+      if (document.hidden || state.htmlSourceOpen || !state.htmlStageHost) return;
+      const rawDx = Number(d.dx);
+      const rawDy = Number(d.dy);
+      const dx = Number.isFinite(rawDx) ? Math.max(-500, Math.min(500, rawDx)) : 0;
+      const dy = Number.isFinite(rawDy) ? Math.max(-500, Math.min(500, rawDy)) : 0;
+      if (dx === 0 && dy === 0) return;
+      const scale = virtualViewport?.scale || 1;
+      state.htmlStageHost.scrollLeft -= dx * scale;
+      state.htmlStageHost.scrollTop -= dy * scale;
+      return;
+    }
+
     const isIframeFocused = document.activeElement === iframe;
     const parentUserActive = !navigator.userActivation || Boolean(navigator.userActivation.isActive);
 
@@ -3374,6 +3854,44 @@ async function mountNativeHtmlDocument(isReload = false) {
     });
     state.htmlStageWheelHandler = onStageWheel;
     stage.addEventListener("wheel", onStageWheel, { passive: false });
+    if (typeof state.htmlStagePanDispose === "function") {
+      try {
+        state.htmlStagePanDispose();
+      } catch {
+        // ignore
+      }
+      state.htmlStagePanDispose = null;
+    }
+    state.htmlStagePanDispose = attachSpacePan(stage, {
+      isActive: () => Boolean(state.htmlMounted && !state.htmlSourceOpen),
+      onToggle: (active) => {
+        if (state.htmlSandboxFrame === iframe) {
+          iframe.style.pointerEvents = active ? "none" : "";
+        }
+      },
+      onPan: (dx, dy, meta) => {
+        const prevL = stage.scrollLeft;
+        const prevT = stage.scrollTop;
+        stage.scrollLeft = prevL - dx;
+        stage.scrollTop = prevT - dy;
+        const remX = dx - (prevL - stage.scrollLeft);
+        const remY = dy - (prevT - stage.scrollTop);
+        if ((Math.abs(remX) > 0.5 || Math.abs(remY) > 0.5) && state.htmlSandboxFrame === iframe && iframe.contentWindow && replyToken) {
+          const scale = Math.max(0.1, virtualViewport?.scale || 1);
+          const rect = iframe.getBoundingClientRect();
+          const innerX = meta && Number.isFinite(meta.clientX) ? (meta.clientX - rect.left) / scale : undefined;
+          const innerY = meta && Number.isFinite(meta.clientY) ? (meta.clientY - rect.top) / scale : undefined;
+          try {
+            iframe.contentWindow.postMessage(
+              { __rpReply: replyToken, type: "pan-by", dx: remX / scale, dy: remY / scale, clientX: innerX, clientY: innerY },
+              "*"
+            );
+          } catch {
+            // ignore
+          }
+        }
+      },
+    });
     if (initVS && (Number(initVS.outerScrollTop) > 0 || Number(initVS.outerScrollLeft) > 0)) {
       requestAnimationFrame(() => {
         if (myGen !== state.loadGen || !state.htmlMounted) return;
@@ -3758,8 +4276,9 @@ function mountPptPlayer(data, myGen = state.loadGen) {
   }
 
   const onKey = (e) => {
+    if (spacePanState.held) return;
     if (e.target && ["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
-    if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+    if (e.key === "ArrowRight" || e.key === "PageDown") {
       e.preventDefault();
       goTo(state.pptSlideIdx + 1);
     } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
@@ -3775,6 +4294,9 @@ function mountPptPlayer(data, myGen = state.loadGen) {
     savePptViewState(false);
   });
   layout.addEventListener("wheel", onPptWheel, { passive: false });
+  const disposePptPan = attachSpacePan(stage, {
+    onSpaceTap: () => goTo(state.pptSlideIdx + 1),
+  });
   window.addEventListener("keydown", onKey);
   const ro = new ResizeObserver(updateScale);
   ro.observe(stage);
@@ -3794,6 +4316,7 @@ function mountPptPlayer(data, myGen = state.loadGen) {
   };
 
   state.cleanup = () => {
+    disposePptPan();
     layout.removeEventListener("wheel", onPptWheel);
     window.removeEventListener("keydown", onKey);
     ro.disconnect();
@@ -3970,7 +4493,9 @@ async function renderDocxFast(myGen = ++state.loadGen) {
     }, 180);
     const ro = new ResizeObserver(applyScale);
     ro.observe(scroll);
+    const disposeDocxPan = attachSpacePan(scroll);
     state.cleanup = () => {
+      disposeDocxPan();
       clearTimeout(docxSettleTimer);
       scroll.removeEventListener("wheel", onDocxWheel);
       scroll.removeEventListener("wheel", markDocxUser);
@@ -4158,8 +4683,10 @@ async function fetchAndRenderChunkedPdf(meta, sourceKind, myGen = state.loadGen)
 
   const onPdfWheel = createCtrlWheelZoomHandler((step) => stepPdfZoom(step, false));
   scroll.addEventListener("wheel", onPdfWheel, { passive: false });
+  const disposePdfPan = attachSpacePan(scroll);
 
   state.cleanup = () => {
+    disposePdfPan();
     cancelled = true;
     renderGen++;
     clearTimeout(timer);
@@ -5167,7 +5694,9 @@ function mountSpreadsheetShell(initialData, myGen) {
     }
   };
 
+  const disposeXlPan = attachSpacePan(scroll);
   state.cleanup = () => {
+    disposeXlPan();
     clearTimeout(searchTimer);
     scroll.removeEventListener("scroll", onXlScroll);
     scroll.removeEventListener("wheel", onXlWheel);
@@ -5674,6 +6203,7 @@ async function renderLoadedState(myGen) {
     });
     ta.addEventListener("scroll", onTaScroll, { passive: true });
     ta.addEventListener("wheel", onTaWheel, { passive: false });
+    const disposeTaPan = attachSpacePan(ta);
     state.activeViewCapture = () => {
       if (ta.clientHeight <= 40 || ta.clientWidth <= 40) return;
       state.liveViewState = {
@@ -5688,6 +6218,7 @@ async function renderLoadedState(myGen) {
       if (sy > 0) ta.scrollTop = sy;
     };
     state.cleanup = () => {
+      disposeTaPan();
       ta.removeEventListener("scroll", onTaScroll);
       ta.removeEventListener("wheel", onTaWheel);
     };
