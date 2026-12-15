@@ -5936,6 +5936,173 @@ try {
         mcpM1.close();
       }
     });
+
+    await test("v1.6.16 Excel renderer extracts ARGB, theme+tint, indexed colors, bold/italic/align, styled empty cells, and headerStyles across MCP App and Sidecar", async () => {
+      const builtViewerHtml = fs.readFileSync(path.join(REPO_ROOT, "mcp/dist/file-viewer.html"), "utf8");
+      const sidecarAppJs = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/ui/app.js"), "utf8");
+      const sidecarCss = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/ui/styles.css"), "utf8");
+      assert.ok(builtViewerHtml.includes("headerStyles") && builtViewerHtml.includes("has-bg"), "Built MCP App HTML MUST apply Excel cell/header colors");
+      assert.ok(sidecarAppJs.includes("applyExcelCellStyle") && sidecarAppJs.includes("headerStyles"), "Sidecar app.js MUST apply Excel cell/header colors");
+      assert.ok(sidecarCss.includes("td.selected.has-bg") && sidecarCss.includes("td.search-hit.has-bg"), "Sidecar CSS MUST preserve colored cell backgrounds on select/search");
+
+      // Build a real styled .xlsx fixture with custom theme1.xml, ARGB solid fill, theme+tint fill, indexed fill,
+      // font colors, bold/italic/underline/strike, alignment, and a styled empty cell!
+      const themeXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="CustomTheme">
+  <a:themeElements>
+    <a:clrScheme name="Custom">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1F497D"/></a:dk2>
+      <a:lt2><a:srgbClr val="EEECE1"/></a:lt2>
+      <a:accent1><a:srgbClr val="2563EB"/></a:accent1>
+      <a:accent2><a:srgbClr val="DC2626"/></a:accent2>
+      <a:accent3><a:srgbClr val="16A34A"/></a:accent3>
+      <a:accent4><a:srgbClr val="D97706"/></a:accent4>
+      <a:accent5><a:srgbClr val="7C3AED"/></a:accent5>
+      <a:accent6><a:srgbClr val="0891B2"/></a:accent6>
+      <a:hlink><a:srgbClr val="0000FF"/></a:hlink>
+      <a:folHlink><a:srgbClr val="800080"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>`;
+      const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="4">
+    <font><sz val="11"/><color theme="1"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+    <font><b/><i/><u/><strike/><sz val="11"/><color rgb="FF1E3A8A"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color theme="5"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="6">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1F4E78"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFBFDBFE"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor theme="4" tint="0.6"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor indexed="5"/></patternFill></fill>
+  </fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="6">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="right"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
+    <xf numFmtId="0" fontId="0" fillId="5" borderId="0" xfId="0" applyFill="1"/>
+    <xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+  </cellXfs>
+</styleSheet>`;
+      const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="1" t="inlineStr"><is><t>Metric</t></is></c>
+      <c r="B1" s="1" t="inlineStr"><is><t>Status</t></is></c>
+      <c r="C1" s="1" t="inlineStr"><is><t>Flag</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" s="2" t="inlineStr"><is><t>BlueReview</t></is></c>
+      <c r="B2" s="3" t="inlineStr"><is><t>ThemeTinted</t></is></c>
+      <c r="C2" s="4"/>
+    </row>
+    <row r="3">
+      <c r="A3" s="0" t="inlineStr"><is><t>PlainDefault</t></is></c>
+      <c r="B3" s="5" t="inlineStr"><is><t>Accent2Red</t></is></c>
+      <c r="C3" s="0" t="n"><v>42</v></c>
+    </row>
+  </sheetData>
+</worksheet>`;
+      const styledXlsxBuf = makeStoredZip([
+        {
+          name: "[Content_Types].xml",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>`,
+        },
+        {
+          name: "_rels/.rels",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+        },
+        {
+          name: "xl/workbook.xml",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Colors" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+        },
+        {
+          name: "xl/_rels/workbook.xml.rels",
+          data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+</Relationships>`,
+        },
+        { name: "xl/theme/theme1.xml", data: themeXml },
+        { name: "xl/styles.xml", data: stylesXml },
+        { name: "xl/worksheets/sheet1.xml", data: sheetXml },
+      ]);
+
+      // Test via MCP app_render_excel_bytes (with hasHeader=true and search query!)
+      const b64 = styledXlsxBuf.toString("base64");
+      const rHdr = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "styled_colors.xlsx", base64: b64, hasHeader: true, page: 0, pageSize: 20 },
+      });
+      assert.ok(!rHdr.result.isError, `Styled xlsx failed: ${rHdr.result.content?.[0]?.text}`);
+      const d = rHdr.result.structuredContent;
+      assert.deepEqual(d.headers, ["Metric", "Status", "Flag"]);
+      assert.equal(d.headerStyles?.[0]?.bg, "#1F4E78", "Header fill ARGB MUST be extracted");
+      assert.equal(d.headerStyles?.[0]?.fg, "#FFFFFF", "Header white font ARGB MUST be extracted");
+      assert.equal(d.headerStyles?.[0]?.b, 1);
+      assert.equal(d.headerStyles?.[0]?.al, "c");
+
+      // Row 2 (rows[0] when hasHeader=true): ARGB blue + theme4+tint0.6 + styled empty indexed=5 (#FFFF00)
+      const row2 = d.rows[0].cells;
+      assert.equal(row2[0]?.s?.bg, "#BFDBFE");
+      assert.equal(row2[0]?.s?.fg, "#1E3A8A");
+      assert.equal(row2[0]?.s?.b, 1);
+      assert.equal(row2[0]?.s?.i, 1);
+      assert.equal(row2[0]?.s?.u, 1);
+      assert.equal(row2[0]?.s?.st, 1);
+      assert.equal(row2[0]?.s?.al, "r");
+
+      // theme=4 (#2563EB) with tint=+0.6 MUST resolve lighter than #2563EB (strict #RRGGBB) & font theme=5 -> #DC2626
+      assert.match(row2[1]?.s?.bg || "", /^#[0-9A-F]{6}$/);
+      assert.notEqual(row2[1]?.s?.bg, "#2563EB", "Positive tint MUST lighten theme accent1");
+      assert.equal(row2[1]?.s?.fg, "#DC2626", "Theme accent2 (slot 5) MUST resolve from xl/theme/theme1.xml");
+
+      // Styled empty cell C2 (indexed=5 -> #FFFF00) MUST NOT be dropped!
+      assert.equal(row2[2]?.w, "");
+      assert.equal(row2[2]?.s?.bg, "#FFFF00", "Styled empty cell with indexed fill MUST preserve background");
+
+      // Row 3 (rows[1]): Plain default untinted theme=1 cell MUST omit style object (zero bloat); Accent2Red keeps #DC2626
+      const row3 = d.rows[1].cells;
+      assert.equal(row3[0]?.s, undefined, "Default untinted dk1 cell without fill MUST omit style object");
+      assert.equal(row3[1]?.s?.fg, "#DC2626");
+      assert.equal(row3[1]?.s?.bg, undefined);
+
+      // Search/sort sparse query path MUST also preserve styles!
+      const rSearch = await mcp.rpc("tools/call", {
+        name: "app_render_excel_bytes",
+        arguments: { filename: "styled_colors.xlsx", cacheKey: d.cacheKey, hasHeader: true, search: "BlueReview" },
+      });
+      assert.ok(!rSearch.result.isError);
+      assert.equal(rSearch.result.structuredContent.rows.length, 1);
+      assert.equal(rSearch.result.structuredContent.rows[0].cells[0]?.s?.bg, "#BFDBFE");
+      assert.equal(rSearch.result.structuredContent.rows[0].cells[2]?.s?.bg, "#FFFF00");
+    });
   } finally {
     mcp.close();
   }

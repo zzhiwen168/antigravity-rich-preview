@@ -1594,7 +1594,15 @@ export async function sanitizeXlsxZipForTablePreview(
     runningRepackedZipBytes += 76 + e.nameBuf.length * 2 + e.compSlice.length;
   }
   const outputEntries = [];
+  let themeXml = "";
   for (const e of keptEntries) {
+    if (!themeXml && !stripExtraNonCellParts && /^xl\/theme\/theme\d+\.xml$/.test(e.name)) {
+      try {
+        themeXml = inflateMetadataText(e, 512 * 1024);
+      } catch {
+        themeXml = "";
+      }
+    }
     const isWsRels = /^xl\/worksheets\/_rels\/sheet\d+\.xml\.rels$/.test(e.name);
     const isWbRels = e.name === "xl/_rels/workbook.xml.rels";
     const isRootRels = e.name === "_rels/.rels";
@@ -1733,6 +1741,7 @@ export async function sanitizeXlsxZipForTablePreview(
     removedCount: removedNormalized.size,
     totalActualInflated: emittedTotalInflated,
     modelBudget,
+    themeXml,
   };
 }
 

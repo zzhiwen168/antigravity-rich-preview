@@ -62,6 +62,201 @@ function getWorkbookCacheBytes() {
   return total;
 }
 
+const DEFAULT_EXCEL_THEME_PALETTE = [
+  "#FFFFFF", // 0: lt1 (Background 1)
+  "#000000", // 1: dk1 (Text 1)
+  "#E7E6E6", // 2: lt2 (Background 2)
+  "#44546A", // 3: dk2 (Text 2)
+  "#4472C4", // 4: accent1
+  "#ED7D31", // 5: accent2
+  "#A5A5A5", // 6: accent3
+  "#FFC000", // 7: accent4
+  "#5B9BD5", // 8: accent5
+  "#70AD47", // 9: accent6
+  "#0563C1", // 10: hlink
+  "#954F72", // 11: folHlink
+];
+
+// ECMA-376 §18.8.27 standard legacy 64-color indexed palette (0..63; 64/65 = system auto)
+const EXCEL_INDEXED_COLORS = [
+  "#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF",
+  "#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF",
+  "#800000", "#008000", "#000080", "#808000", "#800080", "#008080", "#C0C0C0", "#808080",
+  "#9999FF", "#993366", "#FFFFCC", "#CCFFFF", "#660066", "#FF8080", "#0066CC", "#CCCCFF",
+  "#000080", "#FF00FF", "#FFFF00", "#00FFFF", "#800080", "#800000", "#008080", "#0000FF",
+  "#00CCFF", "#CCFFFF", "#CCFFCC", "#FFFF99", "#99CCFF", "#FF99CC", "#CC99FF", "#FFCC99",
+  "#3366FF", "#33CCCC", "#99CC00", "#FFCC00", "#FF9900", "#FF6600", "#666699", "#969696",
+  "#003366", "#339966", "#003300", "#333300", "#993300", "#993366", "#333399", "#333333",
+];
+
+const EXCEL_THEME_SLOT_ORDER = [
+  "lt1", "dk1", "lt2", "dk2",
+  "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
+  "hlink", "folHlink",
+];
+
+const STRICT_HEX6_RE = /^#[0-9A-F]{6}$/;
+
+export function parseExcelThemePalette(themeXml) {
+  const palette = DEFAULT_EXCEL_THEME_PALETTE.slice();
+  if (!themeXml || typeof themeXml !== "string") return palette;
+  const schemeMatch = themeXml.match(/<a:clrScheme\b[^>]*>([\s\S]*?)<\/a:clrScheme>/i);
+  if (!schemeMatch) return palette;
+  const body = schemeMatch[1];
+  for (let i = 0; i < EXCEL_THEME_SLOT_ORDER.length; i++) {
+    const tag = EXCEL_THEME_SLOT_ORDER[i];
+    const m = body.match(new RegExp(`<a:${tag}\\b[^>]*>([\\s\\S]*?)<\\/a:${tag}>`, "i"));
+    if (!m) continue;
+    const inner = m[1];
+    const srgb = inner.match(/<a:srgbClr\b[^>]*\bval=["']([0-9a-fA-F]{6})["']/i);
+    if (srgb) {
+      palette[i] = `#${srgb[1].toUpperCase()}`;
+      continue;
+    }
+    const sys = inner.match(/<a:sysClr\b[^>]*\blastClr=["']([0-9a-fA-F]{6})["']/i);
+    if (sys) {
+      palette[i] = `#${sys[1].toUpperCase()}`;
+    }
+  }
+  return palette;
+}
+
+export function applyExcelTint(hexColor, tint) {
+  if (!STRICT_HEX6_RE.test(hexColor)) return null;
+  const t = Number(tint);
+  if (!Number.isFinite(t) || Math.abs(t) < 1e-6) return hexColor;
+  const clamped = Math.max(-1, Math.min(1, t));
+  const r = parseInt(hexColor.slice(1, 3), 16) / 255;
+  const g = parseInt(hexColor.slice(3, 5), 16) / 255;
+  const b = parseInt(hexColor.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  let h = 0;
+  let s = 0;
+  let l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h /= 6;
+  }
+  // ECMA-376 §18.8.3 tint formula
+  l = clamped < 0 ? l * (1 + clamped) : l * (1 - clamped) + clamped;
+  l = Math.max(0, Math.min(1, l));
+  const hue2rgb = (p, q, u) => {
+    let uu = u;
+    if (uu < 0) uu += 1;
+    if (uu > 1) uu -= 1;
+    if (uu < 1 / 6) return p + (q - p) * 6 * uu;
+    if (uu < 1 / 2) return q;
+    if (uu < 2 / 3) return p + (q - p) * (2 / 3 - uu) * 6;
+    return p;
+  };
+  let rr;
+  let gg;
+  let bb;
+  if (s === 0) {
+    rr = gg = bb = l;
+  } else {
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    rr = hue2rgb(p, q, h + 1 / 3);
+    gg = hue2rgb(p, q, h);
+    bb = hue2rgb(p, q, h - 1 / 3);
+  }
+  const toHex = (v) =>
+    Math.max(0, Math.min(255, Math.round(v * 255)))
+      .toString(16)
+      .padStart(2, "0")
+      .toUpperCase();
+  return `#${toHex(rr)}${toHex(gg)}${toHex(bb)}`;
+}
+
+export function resolveExcelColor(colorObj, themePalette = DEFAULT_EXCEL_THEME_PALETTE) {
+  if (!colorObj || typeof colorObj !== "object") return null;
+  let baseHex = null;
+  if (typeof colorObj.argb === "string" && colorObj.argb.trim()) {
+    const raw = colorObj.argb.trim().replace(/^#/, "");
+    if (/^[0-9a-fA-F]{8}$/.test(raw)) {
+      if (raw.slice(0, 2) === "00") return null; // fully transparent
+      baseHex = `#${raw.slice(2).toUpperCase()}`;
+    } else if (/^[0-9a-fA-F]{6}$/.test(raw)) {
+      baseHex = `#${raw.toUpperCase()}`;
+    }
+  } else if (typeof colorObj.theme === "number" && Number.isInteger(colorObj.theme)) {
+    const idx = colorObj.theme;
+    if (idx >= 0 && idx < themePalette.length) {
+      baseHex = themePalette[idx];
+    }
+  } else if (typeof colorObj.indexed === "number" && Number.isInteger(colorObj.indexed)) {
+    const idx = colorObj.indexed;
+    if (idx >= 0 && idx < EXCEL_INDEXED_COLORS.length) {
+      baseHex = EXCEL_INDEXED_COLORS[idx];
+    }
+  }
+  if (!baseHex || !STRICT_HEX6_RE.test(baseHex)) return null;
+  if (typeof colorObj.tint === "number" && Number.isFinite(colorObj.tint) && Math.abs(colorObj.tint) >= 1e-6) {
+    return applyExcelTint(baseHex, colorObj.tint);
+  }
+  return baseHex;
+}
+
+function extractExcelFillHex(fill, themePalette) {
+  if (!fill || typeof fill !== "object") return null;
+  if (fill.type === "pattern") {
+    const pat = String(fill.pattern || "").toLowerCase();
+    if (!pat || pat === "none") return null;
+    if (pat === "solid") {
+      return resolveExcelColor(fill.fgColor, themePalette) || resolveExcelColor(fill.bgColor, themePalette);
+    }
+    // Ignore Excel's built-in uncolored gray125 slot when no explicit color is attached
+    const explicitBg = resolveExcelColor(fill.bgColor, themePalette);
+    const explicitFg = resolveExcelColor(fill.fgColor, themePalette);
+    return explicitBg || explicitFg || null;
+  }
+  if (fill.type === "gradient" && Array.isArray(fill.stops) && fill.stops.length > 0) {
+    for (const stop of fill.stops) {
+      const hex = resolveExcelColor(stop?.color, themePalette);
+      if (hex) return hex;
+    }
+  }
+  return null;
+}
+
+function extractExcelCellStyle(fill, font, alignment, themePalette, richTextRuns = null) {
+  const bg = extractExcelFillHex(fill, themePalette);
+  let fg = null;
+  const fontColor = font?.color || (Array.isArray(richTextRuns) && richTextRuns.length === 1 ? richTextRuns[0]?.font?.color : null);
+  if (fontColor) {
+    // Omit Excel's universal default untinted dk1 (#000000) text when cell has no fill to save memory & keep dark-mode clean
+    const isDefaultUntintedDk1 =
+      !bg &&
+      fontColor.theme === 1 &&
+      !(typeof fontColor.tint === "number" && Math.abs(fontColor.tint) >= 1e-6);
+    if (!isDefaultUntintedDk1) {
+      fg = resolveExcelColor(fontColor, themePalette);
+    }
+  }
+  const b = font?.bold === true ? 1 : 0;
+  const i = font?.italic === true ? 1 : 0;
+  const u = font?.underline && font.underline !== "none" ? 1 : 0;
+  const st = font?.strike === true ? 1 : 0;
+  const hAlign = String(alignment?.horizontal || "").toLowerCase();
+  const al = hAlign === "center" ? "c" : hAlign === "right" ? "r" : hAlign === "left" ? "l" : "";
+  if (!bg && !fg && !b && !i && !u && !st && !al) return null;
+  const out = {};
+  if (bg) out.bg = bg;
+  if (fg) out.fg = fg;
+  if (b) out.b = 1;
+  if (i) out.i = 1;
+  if (u) out.u = 1;
+  if (st) out.st = 1;
+  if (al) out.al = al;
+  return out;
+}
+
 async function loadExcelJsWorkbook(buf) {
   // Stage 1: Pure-Node canonical ZIP validation + W3C saxes@5.0.1 streaming XML & model-budget check
   // + raw-copy strip of non-cell drawings/charts/VML (fixes openpyxl default-namespace <wsDr> "anchors" crashes).
@@ -84,7 +279,12 @@ async function loadExcelJsWorkbook(buf) {
         maxRows: MAX_WORKSHEET_ROWS,
         maxCols: MAX_WORKSHEET_COLS,
       });
-      return { wb, loadStage: 1, totalActualInflated: stage1.totalActualInflated || buf.length };
+      return {
+        wb,
+        loadStage: 1,
+        totalActualInflated: stage1.totalActualInflated || buf.length,
+        themePalette: parseExcelThemePalette(stage1.themeXml),
+      };
     } catch (err) {
       stage1Err = err;
     }
@@ -100,7 +300,12 @@ async function loadExcelJsWorkbook(buf) {
       maxRows: MAX_WORKSHEET_ROWS,
       maxCols: MAX_WORKSHEET_COLS,
     });
-    return { wb: wbFallback, loadStage: 2, totalActualInflated: stage2.totalActualInflated || buf.length };
+    return {
+      wb: wbFallback,
+      loadStage: 2,
+      totalActualInflated: stage2.totalActualInflated || buf.length,
+      themePalette: DEFAULT_EXCEL_THEME_PALETTE.slice(),
+    };
   } catch {
     throw stage1Err;
   }
@@ -129,9 +334,14 @@ function estimateDisplayChars(str) {
   return len;
 }
 
-function formatExcelJsCell(cell) {
-  if (!cell || cell.value === null || cell.value === undefined) return null;
+function formatExcelJsCell(cell, themePalette = DEFAULT_EXCEL_THEME_PALETTE, { includeStyle = true } = {}) {
+  if (!cell) return null;
   const val = cell.value;
+  const richRuns = val && typeof val === "object" && Array.isArray(val.richText) ? val.richText : null;
+  const style = includeStyle ? extractExcelCellStyle(cell.fill, cell.font, cell.alignment, themePalette, richRuns) : null;
+  if (val === null || val === undefined) {
+    return style?.bg ? { t: "s", w: "", s: style } : null;
+  }
   let text = "";
   let type = "s";
   let formula;
@@ -177,7 +387,13 @@ function formatExcelJsCell(cell) {
     }
   }
 
-  return { t: type, w: text, ...(formula ? { f: formula } : {}), ...(hyperlink ? { h: hyperlink } : {}) };
+  return {
+    t: type,
+    w: text,
+    ...(formula ? { f: formula } : {}),
+    ...(hyperlink ? { h: hyperlink } : {}),
+    ...(style ? { s: style } : {}),
+  };
 }
 
 // Lazily extract & cache a single ExcelJS worksheet only when requested
@@ -238,7 +454,7 @@ function getExtractedWorksheet(entry, sheetName) {
     for (let r = 1; r <= sampleLimit; r++) {
       const xlRow = ws.findRow(r);
       if (!xlRow) continue;
-      const cell = formatExcelJsCell(xlRow.findCell(c));
+      const cell = formatExcelJsCell(xlRow.findCell(c), null, { includeStyle: false });
       if (!cell || !cell.w) continue;
       const chars = estimateDisplayChars(cell.w);
       if (chars > maxChars) maxChars = chars;
@@ -248,6 +464,7 @@ function getExtractedWorksheet(entry, sheetName) {
 
   const meta = {
     ws,
+    themePalette: entry.themePalette || DEFAULT_EXCEL_THEME_PALETTE,
     totalRows,
     totalCols,
     merges,
@@ -268,7 +485,7 @@ function getSparseRowsForQuery(entry, sheetMeta) {
       if (meta !== sheetMeta) meta.sparseRowsCache = null;
     }
   }
-  const { ws, totalCols } = sheetMeta;
+  const { ws, totalCols, themePalette } = sheetMeta;
   const sparseRows = [];
   let cachedCells = 0;
   let cachedBytes = 0;
@@ -279,10 +496,11 @@ function getSparseRowsForQuery(entry, sheetMeta) {
     }
     const cellMap = new Map();
     cachedBytes += 96;
-    xlRow.eachCell({ includeEmpty: false }, (xlCell, colNumber) => {
-      if (colNumber < 1 || colNumber > totalCols) return;
-      const formatted = formatExcelJsCell(xlCell);
-      if (!formatted) return;
+    for (let colNumber = 1; colNumber <= totalCols; colNumber++) {
+      const xlCell = xlRow.findCell(colNumber);
+      if (!xlCell) continue;
+      const formatted = formatExcelJsCell(xlCell, themePalette);
+      if (!formatted) continue;
       cachedCells++;
       if (cachedCells > MAX_QUERY_CELLS) {
         throw new Error(`工作表有效单元格数超过全表搜索/排序上限（${MAX_QUERY_CELLS} 格），请翻页浏览。`);
@@ -291,12 +509,13 @@ function getSparseRowsForQuery(entry, sheetMeta) {
         64 +
         (formatted.w ? formatted.w.length * 2 : 0) +
         (formatted.f ? formatted.f.length * 2 : 0) +
-        (formatted.h ? formatted.h.length * 2 : 0);
+        (formatted.h ? formatted.h.length * 2 : 0) +
+        (formatted.s ? 96 : 0);
       if (cachedBytes > MAX_QUERY_CACHE_BYTES) {
         throw new Error(`工作表搜索/排序索引内存超过安全上限（${Math.round(MAX_QUERY_CACHE_BYTES / 1024 / 1024)} MB），请翻页浏览。`);
       }
       cellMap.set(colNumber - 1, formatted);
-    });
+    }
     if (cellMap.size > 0) {
       sparseRows.push({ rowNumber, cellMap });
     }
@@ -314,13 +533,24 @@ function materializeSparseRow(sparseRow, totalCols) {
 }
 
 function formatXlsxRowSlice(sheetMeta, startZero, endZeroInclusive) {
-  const { ws, totalCols } = sheetMeta;
+  const { ws, totalCols, themePalette } = sheetMeta;
   const out = [];
   for (let r = startZero + 1; r <= endZeroInclusive + 1; r++) {
     const xlRow = ws.findRow(r);
+    const rowFallbackStyle =
+      xlRow && (xlRow.fill || xlRow.font)
+        ? extractExcelCellStyle(xlRow.fill, xlRow.font, xlRow.alignment, themePalette)
+        : null;
     const cells = new Array(totalCols);
     for (let c = 1; c <= totalCols; c++) {
-      cells[c - 1] = xlRow ? formatExcelJsCell(xlRow.findCell(c)) : null;
+      const xlCell = xlRow ? xlRow.findCell(c) : null;
+      if (xlCell) {
+        cells[c - 1] = formatExcelJsCell(xlCell, themePalette);
+      } else if (rowFallbackStyle?.bg) {
+        cells[c - 1] = { t: "s", w: "", s: rowFallbackStyle };
+      } else {
+        cells[c - 1] = null;
+      }
     }
     out.push({ rowNumber: r, cells });
   }
@@ -381,12 +611,13 @@ async function loadWorkbookCached(filePath, delimiterOpt = "auto") {
         clearCachedWorkbook(existing);
       }
     }
-    const { wb, loadStage, totalActualInflated } = await loadExcelJsWorkbook(buf);
+    const { wb, loadStage, totalActualInflated, themePalette } = await loadExcelJsWorkbook(buf);
     const sheetNames = wb.worksheets.map((ws) => ws.name);
     entry = {
       type: "xlsx",
       sheetNames,
       excelWb: wb,
+      themePalette: themePalette || DEFAULT_EXCEL_THEME_PALETTE,
       loadStage,
       estimatedBytes: totalActualInflated || buf.length,
       extractedSheets: new Map(),
@@ -515,9 +746,11 @@ function renderLoadedSpreadsheetEntry(entry, options = {}) {
   const hasQuery = Boolean(kw) || (validSortCol >= 0 && sortDir !== "none");
 
   let headers = [];
+  let headerStyles = [];
   if (useHeader) {
     const firstRow = formatXlsxRowSlice(sheet, 0, 0)[0];
     headers = (firstRow?.cells || []).map((cell) => (cell ? cell.w : ""));
+    headerStyles = (firstRow?.cells || []).map((cell) => (cell?.s ? cell.s : null));
   }
 
   const effectivePageSize = Math.max(
@@ -560,6 +793,7 @@ function renderLoadedSpreadsheetEntry(entry, options = {}) {
       activeSheet,
       hasHeader: useHeader,
       headers,
+      headerStyles,
       totalRows: totalDataRows,
       matchedRows: totalDataRows,
       totalCols: sheet.totalCols,
@@ -633,6 +867,7 @@ function renderLoadedSpreadsheetEntry(entry, options = {}) {
     activeSheet,
     hasHeader: useHeader,
     headers,
+    headerStyles,
     totalRows: Math.max(0, sheet.totalRows - dataStart),
     matchedRows,
     totalCols: sheet.totalCols,

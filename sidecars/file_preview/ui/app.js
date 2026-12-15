@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.15" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.16" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -595,7 +595,7 @@ function syncSettingsUi() {
   }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.15";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.16";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -1766,7 +1766,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.15")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.16")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -4123,6 +4123,89 @@ async function renderPdfViewer(tab, data, meta, myGen = tab.loadGen) {
 // 5. High-Speed Excel / CSV Viewer (Per-Pane Isolated Controls)
 // =========================================================================
 
+const SAFE_EXCEL_HEX6_RE = /^#[0-9a-f]{6}$/i;
+
+function excelHexLuminance(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function adaptExcelDarkModeTextHex(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  if (0.2126 * r + 0.7152 * g + 0.0722 * b >= 0.22) return hex;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  if (s < 0.18) return null;
+  let h = 0;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  h /= 6;
+  const targetL = 0.68;
+  const q = targetL < 0.5 ? targetL * (1 + s) : targetL + s - targetL * s;
+  const p = 2 * targetL - q;
+  const hue2rgb = (u) => {
+    let uu = u;
+    if (uu < 0) uu += 1;
+    if (uu > 1) uu -= 1;
+    if (uu < 1 / 6) return p + (q - p) * 6 * uu;
+    if (uu < 1 / 2) return q;
+    if (uu < 2 / 3) return p + (q - p) * (2 / 3 - uu) * 6;
+    return p;
+  };
+  const toHex = (v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, "0");
+  return `#${toHex(hue2rgb(h + 1 / 3))}${toHex(hue2rgb(h))}${toHex(hue2rgb(h - 1 / 3))}`;
+}
+
+function isDarkExcelSurface(el) {
+  try {
+    let cur = el || document.body;
+    while (cur && cur.nodeType === 1) {
+      const raw = getComputedStyle(cur).backgroundColor || "";
+      const m = raw.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/i);
+      if (m) {
+        const alpha = m[4] !== undefined ? Number(m[4]) : 1;
+        if (Number.isFinite(alpha) && alpha > 0.05) {
+          return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255 < 0.5;
+        }
+      }
+      cur = cur.parentElement;
+    }
+  } catch {
+    // ignore
+  }
+  return !window.matchMedia?.("(prefers-color-scheme: light)")?.matches;
+}
+
+function applyExcelCellStyle(el, style, isDarkSurface) {
+  if (!el || !style || typeof style !== "object") return;
+  const bg = typeof style.bg === "string" && SAFE_EXCEL_HEX6_RE.test(style.bg) ? style.bg : null;
+  const fg = typeof style.fg === "string" && SAFE_EXCEL_HEX6_RE.test(style.fg) ? style.fg : null;
+  if (bg) {
+    el.classList.add("has-bg");
+    el.style.backgroundColor = bg;
+    el.style.color = fg || (excelHexLuminance(bg) > 0.42 ? "#111827" : "#f8fafc");
+  } else if (fg) {
+    const effectiveFg = isDarkSurface ? adaptExcelDarkModeTextHex(fg) : fg;
+    if (effectiveFg) el.style.color = effectiveFg;
+  }
+  if (style.b) el.style.fontWeight = "700";
+  if (style.i) el.style.fontStyle = "italic";
+  if (style.u || style.st) {
+    el.style.textDecoration = [style.u ? "underline" : "", style.st ? "line-through" : ""].filter(Boolean).join(" ");
+  }
+  if (style.al === "c") el.style.textAlign = "center";
+  else if (style.al === "r") el.style.textAlign = "right";
+  else if (style.al === "l") el.style.textAlign = "left";
+}
+
 function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
   const st = tab.state;
   const savedVS = tab.viewState && typeof tab.viewState === "object" ? tab.viewState : null;
@@ -4393,6 +4476,8 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
 
     const letters = data.colLetters || [];
     const headers = data.headers || [];
+    const headerStyles = Array.isArray(data.headerStyles) ? data.headerStyles : [];
+    const darkSurface = isDarkExcelSurface(gridScroll || gridCanvas);
     for (let cIdx = 0; cIdx < letters.length; cIdx++) {
       const th = document.createElement("th");
       const isSorted = data.sortCol === cIdx && data.sortDir !== "none";
@@ -4400,6 +4485,9 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
       th.dataset.col = String(cIdx);
       const headerLabel = data.hasHeader && headers[cIdx] ? headers[cIdx] : "";
       const sortGlyph = isSorted ? (data.sortDir === "asc" ? "▲" : "▼") : "";
+      if (data.hasHeader && headerStyles[cIdx]) {
+        applyExcelCellStyle(th, headerStyles[cIdx], darkSurface);
+      }
 
       const inner = document.createElement("div");
       inner.className = "excel-th-inner";
@@ -4509,6 +4597,7 @@ function renderExcelViewer(tab, initialData, meta, myGen = tab.loadGen) {
         td.appendChild(inner);
         if (txt && txt.length > 18) td.title = txt.length > 400 ? `${txt.slice(0, 400)}...` : txt;
         if (cell && cell.t === "n") td.classList.add("num-cell");
+        if (cell && cell.s) applyExcelCellStyle(td, cell.s, darkSurface);
         if (searchLower && txt.toLowerCase().includes(searchLower)) td.classList.add("search-hit");
         tr.appendChild(td);
       }
@@ -5302,7 +5391,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.15"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.16"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;
