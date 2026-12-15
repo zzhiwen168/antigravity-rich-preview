@@ -2745,9 +2745,17 @@ try {
       });
       assert.equal(outRes.status, 403);
 
-      // Verify built sidecar bundle ships SHOpenFolderAndSelectItems + BringToFront and drops hidden explorer.exe call
+      // Verify built sidecar bundle ships 2-PIDL SHOpenFolderAndSelectItems + COM SelectItem(29) + BringToFront and drops hidden explorer.exe call
       const builtSidecar = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/dist/main.mjs"), "utf8");
       assert.ok(builtSidecar.includes("SHOpenFolderAndSelectItems"), "Built sidecar MUST include SHOpenFolderAndSelectItems");
+      assert.ok(
+        builtSidecar.includes("ILClone") && builtSidecar.includes("ILRemoveLastID") && builtSidecar.includes("ILFindLastID"),
+        "Built sidecar MUST use 2-PIDL parent+child selection for SHOpenFolderAndSelectItems"
+      );
+      assert.ok(
+        builtSidecar.includes("SelectItem($item, 29)") && builtSidecar.includes("Test-WindowSelected"),
+        "Built sidecar MUST verify and enforce COM SelectItem(SVSI_SELECT|SVSI_DESELECTOTHERS|SVSI_ENSUREVISIBLE|SVSI_FOCUSED)"
+      );
       assert.ok(builtSidecar.includes("BringToFront"), "Built sidecar MUST raise Explorer to foreground");
       assert.ok(builtSidecar.includes("windowsVerbatimArguments"), "Built sidecar fallback MUST use windowsVerbatimArguments");
       assert.ok(!builtSidecar.includes('execFile("explorer.exe"'), "Built sidecar MUST NOT use broken hidden execFile explorer.exe");
