@@ -22,10 +22,15 @@ import {
   writeOsClipboardText,
 } from "./lib/shared-state.mjs";
 import {
+  LOCAL_LINK_ALLOWED_EXTS,
   assertReadablePreviewFile,
   assertRevealableFile,
   isBlockedExecutable,
+  isLexicallyInsideDir,
+  isPathInsideDir,
   isSensitivePath,
+  parseSafeRelativeLocalHref,
+  safeRealpath,
 } from "./lib/path-auth.mjs";
 import { classifyFile, scanWorkspaces } from "./lib/file-scanner.mjs";
 import { renderHtmlFile } from "./lib/html-renderer.mjs";
@@ -84,7 +89,7 @@ function readManifestVersionFallback() {
   } catch {
     // ignore
   }
-  return "1.6.11";
+  return "1.6.12";
 }
 
 const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : readManifestVersionFallback();
@@ -102,6 +107,7 @@ const IMAGE_MIMES = {
   ".bmp": "image/bmp",
   ".ico": "image/x-icon",
   ".svg": "image/svg+xml",
+  ".avif": "image/avif",
 };
 
 const STATIC_ROUTES = {
@@ -346,12 +352,22 @@ async function handlePreview(body = {}) {
   try {
     // 1. HTML
     if (category === "html") {
+      const overrideHash =
+        typeof body.initialHash === "string" && /^#[^\s\u0000-\u001f\u007f]{1,240}$/.test(body.initialHash)
+          ? body.initialHash
+          : "";
+      let initialVS = savedViewState;
+      if (overrideHash) {
+        // Explicit #anchor navigation must override stale saved scrollY/scrollX/ratioY instead of snapping back!
+        const { scrollY: _sy, scrollX: _sx, ratioY: _ry, ...layoutPrefs } = savedViewState || {};
+        initialVS = { ...layoutPrefs, hash: overrideHash };
+      }
       const rendered = renderHtmlFile(realPath, {
         inlineScripts: isRemoteFile ? body.inlineScripts === true : body.inlineScripts !== false,
         source: isRemoteFile ? "remote" : "local",
         allowLocalAssetInlining: !isRemoteFile,
         isRemote: isRemoteFile,
-        initialViewState: savedViewState,
+        initialViewState: initialVS,
       });
       // Route-level `isRemoteFile` is authoritative: fail closed if renderer classification is missing or disagrees!
       if (typeof rendered?.isRemote !== "boolean" || rendered.isRemote !== isRemoteFile) {
@@ -879,6 +895,114 @@ async function handleFiles(body = {}) {
   };
 }
 
+function handleResolveLink(body = {}) {
+  try {
+    const baseRaw = String(body.basePath || "").trim();
+    if (!baseRaw || parseRemotePathSpec(baseRaw)) {
+      return { status: 403, body: { ok: false, error: "仅支持本地 HTML 内的相对路径跳转。" } };
+    }
+    const { realPath: baseRealPath } = authorizeFile(baseRaw, { allowOutsideRoots: false });
+    const baseDir = path.dirname(baseRealPath);
+    const parsed = parseSafeRelativeLocalHref(body.href);
+    if (!parsed.ok) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          reason: parsed.reason,
+          error:
+            parsed.reason === "unsupported_ext"
+              ? `安全策略不支持通过 HTML 链接打开此类型文件（${parsed.ext || "未知扩展名"}）。`
+              : "无效的本地相对链接。",
+        },
+      };
+    }
+    const candidatePath = path.resolve(baseDir, parsed.relPath);
+    const state = readState();
+    const allowedRoots = Array.from(
+      new Set([...getAllowedRoots(state), baseDir].map((r) => safeRealpath(r)).filter(Boolean))
+    );
+    // Lexical confinement BEFORE touching filesystem prevents out-of-root existence/type oracles
+    if (allowedRoots.length === 0 || !allowedRoots.some((root) => isLexicallyInsideDir(candidatePath, root))) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          reason: "outside_authorized_root",
+          error: "目标文件超出已授权工作区或当前目录范围，请先将所在目录加入工作区或直接从文件树打开。",
+        },
+      };
+    }
+    let lst;
+    try {
+      lst = fs.lstatSync(candidatePath, { bigint: true });
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { status: 404, body: { ok: false, reason: "target_not_found", error: `未找到本地链接目标：${body.href}` } };
+      }
+      throw err;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return {
+        status: 403,
+        body: { ok: false, reason: "invalid_target", error: "安全策略不支持通过 HTML 链接打开符号链接或目录。" },
+      };
+    }
+    const realTarget = safeRealpath(candidatePath);
+    let realLst;
+    try {
+      realLst = fs.lstatSync(realTarget, { bigint: true });
+    } catch {
+      return { status: 404, body: { ok: false, reason: "target_not_found", error: `未找到本地链接目标：${body.href}` } };
+    }
+    if (realLst.isSymbolicLink() || !realLst.isFile() || realLst.dev !== lst.dev || realLst.ino !== lst.ino) {
+      return {
+        status: 403,
+        body: { ok: false, reason: "invalid_target", error: "安全策略拒绝访问符号链接或路径身份不一致的目标文件。" },
+      };
+    }
+    if (isInsideRemoteCacheDir(realTarget) || isSensitivePath(realTarget) || isBlockedExecutable(realTarget)) {
+      return {
+        status: 403,
+        body: { ok: false, reason: "blocked_target", error: "安全策略拒绝打开敏感凭证、可执行程序或远端缓存文件。" },
+      };
+    }
+    if (!allowedRoots.some((root) => isPathInsideDir(realTarget, root))) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          reason: "outside_authorized_root",
+          error: "目标文件超出已授权工作区或当前目录范围，请先将所在目录加入工作区或直接从文件树打开。",
+        },
+      };
+    }
+    const checked = assertReadablePreviewFile(realTarget, {
+      allowedRoots,
+      allowOutsideRoots: false,
+    });
+    const finalExt = path.extname(checked.realPath).toLowerCase();
+    if (checked.realPath !== realTarget || isInsideRemoteCacheDir(checked.realPath) || !LOCAL_LINK_ALLOWED_EXTS.has(finalExt)) {
+      return { status: 403, body: { ok: false, reason: "blocked_target", error: "安全策略拒绝访问路径身份或类型不合规的目标文件。" } };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        path: checked.realPath,
+        name: path.basename(checked.realPath),
+        ext: finalExt,
+        hash: parsed.hash,
+      },
+    };
+  } catch (err) {
+    return {
+      status: err?.statusCode || 400,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
 function handleWatch(body = {}) {
   try {
     if (parseRemotePathSpec(body?.path || "")) {
@@ -1398,6 +1522,7 @@ async function startSidecarSdkMode() {
   app.api("/api/upload-chunk", async (data) => jsonResp(handleUploadChunk(data || {})), "POST");
   app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
   app.api("/api/open-url", async (data) => jsonResp(await handleOpenUrl(data || {})), "POST");
+  app.api("/api/resolve-link", async (data) => jsonResp(handleResolveLink(data || {})), "POST");
   app.api("/api/clipboard", async (data) => jsonResp(await handleClipboardWrite(data || {})), "POST");
   app.api("/api/set-active", async (data) => jsonResp(await handleSetActive(data || {})), "POST");
   app.api("/api/view-state", async (data) => jsonResp(handleViewState(data || {})), "POST");
@@ -1602,6 +1727,7 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/upload-chunk") return sendJson(handleUploadChunk(body));
         if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
         if (pathname === "/api/open-url") return sendJson(await handleOpenUrl(body));
+        if (pathname === "/api/resolve-link") return sendJson(handleResolveLink(body));
         if (pathname === "/api/clipboard") return sendJson(await handleClipboardWrite(body));
         if (pathname === "/api/set-active") return sendJson(await handleSetActive(body));
         if (pathname === "/api/view-state") return sendJson(handleViewState(body));

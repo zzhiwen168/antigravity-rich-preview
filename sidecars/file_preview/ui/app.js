@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.11" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.12" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -595,7 +595,7 @@ function syncSettingsUi() {
   }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.11";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.12";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -1766,7 +1766,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.11")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.12")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -1801,7 +1801,7 @@ async function openFile(filePath, opts = {}) {
   const existing = appState.tabs.find((t) => tabMatchesTarget(t, target, isTargetRemote, opts.canonicalKey || ""));
   if (existing) {
     activateTab(existing.id);
-    if (opts.forceReload || opts.forceRefresh || (opts.mode && opts.mode !== existing.mode)) {
+    if (opts.forceReload || opts.forceRefresh || opts.initialHash || (opts.mode && opts.mode !== existing.mode)) {
       return loadTabContent(existing, opts);
     }
     if (existing.lastLoadPromise) {
@@ -1876,6 +1876,7 @@ async function loadTabContent(tab, opts = {}) {
           : Boolean(tab.state.htmlAllowScripts),
         explicitUserPath: Boolean(opts.explicitUserPath),
         recordRecent: opts.silent ? false : true,
+        ...(opts.initialHash ? { initialHash: opts.initialHash } : {}),
       });
 
       if (myGen !== tab.loadGen || !appState.tabs.includes(tab)) return false;
@@ -1945,6 +1946,17 @@ async function loadTabContent(tab, opts = {}) {
       targetTab.viewStateKey = res.meta.viewStateKey || resolvedCanonKey || res.meta.path || targetTab.path;
       if (!targetTab.viewStateHydrated) {
         applySavedViewStateToTab(targetTab, res.meta.viewState || null);
+      }
+      if (typeof opts.initialHash === "string" && /^#[^\s\u0000-\u001f\u007f]{1,240}$/.test(opts.initialHash)) {
+        const {
+          scrollY: _sy,
+          scrollX: _sx,
+          ratioY: _ry,
+          outerScrollTop: _ot,
+          outerScrollLeft: _ol,
+          ...layoutPrefs
+        } = targetTab.viewState || {};
+        targetTab.viewState = { ...layoutPrefs, hash: opts.initialHash };
       }
 
       if (res.meta.capabilities) {
@@ -5290,7 +5302,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.11"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.12"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;
@@ -5612,10 +5624,12 @@ window.addEventListener("message", (ev) => {
   // Strictly accept privileged actions ONLY from a currently visible & focused HTML iframe (never background tabs or unfocused panes!)
   const visibleTabs = getVisibleTabs();
   let matchedIframe = null;
+  let matchedTab = null;
   for (const t of visibleTabs) {
     const ifr = t.mountEl?.querySelector("iframe.html-iframe");
     if (ifr && ifr.contentWindow && ifr.contentWindow === ev.source && ifr._rpBridgeToken === d.__rpBridge) {
       matchedIframe = ifr;
+      matchedTab = t;
       break;
     }
   }
@@ -5682,6 +5696,37 @@ window.addEventListener("message", (ev) => {
     void (async () => {
       const ok = await openExternalUrlSafe(safeUrl);
       showToast(ok ? "已在浏览器中打开外部链接 ↗" : "打开链接失败，请复制 URL 在浏览器中打开", 2600);
+    })();
+    return;
+  }
+
+  if (d.type === "open-local-link") {
+    // Strictly block local link navigation for remote SSH HTML!
+    if (isRemoteFrame || !matchedTab || matchedTab.isRemote || !matchedTab.path) return;
+    if (!d.userActivated || !parentUserActive) return;
+    const now = performance.now();
+    if (lastSidecarBridgeOpenAt > 0 && now - lastSidecarBridgeOpenAt < 300) return;
+    const rawHref = typeof d.href === "string" ? d.href.trim() : "";
+    if (!rawHref || rawHref.length > 2048) return;
+    lastSidecarBridgeOpenAt = now;
+    const basePath = matchedTab.path;
+    void (async () => {
+      try {
+        const res = await apiPost("/api/resolve-link", { basePath, href: rawHref });
+        if (res.ok && res.path) {
+          const opened = await openFile(res.path, {
+            mode: "auto",
+            ...(res.hash ? { initialHash: res.hash } : {}),
+          });
+          if (opened) {
+            showToast(`已打开「${res.name || "目标文件"}」`, 2000);
+          }
+        } else {
+          showToast(res.error || "无法打开该本地链接", 3200);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "本地链接跳转失败", 3200);
+      }
     })();
   }
 });

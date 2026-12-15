@@ -26,6 +26,7 @@ import {
   assertReadablePreviewFile,
   isBlockedExecutable,
   isSensitivePath,
+  parseSafeRelativeLocalHref,
 } from "../sidecars/file_preview/lib/path-auth.mjs";
 import { renderHtmlFile, rewriteHtmlSrcdocHead } from "../sidecars/file_preview/lib/html-renderer.mjs";
 import {
@@ -2565,6 +2566,133 @@ try {
       assert.equal(stPoll.status, 200);
       assert.equal(stPoll.json.viewStates, undefined, "/api/state should not ship viewStates map on every poll");
     });
+
+    await test("v1.6.12 Sidecar /api/resolve-link resolves relative local HTML links safely and blocks escapes/sensitive/remote", async () => {
+      const headers = { "X-Rich-Preview-Token": sidecar.token };
+      // Unit check on parseSafeRelativeLocalHref
+      const okRel = parseSafeRelativeLocalHref("daily-2026-12-15/2026-12-15_AAAI2026_LLM2CLIP%E8%B7%A8%E6%A8%A1%E6%80%81.html#experiments");
+      assert.equal(okRel.ok, true);
+      assert.equal(okRel.hash, "#experiments");
+      assert.equal(okRel.ext, ".html");
+      assert.equal(parseSafeRelativeLocalHref("../index.html").ok, true);
+      for (const bad of [
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        "https://example.com/a.html",
+        "//evil.com/a.html",
+        "/etc/passwd.html",
+        "..\\evil.html",
+        "sub%5Cevil.html",
+        "C:evil.html",
+        "evil.exe",
+        ".env",
+        "secret.json",
+      ]) {
+        assert.equal(parseSafeRelativeLocalHref(bad).ok, false, `Must reject unsafe href: ${bad}`);
+      }
+
+      const shareDir = path.join(wsDir, "daily-share");
+      const subDir = path.join(shareDir, "daily-2026-12-15");
+      fs.mkdirSync(subDir, { recursive: true });
+      const idxHtml = path.join(shareDir, "index.html");
+      const repHtml = path.join(subDir, "2026-12-15_AAAI2026_LLM2CLIP跨模态.html");
+      const secretJson = path.join(shareDir, "daily-papers-index.json");
+      const envFile = path.join(shareDir, ".env");
+      const outsideHtml = path.join(tmpBase, "outside-secret.html");
+      fs.writeFileSync(idxHtml, `<!doctype html><html><body><a href="daily-2026-12-15/2026-12-15_AAAI2026_LLM2CLIP跨模态.html#sec2">Open</a></body></html>`, "utf8");
+      fs.writeFileSync(repHtml, `<!doctype html><html><body><a href="../index.html">Back</a><h2 id="sec2">Sec 2</h2></body></html>`, "utf8");
+      fs.writeFileSync(secretJson, `{"items":[]}`, "utf8");
+      fs.writeFileSync(envFile, `TOKEN=secret`, "utf8");
+      fs.writeFileSync(outsideHtml, `<html><body>outside</body></html>`, "utf8");
+
+      // Forward relative link from index.html -> daily-2026-12-15/report.html#sec2
+      const fwd = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/resolve-link",
+        headers,
+        body: { basePath: idxHtml, href: "daily-2026-12-15/2026-12-15_AAAI2026_LLM2CLIP跨模态.html#sec2" },
+      });
+      assert.equal(fwd.status, 200, `Expected 200, got ${fwd.status}: ${JSON.stringify(fwd.json)}`);
+      assert.equal(fwd.json.ok, true);
+      assert.equal(path.basename(fwd.json.path), "2026-12-15_AAAI2026_LLM2CLIP跨模态.html");
+      assert.equal(fwd.json.hash, "#sec2");
+
+      // Backward relative link ../index.html (still strictly inside workspace root wsDir)
+      const back = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/resolve-link",
+        headers,
+        body: { basePath: repHtml, href: "../index.html" },
+      });
+      assert.equal(back.status, 200, `Expected 200 for ../index.html inside workspace, got ${back.status}: ${JSON.stringify(back.json)}`);
+      assert.equal(path.basename(back.json.path), "index.html");
+
+      // Preview with initialHash embeds hash in _initVS AND drops stale saved scrollY
+      await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/view-state",
+        headers,
+        body: { path: repHtml, viewState: { scrollY: 777, ratioY: 0.5 } },
+      });
+      const prevHash = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/preview",
+        headers,
+        body: { path: repHtml, initialHash: "#sec2" },
+      });
+      assert.equal(prevHash.status, 200);
+      assert.ok(prevHash.json.data.html.includes('"hash":"#sec2"'), "initialHash MUST be embedded in _initVS");
+      assert.ok(!prevHash.json.data.html.includes('"scrollY":777'), "initialHash MUST drop stale scrollY so anchor scroll is not clobbered");
+
+      // Security blocks: escape outside workspace (BOTH existing & missing -> identical 403 outside_authorized_root, zero oracle!), disallowed ext, remote SSH basePath
+      const esc = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/resolve-link",
+        headers,
+        body: { basePath: idxHtml, href: "../../outside-secret.html" },
+      });
+      assert.equal(esc.status, 403, `Escape outside workspace MUST return 403, got ${esc.status}`);
+      assert.equal(esc.json.reason, "outside_authorized_root");
+
+      const escMissing = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/resolve-link",
+        headers,
+        body: { basePath: idxHtml, href: "../../outside-does-not-exist-999.html" },
+      });
+      assert.equal(escMissing.status, 403, "Out-of-root missing file MUST return identical 403 (zero existence oracle)");
+      assert.equal(escMissing.json.reason, "outside_authorized_root");
+
+      const badExt = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/resolve-link",
+        headers,
+        body: { basePath: idxHtml, href: "daily-papers-index.json" },
+      });
+      assert.equal(badExt.status, 400);
+
+      const remBase = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/resolve-link",
+        headers,
+        body: { basePath: "ssh://myserver-sz/tmp/index.html", href: "sub.html" },
+      });
+      assert.equal(remBase.status, 403);
+
+      // Local shim embeds open-local-link; remote shim does NOT activate open-local-link in click policy
+      const localShim = rewriteHtmlSrcdocHead("<html><body><a href='a.html'>A</a></body></html>", {
+        isRemote: false,
+        bridgeToken: "b1",
+        replyToken: "r1",
+      });
+      const remoteShim = rewriteHtmlSrcdocHead("<html><body><a href='a.html'>A</a></body></html>", {
+        isRemote: true,
+        bridgeToken: "b2",
+        replyToken: "r2",
+      });
+      assert.ok(localShim.includes('type:"open-local-link"') && localShim.includes("_bridgeOpenLocalLink(localHref"));
+      assert.ok(!remoteShim.includes("_bridgeOpenLocalLink(localHref"), "Remote HTML shim MUST NOT invoke _bridgeOpenLocalLink");
+    });
   } finally {
     sidecar.close();
   }
@@ -2591,7 +2719,7 @@ try {
       const tl = await mcp.rpc("tools/list");
       const viewerTool = tl.result.tools.find((t) => t.name === "open_rich_file_viewer");
       assert.deepEqual(viewerTool._meta.ui.visibility, ["app"], "open_rich_file_viewer must hide from model via visibility: ['app']");
-      for (const appToolName of ["app_write_clipboard", "app_open_external_url"]) {
+      for (const appToolName of ["app_write_clipboard", "app_open_external_url", "app_resolve_local_link", "app_load_local_link_snapshot"]) {
         const appTool = tl.result.tools.find((t) => t.name === appToolName);
         assert.ok(appTool, `${appToolName} must be registered`);
         assert.deepEqual(appTool._meta.ui.visibility, ["app"], `${appToolName} must be hidden from model via visibility: ['app']`);
@@ -5355,6 +5483,120 @@ try {
       assert.equal(sPdf.result.structuredContent.ok, true);
       assert.equal(sPdf.result.structuredContent.viewState?.pageIdx, 2);
       assert.equal(sPdf.result.structuredContent.viewState?.zoom, 1.6);
+    });
+
+    await test("v1.6.12 MCP App relative local link resolution, single-use TOCTOU snapshot fallback, chained ../ navigation & security blocks", async () => {
+      const builtViewerHtml = fs.readFileSync(path.join(REPO_ROOT, "mcp/dist/file-viewer.html"), "utf8");
+      assert.ok(builtViewerHtml.includes("open-local-link"), "Built MCP App HTML MUST bridge open-local-link");
+      assert.ok(builtViewerHtml.includes("com.google.antigravity/toggle-aux-pane"), "Built MCP App HTML MUST use toggle-aux-pane Tier 1");
+      assert.ok(builtViewerHtml.includes("app_resolve_local_link"), "Built MCP App HTML MUST call app_resolve_local_link");
+
+      const shareDir = path.join(wsDir, "daily-share");
+      const idxPath = path.join(shareDir, "index.html");
+      const idxText = fs.readFileSync(idxPath, "utf8");
+      const idxUri = "antigravity-file://v1612-share/index.html";
+
+      // Register & attach exact index.html text blob (just as viewer.mjs does on host resources/read)
+      const reg = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: { action: "register", resourceUri: idxUri, name: "index.html" },
+      });
+      const contentGen = reg.result.structuredContent.contentGen;
+      const att = await mcp.rpc("tools/call", {
+        name: "app_session_tabs",
+        arguments: {
+          action: "attach_blob",
+          resourceUri: idxUri,
+          text: idxText,
+          isText: true,
+          expectedContentGen: contentGen,
+        },
+      });
+      assert.equal(att.result.structuredContent.stale, false);
+
+      // 1. Resolve forward relative link daily-2026-12-15/2026-12-15_AAAI2026_LLM2CLIP跨模态.html#sec2
+      const resFwd = await mcp.rpc("tools/call", {
+        name: "app_resolve_local_link",
+        arguments: {
+          resourceUri: idxUri,
+          sourceName: "index.html",
+          href: "daily-2026-12-15/2026-12-15_AAAI2026_LLM2CLIP跨模态.html#sec2",
+        },
+      });
+      const fwdData = resFwd.result.structuredContent;
+      assert.equal(fwdData.found, true, `Expected forward local link match, got: ${JSON.stringify(fwdData)}`);
+      assert.ok(fwdData.targetFileUri.startsWith("file:///"), `Expected file:/// URI, got: ${fwdData.targetFileUri}`);
+      assert.equal(fwdData.targetName, "2026-12-15_AAAI2026_LLM2CLIP跨模态.html");
+      assert.equal(fwdData.hash, "#sec2");
+      assert.ok(typeof fwdData.fallbackToken === "string" && fwdData.fallbackToken.startsWith("llk_"));
+
+      // 2. Consume single-use fallbackToken via app_load_local_link_snapshot (Tier 2 fallback)
+      const snapRes = await mcp.rpc("tools/call", {
+        name: "app_load_local_link_snapshot",
+        arguments: { fallbackToken: fwdData.fallbackToken, resourceUri: idxUri },
+      });
+      const snap = snapRes.result.structuredContent;
+      assert.equal(snap.ok, true);
+      assert.ok(snap.blobKey && snap.streamKey && snap.navToken?.startsWith("nav_"));
+      assert.ok(snap.targetResourceUri?.startsWith("local-link://"));
+
+      // Replaying the same fallbackToken MUST fail (single-use)
+      const replayRes = await mcp.rpc("tools/call", {
+        name: "app_load_local_link_snapshot",
+        arguments: { fallbackToken: fwdData.fallbackToken, resourceUri: idxUri },
+      });
+      assert.equal(replayRes.result.isError, true, "Replaying single-use fallbackToken MUST fail");
+
+      // 3. Chained backward relative link ../index.html from Tier-2 report using sourceNavToken
+      await new Promise((r) => setTimeout(r, 270));
+      const resBack = await mcp.rpc("tools/call", {
+        name: "app_resolve_local_link",
+        arguments: {
+          resourceUri: snap.targetResourceUri,
+          sourceName: snap.name,
+          href: "../index.html",
+          sourceNavToken: snap.navToken,
+        },
+      });
+      assert.equal(resBack.result.structuredContent.found, true, `Expected ../index.html chained match, got: ${JSON.stringify(resBack.result.structuredContent)}`);
+      assert.equal(resBack.result.structuredContent.targetName, "index.html");
+
+      // 4. Security blocks: escape outside workspace (existing & missing -> identical outside_authorized_root) & disallowed ext (.json)
+      await new Promise((r) => setTimeout(r, 270));
+      const resEsc = await mcp.rpc("tools/call", {
+        name: "app_resolve_local_link",
+        arguments: {
+          resourceUri: idxUri,
+          sourceName: "index.html",
+          href: "../../outside-secret.html",
+        },
+      });
+      assert.equal(resEsc.result.structuredContent.found, false);
+      assert.equal(resEsc.result.structuredContent.reason, "outside_authorized_root");
+
+      await new Promise((r) => setTimeout(r, 270));
+      const resEscMissing = await mcp.rpc("tools/call", {
+        name: "app_resolve_local_link",
+        arguments: {
+          resourceUri: idxUri,
+          sourceName: "index.html",
+          href: "../../outside-does-not-exist-999.html",
+        },
+      });
+      assert.equal(resEscMissing.result.structuredContent.found, false);
+      assert.equal(resEscMissing.result.structuredContent.reason, "outside_authorized_root", "Out-of-root missing target MUST NOT leak existence oracle");
+
+      await new Promise((r) => setTimeout(r, 270));
+      const resJson = await mcp.rpc("tools/call", {
+        name: "app_resolve_local_link",
+        arguments: {
+          resourceUri: idxUri,
+          sourceName: "index.html",
+          href: "daily-papers-index.json",
+        },
+      });
+      assert.equal(resJson.result.structuredContent.found, false);
+      assert.equal(resJson.result.structuredContent.reason, "unsupported_ext");
     });
   } finally {
     mcp.close();

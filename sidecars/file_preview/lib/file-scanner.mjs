@@ -29,6 +29,7 @@ export const CATEGORY_BY_EXT = {
   ".gif": "image",
   ".bmp": "image",
   ".ico": "image",
+  ".avif": "image",
   ".json": "code",
   ".xml": "code",
   ".yaml": "code",

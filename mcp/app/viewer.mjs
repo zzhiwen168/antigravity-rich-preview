@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.11";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.12";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -152,6 +152,8 @@ const state = {
   htmlStageScrollHandler: null,
   htmlStageWheelHandler: null,
   htmlStagePanDispose: null,
+  localNavToken: "",
+  localNavHistory: [],
 };
 
 const PassthroughSchema = {
@@ -746,6 +748,206 @@ async function openExternalLinkReliably(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function syncLocalNavBackBtn() {
+  const parent = els.badge?.parentElement;
+  if (!parent) return;
+  let btn = document.getElementById("rpNavBack");
+  if (state.localNavHistory.length > 0) {
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.id = "rpNavBack";
+      btn.className = "rp-btn";
+      btn.textContent = "← 返回";
+      btn.title = "返回上一个文件";
+      btn.addEventListener("click", () => {
+        void navigateBackLocalLink();
+      });
+      parent.insertBefore(btn, els.badge);
+    }
+  } else if (btn) {
+    btn.remove();
+  }
+}
+
+async function openLocalLinkFallback(resolved, sourceSnapshot, sourceGen, sourceContentVer) {
+  const snap = await callTool("app_load_local_link_snapshot", {
+    fallbackToken: resolved.fallbackToken,
+    resourceUri: sourceSnapshot.file.resourceUri,
+  });
+  if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer) return;
+  if (!snap || snap.ok === false || snap.isError || !snap.blobKey || !snap.targetResourceUri) {
+    throw new Error(snap?.error || "未能加载本地链接目标文件。");
+  }
+  const navGen = ++state.loadGen;
+  state.localNavHistory.push(sourceSnapshot);
+  if (state.localNavHistory.length > 6) {
+    state.localNavHistory.splice(0, state.localNavHistory.length - 6);
+  }
+  const name = snap.name || resolved.targetName || "linked_file";
+  const ext = snap.ext || extOf(name);
+  const category = categoryOf(ext);
+  resetLocalSessionState(name, snap.targetResourceUri, ext, category);
+  state.localNavToken = snap.navToken || "";
+  state.sessionBlobKey = snap.blobKey;
+  state.serverBackedBlobKey = snap.blobKey;
+  state.serverBackedBytes = Number(snap.totalBytes || resolved.totalBytes || 0);
+  syncLocalNavBackBtn();
+
+  try {
+    if (!isServerRenderedFormat(category, ext)) {
+      let full;
+      if (state.serverBackedBytes === 0) {
+        full = new Uint8Array(0);
+      } else {
+        if (!snap.streamKey) throw new Error("缺少目标文件分块读取句柄。");
+        showLoading(`正在打开 ${name}...`);
+        full = await fetchChunkedBinary(
+          snap.streamKey,
+          state.serverBackedBytes,
+          snap.chunkSize || 524288,
+          navGen
+        );
+        if (navGen !== state.loadGen) return;
+        if (!full) throw new Error("目标文件读取未完成。");
+      }
+      state.rawBytes = full;
+      if (category === "html" || category === "other" || ext === ".svg") {
+        state.rawText = decodeUtf8(full);
+      }
+      if (category === "html") {
+        // Verified local workspace target explicitly navigated to by the user from a host-verified local document
+        state.hostVerifiedRead = { uri: snap.targetResourceUri, gen: navGen, contentVer: state.htmlContentVer };
+      }
+    }
+    if (resolved.hash && category === "html") {
+      cachePendingViewState(snap.targetResourceUri, { hash: resolved.hash, updatedAt: Date.now() });
+    }
+    await renderLoadedState(navGen);
+  } catch (err) {
+    if (navGen !== state.loadGen) return;
+    showError(err?.message || String(err), { allowLocalPicker: true, showRetry: false });
+  }
+}
+
+async function navigateBackLocalLink() {
+  const prev = state.localNavHistory.pop();
+  if (!prev || !prev.file?.resourceUri) {
+    syncLocalNavBackBtn();
+    return;
+  }
+  if (/^antigravity-file:\/\//i.test(prev.file.resourceUri)) {
+    state.loadedUri = null;
+    await loadFile(prev.file, { preserveHistory: true });
+    return;
+  }
+  const backGen = ++state.loadGen;
+  const ext = prev.ext || extOf(prev.file.name);
+  const category = prev.category || categoryOf(ext);
+  resetLocalSessionState(prev.file.name, prev.file.resourceUri, ext, category);
+  state.localNavToken = prev.localNavToken || "";
+  state.sessionBlobKey = prev.serverBackedBlobKey || null;
+  state.serverBackedBlobKey = prev.serverBackedBlobKey || null;
+  state.serverBackedBytes = prev.serverBackedBytes || 0;
+  state.rawBytes = prev.rawBytes || null;
+  state.rawText = prev.rawText || "";
+  if (category === "html" && state.rawText) {
+    state.hostVerifiedRead = { uri: prev.file.resourceUri, gen: backGen, contentVer: state.htmlContentVer };
+  }
+  syncLocalNavBackBtn();
+  await renderLoadedState(backGen);
+}
+
+async function openLocalLinkReliably(rawHref, sourceGen, sourceContentVer) {
+  if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer || !state.file?.resourceUri) return;
+  if (!isCurrentLoadHostVerified(state.file, sourceGen, sourceContentVer)) {
+    showHtmlFeedbackToast("安全策略仅允许已验证的本地 HTML 发起相对链接跳转");
+    return;
+  }
+  // Wait briefly for initial session blob upload so server-side SHA-256 source proof is ready
+  if (state.sessionBlobPromise) {
+    try {
+      await Promise.race([state.sessionBlobPromise, new Promise((r) => setTimeout(r, 1500))]);
+    } catch {
+      // ignore
+    }
+  }
+  if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer || !state.file?.resourceUri) return;
+  const keepLocalBytes = /^local-(?:link|confirmed):\/\//i.test(state.file.resourceUri);
+  const sourceSnapshot = {
+    file: { ...state.file },
+    ext: state.ext,
+    category: state.category,
+    localNavToken: state.localNavToken || "",
+    serverBackedBlobKey: state.serverBackedBlobKey || null,
+    serverBackedBytes: state.serverBackedBytes || 0,
+    rawBytes: keepLocalBytes ? state.rawBytes : null,
+    rawText: keepLocalBytes ? state.rawText : "",
+  };
+  let resolved;
+  try {
+    resolved = await callTool("app_resolve_local_link", {
+      resourceUri: state.file.resourceUri,
+      sourceName: state.file.name || "",
+      href: rawHref,
+      ...(state.localNavToken ? { sourceNavToken: state.localNavToken } : {}),
+    });
+  } catch (err) {
+    if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer) return;
+    showHtmlFeedbackToast(err instanceof Error ? err.message : "本地链接解析失败");
+    return;
+  }
+  if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer) return;
+  if (!resolved?.found || !resolved.targetFileUri) {
+    const reason = resolved?.reason || "";
+    const msg =
+      reason === "target_not_found"
+        ? `未找到本地链接目标：${rawHref}`
+        : reason === "outside_authorized_root"
+        ? `链接目标「${rawHref}」超出已授权目录，请从文件树或侧边栏 File Preview 打开`
+        : reason === "unsupported_ext"
+        ? `安全策略不支持通过 HTML 链接直接打开此类型文件：${rawHref}`
+        : reason === "blocked_target"
+        ? `安全策略拒绝打开目标文件（不支持符号链接、敏感凭证或超限文件）`
+        : reason === "ambiguous"
+        ? `检测到多个同名候选文件，请从左侧文件树直接点击打开目标文件`
+        : `未定位到当前文件所属目录，请打开侧边栏「File Preview」授权该工作区或直接从左侧文件树打开`;
+    showHtmlFeedbackToast(msg);
+    return;
+  }
+
+  // Tier 1: Official Antigravity MCP App host API -> opens target file in its own native side-pane tab!
+  try {
+    const tabRes = await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri: resolved.targetFileUri },
+      },
+      PassthroughSchema
+    );
+    if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer) return;
+    if (tabRes && !tabRes.isError && !tabRes.error) {
+      showHtmlFeedbackToast(`已在新标签页打开「${resolved.targetName || rawHref}」↗`);
+      return;
+    }
+  } catch {
+    // Host doesn't support toggle-aux-pane or rejected URI -> fall through cleanly to Tier 2
+  }
+  if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer) return;
+
+  // Tier 2: Seamless in-viewer fallback using single-use TOCTOU-verified server snapshot (with ← 返回 history!)
+  if (resolved.fallbackToken) {
+    try {
+      await openLocalLinkFallback(resolved, sourceSnapshot, sourceGen, sourceContentVer);
+      return;
+    } catch (err) {
+      if (sourceGen !== state.loadGen || sourceContentVer !== state.htmlContentVer) return;
+      showHtmlFeedbackToast(err instanceof Error ? err.message : "加载目标文件失败");
+      return;
+    }
+  }
+  showHtmlFeedbackToast(`未能打开「${resolved.targetName || rawHref}」，请从左侧文件树点击打开`);
 }
 
 async function persistDefaultTrustHtml(nextValue) {
@@ -1369,7 +1571,7 @@ function applySavedViewStateToDefaults(vs) {
 }
 
 function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "", initialViewState = null) {
-  return `<script data-rp-shim="1">(function(){try{if(document.currentScript&&document.currentScript.parentNode)document.currentScript.parentNode.removeChild(document.currentScript);}catch{}var _bt=${JSON.stringify(String(bridgeToken || ""))},_rt=${JSON.stringify(String(replyToken || ""))};var _post=window.parent&&window.parent!==window&&typeof window.parent.postMessage==="function"?window.parent.postMessage.bind(window.parent):null;var _URL=window.URL,_Promise=window.Promise,_setT0=window.setTimeout.bind(window),_clrT0=window.clearTimeout.bind(window),_addW=window.addEventListener.bind(window),_cbSeq=0,_cbPend=new Map();var _uaObj=null,_uaGet=null;try{_uaObj=navigator.userActivation||null;var _uaP=_uaObj&&Object.getPrototypeOf(_uaObj),_uaD=_uaP&&Object.getOwnPropertyDescriptor(_uaP,"isActive");if(_uaD&&typeof _uaD.get==="function")_uaGet=_uaD.get;}catch{}function _isUserAct(){try{if(_uaObj&&_uaGet)return Boolean(_uaGet.call(_uaObj));if(_uaObj)return Boolean(_uaObj.isActive);return false;}catch{return false;}}function _parseHttp(raw){try{if(typeof raw!=="string")return null;var t=raw.trim();if(!t||t.length>4096||/[\\u0000-\\u001f\\u007f]/.test(t))return null;var u=new _URL(t);if(u.protocol!=="https:"&&u.protocol!=="http:")return null;if(!u.hostname||u.username||u.password)return null;var href=u.href;if(!href||href.length>4096||/[\\u0000-\\u001f\\u007f]/.test(href))return null;return href;}catch{return null;}}if(_rt&&_post){_addW("message",function(ev){try{if(ev.source!==window.parent)return;var d=ev.data;if(!d||d.__rpReply!==_rt||d.type!=="clipboard-result")return;var p=_cbPend.get(d.id);if(!p)return;_cbPend.delete(d.id);_clrT0(p.tm);if(d.ok)p.res();else p.rej(new Error(d.error||"Clipboard write failed"));}catch{}});}function _bridgeCopy(str,ua){if(!_bt||!_post)return _Promise.reject(new Error("Clipboard bridge unavailable"));var id="cb_"+(++_cbSeq);return new _Promise(function(res,rej){var tm=_setT0(function(){_cbPend.delete(id);rej(new Error("Clipboard timeout"));},8000);_cbPend.set(id,{res:res,rej:rej,tm:tm});try{_post({__rpBridge:_bt,type:"clipboard-write",id:id,text:str,userActivated:Boolean(ua)},"*");}catch(err){_cbPend.delete(id);_clrT0(tm);rej(err);}});}function _bridgeOpenLink(href,ua){if(!_bt||!_post||!href)return false;try{_post({__rpBridge:_bt,type:"open-link",url:href,userActivated:Boolean(ua)},"*");return true;}catch{return false;}}(function(){try{var origClip=navigator.clipboard;var origWT=origClip&&typeof origClip.writeText==="function"?origClip.writeText.bind(origClip):null;var origW=origClip&&typeof origClip.write==="function"?origClip.write.bind(origClip):null;var wtImpl=function(text){var str=String(text==null?"":text),ua=_isUserAct();if(origWT){return origWT(str).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},function(){return _bridgeCopy(str,ua);});}return _bridgeCopy(str,ua);};var wImpl=function(items){var ua=_isUserAct();var fallback=function(err){try{var arr=Array.from(items||[]);var first=arr.find(function(it){return it&&Array.isArray(it.types)&&it.types.indexOf("text/plain")>=0&&typeof it.getType==="function";});if(first)return first.getType("text/plain").then(function(b){return b.text();}).then(function(t){return _bridgeCopy(t,ua);});}catch{}return _Promise.reject(err||new Error("Clipboard write unavailable"));};if(origW){return origW(items).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},fallback);}return fallback();};var proxy={writeText:wtImpl,write:wImpl,readText:origClip&&typeof origClip.readText==="function"?origClip.readText.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));},read:origClip&&typeof origClip.read==="function"?origClip.read.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));}};var wrapped=false;try{Object.defineProperty(navigator,"clipboard",{configurable:true,get:function(){return proxy;}});wrapped=true;}catch{}if(!wrapped&&origClip){try{Object.defineProperty(origClip,"writeText",{configurable:true,writable:true,value:wtImpl});}catch{}try{Object.defineProperty(origClip,"write",{configurable:true,writable:true,value:wImpl});}catch{}}}catch{}try{var origExec=typeof document.execCommand==="function"?document.execCommand.bind(document):null;document.execCommand=function(cmd,showUI,val){var isCopy=String(cmd||"").toLowerCase()==="copy",selText="",ua=isCopy?_isUserAct():false;if(isCopy){try{var ae=document.activeElement;if(ae&&(ae.tagName==="TEXTAREA"||ae.tagName==="INPUT")&&typeof ae.value==="string"&&typeof ae.selectionStart==="number"&&typeof ae.selectionEnd==="number"&&ae.selectionEnd>ae.selectionStart){selText=ae.value.slice(ae.selectionStart,ae.selectionEnd);}if(!selText&&window.getSelection)selText=String(window.getSelection()||"");}catch{}}var ok=false;try{ok=origExec?Boolean(origExec(cmd,showUI,val)):false;}catch{}if(isCopy&&ua&&_bt&&_post){if(ok){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:true},"*");}catch{}return true;}if(selText){_bridgeCopy(selText,true).catch(function(){});return true;}}return ok;};}catch{}})();try{window.open=function(u){var safeUrl=_parseHttp(typeof u==="string"?u:String(u||""));if(safeUrl&&_isUserAct())_bridgeOpenLink(safeUrl,true);return null;};}catch{}for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();if(!raw){if(el.hasAttribute("href")||el.hasAttribute("xlink:href"))e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}var safeUrl=_parseHttp(raw);e.preventDefault();if(safeUrl){_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("auxclick",function(e){if(e.defaultPrevented||e.button!==1)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();var safeUrl=_parseHttp(raw);if(safeUrl){e.preventDefault();_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);
+  return `<script data-rp-shim="1">(function(){try{if(document.currentScript&&document.currentScript.parentNode)document.currentScript.parentNode.removeChild(document.currentScript);}catch{}var _bt=${JSON.stringify(String(bridgeToken || ""))},_rt=${JSON.stringify(String(replyToken || ""))};var _post=window.parent&&window.parent!==window&&typeof window.parent.postMessage==="function"?window.parent.postMessage.bind(window.parent):null;var _URL=window.URL,_Promise=window.Promise,_setT0=window.setTimeout.bind(window),_clrT0=window.clearTimeout.bind(window),_addW=window.addEventListener.bind(window),_cbSeq=0,_cbPend=new Map();var _uaObj=null,_uaGet=null;try{_uaObj=navigator.userActivation||null;var _uaP=_uaObj&&Object.getPrototypeOf(_uaObj),_uaD=_uaP&&Object.getOwnPropertyDescriptor(_uaP,"isActive");if(_uaD&&typeof _uaD.get==="function")_uaGet=_uaD.get;}catch{}function _isUserAct(){try{if(_uaObj&&_uaGet)return Boolean(_uaGet.call(_uaObj));if(_uaObj)return Boolean(_uaObj.isActive);return false;}catch{return false;}}function _parseHttp(raw){try{if(typeof raw!=="string")return null;var t=raw.trim();if(!t||t.length>4096||/[\\u0000-\\u001f\\u007f]/.test(t))return null;var u=new _URL(t);if(u.protocol!=="https:"&&u.protocol!=="http:")return null;if(!u.hostname||u.username||u.password)return null;var href=u.href;if(!href||href.length>4096||/[\\u0000-\\u001f\\u007f]/.test(href))return null;return href;}catch{return null;}}function _parseLocalHref(raw){try{if(typeof raw!=="string")return null;var t=raw.trim();if(!t||t.length>2048||/[\\u0000-\\u001f\\u007f]/.test(t))return null;if(t.charAt(0)==="#"||t.indexOf("//")===0||t.charAt(0)==="/"||t.charAt(0)==="\\\\")return null;if(/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t))return null;return t;}catch{return null;}}if(_rt&&_post){_addW("message",function(ev){try{if(ev.source!==window.parent)return;var d=ev.data;if(!d||d.__rpReply!==_rt||d.type!=="clipboard-result")return;var p=_cbPend.get(d.id);if(!p)return;_cbPend.delete(d.id);_clrT0(p.tm);if(d.ok)p.res();else p.rej(new Error(d.error||"Clipboard write failed"));}catch{}});}function _bridgeCopy(str,ua){if(!_bt||!_post)return _Promise.reject(new Error("Clipboard bridge unavailable"));var id="cb_"+(++_cbSeq);return new _Promise(function(res,rej){var tm=_setT0(function(){_cbPend.delete(id);rej(new Error("Clipboard timeout"));},8000);_cbPend.set(id,{res:res,rej:rej,tm:tm});try{_post({__rpBridge:_bt,type:"clipboard-write",id:id,text:str,userActivated:Boolean(ua)},"*");}catch(err){_cbPend.delete(id);_clrT0(tm);rej(err);}});}function _bridgeOpenLink(href,ua){if(!_bt||!_post||!href)return false;try{_post({__rpBridge:_bt,type:"open-link",url:href,userActivated:Boolean(ua)},"*");return true;}catch{return false;}}function _bridgeOpenLocalLink(href,ua){if(!_bt||!_post||!href)return false;try{_post({__rpBridge:_bt,type:"open-local-link",href:href,userActivated:Boolean(ua)},"*");return true;}catch{return false;}}(function(){try{var origClip=navigator.clipboard;var origWT=origClip&&typeof origClip.writeText==="function"?origClip.writeText.bind(origClip):null;var origW=origClip&&typeof origClip.write==="function"?origClip.write.bind(origClip):null;var wtImpl=function(text){var str=String(text==null?"":text),ua=_isUserAct();if(origWT){return origWT(str).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},function(){return _bridgeCopy(str,ua);});}return _bridgeCopy(str,ua);};var wImpl=function(items){var ua=_isUserAct();var fallback=function(err){try{var arr=Array.from(items||[]);var first=arr.find(function(it){return it&&Array.isArray(it.types)&&it.types.indexOf("text/plain")>=0&&typeof it.getType==="function";});if(first)return first.getType("text/plain").then(function(b){return b.text();}).then(function(t){return _bridgeCopy(t,ua);});}catch{}return _Promise.reject(err||new Error("Clipboard write unavailable"));};if(origW){return origW(items).then(function(){if(_bt&&_post){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:Boolean(ua)},"*");}catch{}}},fallback);}return fallback();};var proxy={writeText:wtImpl,write:wImpl,readText:origClip&&typeof origClip.readText==="function"?origClip.readText.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));},read:origClip&&typeof origClip.read==="function"?origClip.read.bind(origClip):function(){return _Promise.reject(new Error("Clipboard read unavailable"));}};var wrapped=false;try{Object.defineProperty(navigator,"clipboard",{configurable:true,get:function(){return proxy;}});wrapped=true;}catch{}if(!wrapped&&origClip){try{Object.defineProperty(origClip,"writeText",{configurable:true,writable:true,value:wtImpl});}catch{}try{Object.defineProperty(origClip,"write",{configurable:true,writable:true,value:wImpl});}catch{}}}catch{}try{var origExec=typeof document.execCommand==="function"?document.execCommand.bind(document):null;document.execCommand=function(cmd,showUI,val){var isCopy=String(cmd||"").toLowerCase()==="copy",selText="",ua=isCopy?_isUserAct():false;if(isCopy){try{var ae=document.activeElement;if(ae&&(ae.tagName==="TEXTAREA"||ae.tagName==="INPUT")&&typeof ae.value==="string"&&typeof ae.selectionStart==="number"&&typeof ae.selectionEnd==="number"&&ae.selectionEnd>ae.selectionStart){selText=ae.value.slice(ae.selectionStart,ae.selectionEnd);}if(!selText&&window.getSelection)selText=String(window.getSelection()||"");}catch{}}var ok=false;try{ok=origExec?Boolean(origExec(cmd,showUI,val)):false;}catch{}if(isCopy&&ua&&_bt&&_post){if(ok){try{_post({__rpBridge:_bt,type:"clipboard-notify",ok:true,userActivated:true},"*");}catch{}return true;}if(selText){_bridgeCopy(selText,true).catch(function(){});return true;}}return ok;};}catch{}})();try{window.open=function(u){var rawU=typeof u==="string"?u:String(u||"");var safeUrl=_parseHttp(rawU);if(safeUrl&&_isUserAct()){_bridgeOpenLink(safeUrl,true);return null;}var localHref=_parseLocalHref(rawU);if(localHref&&_isUserAct())_bridgeOpenLocalLink(localHref,true);return null;};}catch{}for(var k of["localStorage","sessionStorage"]){try{void window[k]}catch(err){if(err&&err.name!=="SecurityError")continue;var m=new Map(),p={getItem:function(x){return m.has(String(x))?m.get(String(x)):null},setItem:function(x,v){m.set(String(x),String(v))},removeItem:function(x){m.delete(String(x))},clear:function(){m.clear()},key:function(i){var ks=Array.from(m.keys());return i>=0&&i<ks.length?ks[i]:null},get length(){return m.size}};try{Object.defineProperty(window,k,{configurable:true,get:function(){return p}})}catch{}}}try{var h=window.history;if(h){["pushState","replaceState"].forEach(function(fn){var orig=h[fn];if(typeof orig==="function"){h[fn]=function(st,t,u){try{return orig.apply(this,arguments)}catch(err){if(!err||err.name!=="SecurityError")throw err;if(typeof u==="string"&&u.indexOf("#")>=0){var hash=u.slice(u.indexOf("#"));try{if(fn==="replaceState"){location.replace(hash)}else{location.hash=hash}}catch{}}}}}})}}catch{}try{if(typeof window.BroadcastChannel==="function"){var OrigBC=window.BroadcastChannel;try{var probe=new OrigBC("__rp_probe__");probe.close()}catch(err){if(err&&err.name==="SecurityError"){window.BroadcastChannel=function(name){this.name=String(name||"");this.onmessage=null;this.onmessageerror=null};window.BroadcastChannel.prototype={postMessage:function(){},close:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false}}}}}}catch{}document.addEventListener("click",function(e){if(e.defaultPrevented)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();if(!raw){if(el.hasAttribute("href")||el.hasAttribute("xlink:href"))e.preventDefault();return}if(raw.charAt(0)==="#"){e.preventDefault();var frag=raw.slice(1);if(!frag){try{location.replace("#")}catch{}window.scrollTo({top:0,behavior:"smooth"});return}var dec=frag;try{dec=decodeURIComponent(frag)}catch{}try{location.hash=raw}catch{}var target=document.getElementById(dec)||document.getElementById(frag);if(!target&&typeof document.getElementsByName==="function"){var named=document.getElementsByName(dec);for(var i=0;i<named.length;i++){if(named[i]&&named[i].tagName==="A"){target=named[i];break}}}if(target&&typeof target.scrollIntoView==="function"){target.scrollIntoView({behavior:"smooth",block:"start"})}return}var safeUrl=_parseHttp(raw);e.preventDefault();if(safeUrl){_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));return}var localHref=_parseLocalHref(raw);if(localHref){_bridgeOpenLocalLink(localHref,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("auxclick",function(e){if(e.defaultPrevented||e.button!==1)return;var el=e.target&&e.target.closest?e.target.closest("a,area"):null;if(!el)return;var raw=(el.getAttribute("href")||el.getAttribute("xlink:href")||"").trim();var safeUrl=_parseHttp(raw);if(safeUrl){e.preventDefault();_bridgeOpenLink(safeUrl,Boolean(e.isTrusted||_isUserAct()));return}var localHref=_parseLocalHref(raw);if(localHref){e.preventDefault();_bridgeOpenLocalLink(localHref,Boolean(e.isTrusted||_isUserAct()));}},false);document.addEventListener("submit",function(e){if(!e.defaultPrevented)e.preventDefault()},false);
   /* Viewport-bottom sticky horizontal scrollbar dock & overflow-x:hidden safety guard */
   (function initRpHScroll(){
     var _now=Date.now,_raf=window.requestAnimationFrame.bind(window),_setT=window.setTimeout.bind(window),_clrT=window.clearTimeout.bind(window),_getCS=window.getComputedStyle.bind(window),_createEl=document.createElement.bind(document),_attachShadow=Element.prototype.attachShadow;
@@ -1697,17 +1899,35 @@ function buildOpaqueInteractiveShim(bridgeToken = "", replyToken = "", initialVi
         if(sy>0&&sy<=maxY+40)targetY=Math.min(Math.round(sy),maxY);
         else if(ry>0&&maxY>0)targetY=Math.round(Math.min(1,Math.max(0,ry))*maxY);
         else if(sy>0)targetY=Math.round(sy);
-        if(typeof st.hash==="string"&&/^#[^\\s\\u0000-\\u001f\\u007f]{1,240}$/.test(st.hash)&&!location.hash){
+        var hasValidHash=typeof st.hash==="string"&&/^#[^\\s\\u0000-\\u001f\\u007f]{1,240}$/.test(st.hash);
+        if(hasValidHash&&!location.hash){
           try{window.history&&window.history.replaceState&&window.history.replaceState(null,"",st.hash);}catch{}
         }
         _restoring=true;
-        _appliedY=targetY;
-        if(targetEl){
-          try{if(typeof targetEl.scrollTo==="function")targetEl.scrollTo({left:sx,top:targetY,behavior:"instant"});else{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}}catch{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}
-        }else if(_scrollTo){
-          try{_scrollTo({left:sx,top:targetY,behavior:"instant"});}catch{try{_scrollTo(sx,targetY);}catch{}}
+        var hashScrolled=false;
+        if(hasValidHash&&sy<=0&&ry<=0){
+          var hFrag=st.hash.slice(1),hDec=hFrag;
+          try{hDec=decodeURIComponent(hFrag);}catch{}
+          var hTarget=document.getElementById(hDec)||document.getElementById(hFrag);
+          if(!hTarget&&typeof document.getElementsByName==="function"){
+            var hNamed=document.getElementsByName(hDec);
+            for(var hi=0;hi<hNamed.length;hi++){if(hNamed[hi]&&hNamed[hi].tagName==="A"){hTarget=hNamed[hi];break;}}
+          }
+          if(hTarget&&typeof hTarget.scrollIntoView==="function"){
+            try{hTarget.scrollIntoView({behavior:"instant",block:"start"});hashScrolled=true;}catch{}
+          }
         }
-        _lastY=targetY;_lastX=sx;_lastRatioY=maxY>0?Math.min(1,Math.max(0,targetY/maxY)):(ry||0);
+        if(!hashScrolled){
+          _appliedY=targetY;
+          if(targetEl){
+            try{if(typeof targetEl.scrollTo==="function")targetEl.scrollTo({left:sx,top:targetY,behavior:"instant"});else{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}}catch{targetEl.scrollTop=targetY;targetEl.scrollLeft=sx;}
+          }else if(_scrollTo){
+            try{_scrollTo({left:sx,top:targetY,behavior:"instant"});}catch{try{_scrollTo(sx,targetY);}catch{}}
+          }
+        }
+        var curTop=targetEl?(targetEl.scrollTop||0):((window.scrollY||window.pageYOffset||(de&&de.scrollTop)||0));
+        _appliedY=hashScrolled?curTop:targetY;
+        _lastY=hashScrolled?curTop:targetY;_lastX=sx;_lastRatioY=maxY>0?Math.min(1,Math.max(0,_lastY/maxY)):(ry||0);
         _lastHash=location.hash||st.hash||"";
         _setT0(function(){if(_restoreSeq===rseq)_restoring=false;},70);
       }catch{if(_restoreSeq===rseq)_restoring=false;}
@@ -2471,6 +2691,7 @@ function updateHtmlHud() {
   const wrap = state.htmlHudShadow.getElementById("hudWrap");
   if (!wrap) return;
 
+  const hasBack = state.localNavHistory.length > 0;
   if (state.htmlHudCollapsed) {
     wrap.className = "hud-wrap collapsed";
     const tag = virtualViewport
@@ -2478,7 +2699,10 @@ function updateHtmlHud() {
         ? `${Math.round(virtualViewport.scale * 100)}%`
         : `${virtualViewport.width} (${Math.round(virtualViewport.scale * 100)}%)`
       : "预览";
-    wrap.innerHTML = `<button class="hud-btn" id="hudExpand" title="展开视口缩放、源码与安全静态切换（支持 Ctrl+滚轮缩放）">${tag} ▾</button>`;
+    wrap.innerHTML = `${hasBack ? `<button class="hud-btn" id="hudBack" title="返回上一个文件">← 返回</button>` : ""}<button class="hud-btn" id="hudExpand" title="展开视口缩放、源码与安全静态切换（支持 Ctrl+滚轮缩放）">${tag} ▾</button>`;
+    state.htmlHudShadow.getElementById("hudBack")?.addEventListener("click", () => {
+      void navigateBackLocalLink();
+    });
     state.htmlHudShadow.getElementById("hudExpand")?.addEventListener("click", () => {
       state.htmlHudCollapsed = false;
       state.htmlHudUserCollapsed = false;
@@ -2503,6 +2727,7 @@ function updateHtmlHud() {
   wrap.className = "hud-wrap";
   wrap.innerHTML = `
     <div class="hud-row">
+      ${hasBack ? `<button class="hud-btn" id="hudBack" title="返回上一个文件">← 返回</button><span class="hud-sep"></span>` : ""}
       <button class="hud-btn ${m === "auto" || m === "native" ? "active" : ""}" data-m="auto" title="原生 1:1 自适应渲染（支持 Ctrl+滚轮缩放与宽表底部横向滚动条）">自适应</button>
       <button class="hud-btn ${m === "w1440" ? "active" : ""}" data-m="w1440" title="按 1440px 宽屏虚拟视口浏览（可切适应或 1:1 横向滚动）">1440</button>
       <button class="hud-btn ${m === "w1600" ? "active" : ""}" data-m="w1600" title="按 1600px 宽屏虚拟视口浏览">1600</button>
@@ -2523,6 +2748,9 @@ function updateHtmlHud() {
     </div>
   `;
 
+  state.htmlHudShadow.getElementById("hudBack")?.addEventListener("click", () => {
+    void navigateBackLocalLink();
+  });
   wrap.querySelectorAll("[data-m]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.htmlMode = btn.dataset.m;
@@ -3656,6 +3884,7 @@ async function mountNativeHtmlDocument(isReload = false) {
     return;
   }
   const myGen = state.loadGen;
+  const myContentVer = state.htmlContentVer;
   state.htmlRenderId++;
   state.htmlMounted = true;
   hideLoading();
@@ -3845,6 +4074,17 @@ async function mountNativeHtmlDocument(isReload = false) {
           showHtmlFeedbackToast("宿主限制了直接跳转，可复制链接后在浏览器打开：", { fallbackUrl: safeUrl });
         }
       })();
+      return;
+    }
+
+    if (d.type === "open-local-link") {
+      if (!isIframeFocused || !d.userActivated || !parentUserActive) return;
+      const now = performance.now();
+      if (state.lastBridgeOpenUrlAt > 0 && now - state.lastBridgeOpenUrlAt < 300) return;
+      const rawHref = typeof d.href === "string" ? d.href.trim() : "";
+      if (!rawHref || rawHref.length > 2048) return;
+      state.lastBridgeOpenUrlAt = now;
+      void openLocalLinkReliably(rawHref, myGen, myContentVer);
     }
   };
   state.htmlBridgeMsgHandler = onBridgeMessage;
@@ -6095,10 +6335,13 @@ function applySessionSnapshot(res, { reconcile = false, preserveOptimisticUri = 
       ensureOptimisticTab(state.file);
     }
     if (reconcile && state.file?.resourceUri) {
-      const isLocalFallbackUri = /^local-(?:confirmed|picked):\/\//i.test(state.file.resourceUri);
+      const isLocalFallbackUri = /^local-(?:confirmed|picked|link):\/\//i.test(state.file.resourceUri);
       const stillOpen = state.sessionTabs.some((t) => t.resourceUri === state.file.resourceUri);
       if (!stillOpen && !isLocalFallbackUri) {
         state.loadGen++;
+        state.localNavHistory = [];
+        state.localNavToken = "";
+        syncLocalNavBackBtn();
         state.hostVerifiedRead = null;
         state.userInteractiveOptIn = null;
         state.htmlInteractive = false;
@@ -6608,6 +6851,7 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   state.rawBase64 = "";
   state.rawBytes = null;
   state.rawText = "";
+  state.localNavToken = "";
 
   if (els.badge) {
     els.badge.textContent = isDelimitedExt(ext) ? ext.slice(1).toUpperCase() : badgeLabel(category);
@@ -6617,11 +6861,13 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
     els.filename.textContent = name;
     els.filename.title = name;
   }
+  syncLocalNavBackBtn();
   showNotice("");
 }
 
 async function loadConfirmedLargeFile(candidate) {
   if (!candidate?.confirmToken) return;
+  state.localNavHistory = [];
   const confirmGen = ++state.loadGen;
   const name = candidate.name || state.file?.name || "large_file";
   // Independent confirmed session URI so original host antigravity-file:// session cache is NEVER polluted!
@@ -6685,6 +6931,7 @@ async function loadConfirmedLargeFile(candidate) {
 
 async function loadPickedLocalFile(pickedFile) {
   if (!pickedFile) return;
+  state.localNavHistory = [];
   const pickGen = ++state.loadGen;
   const name = pickedFile.name || "local_file";
   // ALWAYS allocate an independent local-picked:// URI so picking file B NEVER overwrites host file A's cache or sameUri check!
@@ -6763,7 +7010,7 @@ async function loadPickedLocalFile(pickedFile) {
   }
 }
 
-async function loadFile(file) {
+async function loadFile(file, opts = {}) {
   if (!file || !file.resourceUri) return;
   // Same URI metadata sync: NEVER auto-enable interactive scripts from tool input/result!
   const sameUri = state.loadedUri === file.resourceUri;
@@ -6778,6 +7025,9 @@ async function loadFile(file) {
     return;
   }
 
+  if (!opts?.preserveHistory) {
+    state.localNavHistory = [];
+  }
   const myGen = ++state.loadGen;
   const ext = extOf(file.name);
   const category = categoryOf(ext);

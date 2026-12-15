@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   getDataPaths,
@@ -25,10 +26,13 @@ import {
   writeOsClipboardText,
 } from "../sidecars/file_preview/lib/shared-state.mjs";
 import {
+  LOCAL_LINK_ALLOWED_EXTS,
   assertReadablePreviewFile,
   isBlockedExecutable,
+  isLexicallyInsideDir,
   isPathInsideDir,
   isSensitivePath,
+  parseSafeRelativeLocalHref,
   safeRealpath,
 } from "../sidecars/file_preview/lib/path-auth.mjs";
 import { classifyFile, scanWorkspaces } from "../sidecars/file_preview/lib/file-scanner.mjs";
@@ -63,7 +67,7 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.11";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.12";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
@@ -498,6 +502,38 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ["app"] } },
   },
+  {
+    name: "app_resolve_local_link",
+    title: "Resolve Relative Local Link from Open HTML",
+    description:
+      "App-only: locate the verified local source HTML via exact SHA-256 content match inside authorized workspace/recent roots, resolve a safe relative local previewable link within authorized roots, and return a file:// URI plus single-use fallback snapshot token.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        resourceUri: { type: "string" },
+        sourceName: { type: "string" },
+        href: { type: "string" },
+        sourceNavToken: { type: "string" },
+      },
+      required: ["resourceUri", "href"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "app_load_local_link_snapshot",
+    title: "Load Local Link Target Snapshot (Fallback)",
+    description:
+      "App-only: consume a single-use fallbackToken returned by app_resolve_local_link, re-verify exact file identity via O_NOFOLLOW + bigint fstatSync, and return bounded immutable snapshot handles for in-viewer fallback rendering.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fallbackToken: { type: "string" },
+        resourceUri: { type: "string" },
+      },
+      required: ["fallbackToken", "resourceUri"],
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
 ];
 
 // Bounded LRU in-memory lookup maps for app-only chunked/paged fetches
@@ -507,6 +543,18 @@ const pdfFilesByKey = new Map(); // cacheKey -> string | { filePath, expectedSiz
 const pendingLargeConfirms = new Map(); // confirmToken -> { realPath, allowedRoots, expectedSize, expectedMtimeMs, expectedIno, expectedDev, ext, baseName, createdAt }
 const MAX_PENDING_CONFIRMS = 16;
 const CONFIRM_TTL_MS = 5 * 60 * 1000;
+const sessionLinkRoots = new Map(); // lowerRealDir -> realDir (bounded LRU of verified source directories in this MCP session)
+const resolvedNavTokens = new Map(); // navToken -> { resourceUri, realPath, createdAt }
+const pendingLocalLinkSnapshots = new Map(); // fallbackToken -> spec
+const LOCAL_LINK_TOKEN_TTL_MS = 2 * 60 * 1000;
+const LOCAL_LINK_NAV_TTL_MS = 30 * 60 * 1000;
+const HTML_SOURCE_EXTS = new Set([".html", ".htm", ".xhtml"]);
+let clientSupportsRoots = false;
+let cachedMcpRoots = [];
+let mcpRootsFetchedAt = 0;
+let mcpRootsEpoch = 0;
+let serverReqSeq = 0;
+const pendingServerRequests = new Map(); // id -> { resolve, timer }
 // Bounded multi-file session tab registry persisted to state.json (metadata only in RAM; bytes in cache/mcp_blobs)
 const SERVER_EPOCH = crypto.randomBytes(6).toString("hex");
 let globalFenceSeq = 1;
@@ -518,6 +566,7 @@ const pendingTabUploads = new Map(); // uploadId -> { resourceUri, fenceToken, c
 let tabRev = 1;
 let lastAppClipboardAt = 0;
 let lastAppOpenUrlAt = 0;
+let lastAppLocalLinkAt = 0;
 
 function clearPendingUploadsForUri(resourceUri) {
   for (const [k, v] of pendingTabUploads.entries()) {
@@ -1303,43 +1352,32 @@ async function probeAuthorizedLargeLocalFile({ resourceUri, name, expectedBytes,
   };
 }
 
-function confirmAndSnapshotLargeLocalFile(confirmToken, resourceUri) {
-  const token = String(confirmToken || "").trim();
-  const uri = String(resourceUri || "").trim();
-  const now = Date.now();
-  pruneExpiredConfirms(now);
-  const spec = pendingLargeConfirms.get(token);
-  if (!spec) {
-    throw new Error("大文件确认令牌无效或已过期，请点击重试或手动选择本地文件。");
-  }
-  // Single-use token: consume immediately before any verification or open
-  pendingLargeConfirms.delete(token);
-  if (!uri || uri !== spec.resourceUri) {
-    throw new Error("大文件确认令牌与目标资源 URI 不匹配，请重试或手动选择本地文件。");
-  }
-
+function snapshotVerifiedLocalSpec(spec) {
   let lst;
   try {
     lst = fs.lstatSync(spec.realPath, { bigint: true });
   } catch {
-    throw new Error("目标大文件已不存在，请重新确认或手动选择本地文件。");
+    throw new Error("目标文件已不存在，请重试或从文件树打开。");
   }
   const maxLargeBig = BigInt(MAX_LARGE_FILE_BYTES);
   if (lst.isSymbolicLink() || !lst.isFile()) {
-    throw new Error("目标大文件类型无效（不支持符号链接或非常规文件）。");
+    throw new Error("目标文件类型无效（不支持符号链接或非常规文件）。");
   }
   if (lst.size !== spec.expectedSize || lst.size > maxLargeBig) {
-    throw new Error("目标大文件体积在确认期间发生变化，请重试。");
+    throw new Error("目标文件体积在校验期间发生变化，请重试。");
   }
   if (lst.dev !== spec.expectedDev || lst.ino !== spec.expectedIno) {
-    throw new Error("目标大文件身份在确认期间被替换，已中止读取。");
+    throw new Error("目标文件身份在校验期间被替换，已中止读取。");
+  }
+  if (!Array.isArray(spec.allowedRoots) || spec.allowedRoots.length === 0) {
+    throw new Error("缺少已授权目录范围，已中止读取。");
   }
   const checked = assertReadablePreviewFile(spec.realPath, {
     allowOutsideRoots: false,
     allowedRoots: spec.allowedRoots,
   });
   if (checked.realPath !== spec.realPath || isInsideRemoteCacheDir(checked.realPath)) {
-    throw new Error("目标大文件路径校验失败，请重新确认。");
+    throw new Error("目标文件路径校验失败，请重试。");
   }
 
   const openFlags = getSafeReadOnlyOpenFlags();
@@ -1347,28 +1385,28 @@ function confirmAndSnapshotLargeLocalFile(confirmToken, resourceUri) {
   try {
     fd = fs.openSync(spec.realPath, openFlags);
   } catch {
-    throw new Error("无法打开目标大文件，请检查权限或手动选择本地文件。");
+    throw new Error("无法打开目标文件，请检查权限或手动选择本地文件。");
   }
   try {
     const fst = fs.fstatSync(fd, { bigint: true });
     if (!fst.isFile() || fst.size !== spec.expectedSize || fst.size > maxLargeBig) {
-      throw new Error("目标大文件体积在确认期间发生变化，请重试。");
+      throw new Error("目标文件体积在读取期间发生变化，请重试。");
     }
     if (fst.mtimeNs !== spec.expectedMtimeNs || fst.ctimeNs !== spec.expectedCtimeNs) {
-      throw new Error("目标大文件在确认期间已被修改，请重试。");
+      throw new Error("目标文件在读取期间已被修改，请重试。");
     }
     if (fst.ino !== spec.expectedIno || fst.dev !== spec.expectedDev) {
-      throw new Error("目标大文件身份在确认期间被替换，已中止读取。");
+      throw new Error("目标文件身份在读取期间被替换，已中止读取。");
     }
     // Post-open lstat verification closes Windows non-O_NOFOLLOW reparse-point swap window
     let postLst;
     try {
       postLst = fs.lstatSync(spec.realPath, { bigint: true });
     } catch {
-      throw new Error("目标大文件路径在打开后失效，已中止读取。");
+      throw new Error("目标文件路径在打开后失效，已中止读取。");
     }
     if (postLst.isSymbolicLink() || !postLst.isFile() || postLst.dev !== fst.dev || postLst.ino !== fst.ino) {
-      throw new Error("目标大文件身份在打开期间被替换，已中止读取。");
+      throw new Error("目标文件身份在打开期间被替换，已中止读取。");
     }
     // Stream exact verified bytes from THIS single FD into an immutable content-addressed private snapshot,
     // and re-verify fstatSync(fd) (size, dev, ino, mtimeNs, ctimeNs) AFTER copy & BEFORE publishing!
@@ -1397,6 +1435,610 @@ function confirmAndSnapshotLargeLocalFile(confirmToken, resourceUri) {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function confirmAndSnapshotLargeLocalFile(confirmToken, resourceUri) {
+  const token = String(confirmToken || "").trim();
+  const uri = String(resourceUri || "").trim();
+  const now = Date.now();
+  pruneExpiredConfirms(now);
+  const spec = pendingLargeConfirms.get(token);
+  if (!spec) {
+    throw new Error("大文件确认令牌无效或已过期，请点击重试或手动选择本地文件。");
+  }
+  // Single-use token: consume immediately before any verification or open
+  pendingLargeConfirms.delete(token);
+  if (!uri || uri !== spec.resourceUri) {
+    throw new Error("大文件确认令牌与目标资源 URI 不匹配，请重试或手动选择本地文件。");
+  }
+  return snapshotVerifiedLocalSpec(spec);
+}
+
+const LOCAL_LINK_URI_RE = /^local-(?:link|confirmed):\/\/[^\s\u0000-\u001f]+$/i;
+
+function isBroadOrUnsafeAnchorDir(dir) {
+  if (!dir || typeof dir !== "string") return true;
+  if (isFilesystemRootDir(dir) || isInsideRemoteCacheDir(dir) || isSensitivePath(dir)) return true;
+  const cmp = (p) => {
+    const r = safeRealpath(p);
+    return process.platform === "win32" ? r.toLowerCase() : r;
+  };
+  const realDir = safeRealpath(dir);
+  const dCmp = cmp(realDir);
+  const home = os.homedir();
+  const pluginRoot = resolvePluginRoot(__dirname);
+  const dataDir = getDataPaths().dataDir;
+  const geminiDir = path.join(home, ".gemini");
+  const agyDir = path.join(geminiDir, "antigravity");
+  const blockedSubtrees = [
+    pluginRoot,
+    dataDir,
+    path.join(geminiDir, "config"),
+    path.join(agyDir, "brain"),
+    path.join(home, "AppData", "Roaming"),
+  ];
+  for (const sub of blockedSubtrees) {
+    if (sub && isPathInsideDir(realDir, sub)) return true;
+  }
+  const blockedExactDirs = [
+    home,
+    path.dirname(home),
+    os.tmpdir(),
+    geminiDir,
+    agyDir,
+    path.join(agyDir, "scratch"),
+    path.join(home, "Downloads"),
+    path.join(home, "Documents"),
+    path.join(home, "Desktop"),
+    path.join(home, "Pictures"),
+    path.join(home, "Videos"),
+    path.join(home, "Music"),
+    path.join(home, "OneDrive"),
+    path.join(home, "AppData"),
+    path.join(home, "AppData", "Local"),
+    path.join(home, "AppData", "LocalLow"),
+    path.join(home, "Library"),
+  ];
+  for (const exact of blockedExactDirs) {
+    if (exact && dCmp === cmp(exact)) return true;
+  }
+  if (process.platform === "win32") {
+    const winSys = [
+      process.env.SystemRoot || "C:\\Windows",
+      process.env.ProgramFiles || "C:\\Program Files",
+      process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
+      process.env.ProgramData || "C:\\ProgramData",
+    ];
+    for (const s of winSys) {
+      if (s && isPathInsideDir(realDir, s)) return true;
+    }
+  } else {
+    const posixExact = new Set([
+      "/tmp",
+      "/private/tmp",
+      "/var",
+      "/private/var",
+      "/etc",
+      "/private/etc",
+      "/usr",
+      "/System",
+      "/Library",
+      "/Applications",
+      "/opt",
+      "/Volumes",
+      "/mnt",
+      "/root",
+      "/home",
+      "/Users",
+    ]);
+    if (posixExact.has(realDir)) return true;
+    for (const s of ["/etc", "/private/etc", "/usr", "/System"]) {
+      if (isPathInsideDir(realDir, s)) return true;
+    }
+  }
+  return false;
+}
+
+function sendServerRequest(method, params = {}, timeoutMs = 1500) {
+  const id = `rp_srv_${++serverReqSeq}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingServerRequests.delete(id);
+      resolve(null);
+    }, timeoutMs);
+    pendingServerRequests.set(id, {
+      resolve: (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      timer,
+    });
+    try {
+      sendMessage({ jsonrpc: "2.0", id, method, params });
+    } catch {
+      clearTimeout(timer);
+      pendingServerRequests.delete(id);
+      resolve(null);
+    }
+  });
+}
+
+async function getMcpWorkspaceRoots() {
+  if (!clientSupportsRoots) return [];
+  const now = Date.now();
+  if (mcpRootsFetchedAt > 0 && now - mcpRootsFetchedAt < 10_000) {
+    return cachedMcpRoots;
+  }
+  const reqEpoch = mcpRootsEpoch;
+  const res = await sendServerRequest("roots/list", {}, 1500);
+  if (!res) {
+    // Transient timeout/error: preserve prior cached roots instead of wiping for 10s
+    return cachedMcpRoots;
+  }
+  const list = Array.isArray(res.roots) ? res.roots : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const raw = typeof item?.uri === "string" ? item.uri.trim() : "";
+    if (!raw || !raw.toLowerCase().startsWith("file://")) continue;
+    let norm = "";
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== "file:") continue;
+      // Reject remote UNC hosts like file://server/share/...
+      if (u.hostname && u.hostname.toLowerCase() !== "localhost") continue;
+      norm = path.resolve(fileURLToPath(u));
+    } catch {
+      continue;
+    }
+    if (!norm) continue;
+    try {
+      const real = safeRealpath(norm);
+      if (!real || isBroadOrUnsafeAnchorDir(real)) continue;
+      const lst = fs.lstatSync(real);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+      const k = process.platform === "win32" ? real.toLowerCase() : real;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(real);
+      }
+    } catch {
+      // ignore invalid root
+    }
+  }
+  if (reqEpoch === mcpRootsEpoch) {
+    cachedMcpRoots = out;
+    mcpRootsFetchedAt = Date.now();
+  }
+  return out;
+}
+
+function pruneExpiredLocalLinkTokens(now = Date.now()) {
+  for (const [k, v] of pendingLocalLinkSnapshots.entries()) {
+    if (now - v.createdAt > LOCAL_LINK_TOKEN_TTL_MS) pendingLocalLinkSnapshots.delete(k);
+  }
+  for (const [k, v] of resolvedNavTokens.entries()) {
+    if (now - v.createdAt > LOCAL_LINK_NAV_TTL_MS) resolvedNavTokens.delete(k);
+  }
+}
+
+function readBoundedVerifiedSourceFile(candPath, expectedSizes) {
+  let lst;
+  try {
+    lst = fs.lstatSync(candPath, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) return null;
+  const sz = Number(lst.size);
+  if (!expectedSizes.includes(sz) || sz > MAX_MCP_INPUT_BYTES) return null;
+  const real = safeRealpath(candPath);
+  if (!real || isInsideRemoteCacheDir(real) || isSensitivePath(real) || isBlockedExecutable(real)) return null;
+  let realLst;
+  try {
+    realLst = fs.lstatSync(real, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (realLst.isSymbolicLink() || !realLst.isFile() || realLst.dev !== lst.dev || realLst.ino !== lst.ino) return null;
+  let fd;
+  try {
+    fd = fs.openSync(real, getSafeReadOnlyOpenFlags());
+  } catch {
+    return null;
+  }
+  try {
+    const fst = fs.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino || Number(fst.size) !== sz) return null;
+    let postLst;
+    try {
+      postLst = fs.lstatSync(real, { bigint: true });
+    } catch {
+      return null;
+    }
+    if (postLst.isSymbolicLink() || !postLst.isFile() || postLst.dev !== fst.dev || postLst.ino !== fst.ino) return null;
+    const buf = Buffer.alloc(sz);
+    let offset = 0;
+    while (offset < sz) {
+      const n = fs.readSync(fd, buf, offset, sz - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    if (offset !== sz) return null;
+    return { real, buf };
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function resolveLocalHtmlLink({ resourceUri, sourceName, href, sourceNavToken }) {
+  const uri = String(resourceUri || "").trim();
+  if (!HOST_RESOURCE_URI_RE.test(uri) && !LOCAL_LINK_URI_RE.test(uri)) {
+    return { ok: true, found: false, reason: "invalid_uri" };
+  }
+  const parsed = parseSafeRelativeLocalHref(href);
+  if (!parsed.ok) {
+    return { ok: true, found: false, reason: parsed.reason, ext: parsed.ext || "" };
+  }
+
+  pruneExpiredLocalLinkTokens();
+  const st = readState();
+  const mcpRoots = await getMcpWorkspaceRoots();
+  const addSafeDir = (rawDir, map) => {
+    if (!rawDir || typeof rawDir !== "string" || /^ssh:\/\//i.test(rawDir)) return null;
+    const norm = normalizeFilePath(rawDir);
+    if (!norm) return null;
+    try {
+      const real = safeRealpath(norm);
+      if (!real || isBroadOrUnsafeAnchorDir(real)) return null;
+      const lst = fs.lstatSync(real);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      const k = process.platform === "win32" ? real.toLowerCase() : real;
+      if (!map.has(k)) map.set(k, real);
+      return real;
+    } catch {
+      return null;
+    }
+  };
+
+  const primaryRootMap = new Map();
+  for (const r of mcpRoots) addSafeDir(r, primaryRootMap);
+  for (const r of sessionLinkRoots.values()) addSafeDir(r, primaryRootMap);
+  for (const r of Array.isArray(st.workspaceRoots) ? st.workspaceRoots : []) addSafeDir(r, primaryRootMap);
+  try {
+    addSafeDir(process.cwd(), primaryRootMap);
+  } catch {
+    // ignore cwd errors
+  }
+
+  const recentDirMap = new Map();
+  const addRecentDir = (rawPath) => {
+    if (!rawPath || typeof rawPath !== "string" || /^ssh:\/\//i.test(rawPath)) return;
+    const norm = normalizeFilePath(rawPath);
+    if (!norm) return;
+    addSafeDir(path.dirname(norm), recentDirMap);
+  };
+  if (st.activeFile && !st.activeFileRemote) addRecentDir(st.activeFile);
+  for (const rf of Array.isArray(st.recentFiles) ? st.recentFiles : []) {
+    if (rf && rf.path && !rf.isRemote && !rf.remote) addRecentDir(rf.path);
+  }
+
+  const baseAuthorizedRoots = Array.from(new Map([...primaryRootMap, ...recentDirMap]).values());
+
+  // Safe 1-level parent of recent file dirs: consulted ONLY after primary+recent search fails,
+  // NEVER promoted to sessionLinkRoots, and NEVER expands targetAllowedRoots beyond baseAuthorizedRoots!
+  const recentAncestorMap = new Map();
+  for (const dir of recentDirMap.values()) {
+    const parent = path.dirname(dir);
+    if (parent && parent !== dir) {
+      addSafeDir(parent, recentAncestorMap);
+    }
+  }
+
+  const sourceMatches = new Map(); // lowerReal -> { realPath, fromAncestorOnly }
+  const navTok = typeof sourceNavToken === "string" ? sourceNavToken.trim() : "";
+  if (navTok) {
+    const navEntry = lruGet(resolvedNavTokens, navTok);
+    if (navEntry && navEntry.resourceUri === uri && navEntry.realPath) {
+      try {
+        const navExt = path.extname(navEntry.realPath).toLowerCase();
+        const lst = fs.lstatSync(navEntry.realPath, { bigint: true });
+        const real = safeRealpath(navEntry.realPath);
+        if (
+          HTML_SOURCE_EXTS.has(navExt) &&
+          !lst.isSymbolicLink() &&
+          lst.isFile() &&
+          real === navEntry.realPath &&
+          !isInsideRemoteCacheDir(real) &&
+          !isSensitivePath(real) &&
+          !isBlockedExecutable(real) &&
+          baseAuthorizedRoots.some((r) => isPathInsideDir(real, r))
+        ) {
+          const k = process.platform === "win32" ? real.toLowerCase() : real;
+          sourceMatches.set(k, { realPath: real, fromAncestorOnly: false });
+        }
+      } catch {
+        // fall through to SHA-256 search
+      }
+    }
+  }
+
+  if (sourceMatches.size === 0) {
+    const tab = sessionTabs.find((t) => t.resourceUri === uri);
+    if (!tab?.blobPath || !fs.existsSync(tab.blobPath)) {
+      return { ok: true, found: false, reason: "source_blob_not_ready" };
+    }
+    // Prefer server-recorded tab.name over client-supplied sourceName, and require HTML source extension
+    const sourceBaseName = path.basename(String(tab.name || sourceName || "").trim());
+    if (!sourceBaseName || sourceBaseName === "." || sourceBaseName === "..") {
+      return { ok: true, found: false, reason: "invalid_source_name" };
+    }
+    if (!HTML_SOURCE_EXTS.has(path.extname(sourceBaseName).toLowerCase())) {
+      return { ok: true, found: false, reason: "invalid_source_ext" };
+    }
+    let blobBuf;
+    try {
+      const bSt = fs.statSync(tab.blobPath);
+      if (!bSt.isFile() || bSt.size > MAX_MCP_INPUT_BYTES) {
+        return { ok: true, found: false, reason: "source_too_large" };
+      }
+      blobBuf = fs.readFileSync(tab.blobPath);
+    } catch {
+      return { ok: true, found: false, reason: "source_blob_not_ready" };
+    }
+    const blobSize = blobBuf.length;
+    const blobSha = crypto.createHash("sha256").update(blobBuf).digest("hex");
+    const isTextBlob = Boolean(tab.isText);
+    const expectedSizes = isTextBlob ? [blobSize, blobSize + 3] : [blobSize];
+    const targetCmp = process.platform === "win32" ? sourceBaseName.toLowerCase() : sourceBaseName;
+
+    const inspectSourceCandidate = (candPath, fromAncestorOnly = false) => {
+      if (sourceMatches.size >= 4) return;
+      const base = path.basename(candPath);
+      if ((process.platform === "win32" ? base.toLowerCase() : base) !== targetCmp) return;
+      if (isInsideRemoteCacheDir(candPath) || isSensitivePath(candPath) || isBlockedExecutable(candPath)) return;
+      const readRes = readBoundedVerifiedSourceFile(candPath, expectedSizes);
+      if (!readRes) return;
+      const { real, buf: candBuf } = readRes;
+      let matched = false;
+      if (candBuf.length === blobSize) {
+        matched = crypto.createHash("sha256").update(candBuf).digest("hex") === blobSha;
+      } else if (
+        isTextBlob &&
+        candBuf.length === blobSize + 3 &&
+        candBuf[0] === 0xef &&
+        candBuf[1] === 0xbb &&
+        candBuf[2] === 0xbf
+      ) {
+        matched = crypto.createHash("sha256").update(candBuf.subarray(3)).digest("hex") === blobSha;
+      }
+      if (matched) {
+        const k = process.platform === "win32" ? real.toLowerCase() : real;
+        if (!sourceMatches.has(k)) {
+          sourceMatches.set(k, { realPath: real, fromAncestorOnly });
+        }
+      }
+    };
+
+    // Pass 1: Direct check strictly in primaryRootMap + recentDirMap
+    const primaryDirectDirs = new Map([...primaryRootMap, ...recentDirMap]);
+    for (const dir of primaryDirectDirs.values()) {
+      inspectSourceCandidate(path.join(dir, sourceBaseName), false);
+    }
+
+    // Pass 2: Bounded non-blocking BFS strictly within primaryRootMap (NEVER recentAncestorMap!)
+    if (sourceMatches.size === 0 && primaryRootMap.size > 0) {
+      const MAX_DEPTH = 5;
+      const MAX_VISITED = 4000;
+      let visited = 0;
+      const seenDirs = new Set();
+      const queue = Array.from(primaryRootMap.values()).map((dir) => ({ dir, depth: 0 }));
+      let qHead = 0;
+      while (qHead < queue.length && sourceMatches.size < 4 && visited < MAX_VISITED) {
+        const { dir, depth } = queue[qHead++];
+        let dirReal;
+        try {
+          const dLst = await fs.promises.lstat(dir);
+          if (dLst.isSymbolicLink() || !dLst.isDirectory()) continue;
+          dirReal = safeRealpath(dir);
+          if (!dirReal || isBroadOrUnsafeAnchorDir(dirReal)) continue;
+        } catch {
+          continue;
+        }
+        const dk = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
+        if (seenDirs.has(dk)) continue;
+        seenDirs.add(dk);
+
+        let dh;
+        try {
+          dh = await fs.promises.opendir(dirReal);
+        } catch {
+          continue;
+        }
+        try {
+          while (visited < MAX_VISITED && sourceMatches.size < 4) {
+            const ent = await dh.read();
+            if (!ent) break;
+            visited++;
+            const full = path.join(dirReal, ent.name);
+            let isSym = ent.isSymbolicLink();
+            let isDir = ent.isDirectory();
+            let isFile = ent.isFile();
+            if (!isSym && !isDir && !isFile) {
+              try {
+                const uLst = await fs.promises.lstat(full);
+                isSym = uLst.isSymbolicLink();
+                isDir = !isSym && uLst.isDirectory();
+                isFile = !isSym && uLst.isFile();
+              } catch {
+                continue;
+              }
+            }
+            if (isSym) continue;
+            if (isDir) {
+              if (ent.name.startsWith(".") || LARGE_SCAN_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
+              if (depth < MAX_DEPTH && !isInsideRemoteCacheDir(full) && !isSensitivePath(full)) {
+                queue.push({ dir: full, depth: depth + 1 });
+              }
+            } else if (isFile) {
+              inspectSourceCandidate(full, false);
+            }
+          }
+        } catch {
+          // ignore dir read errors
+        } finally {
+          try {
+            await dh.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // Pass 3: Fallback direct check in 1-level recentAncestorMap ONLY when Pass 1 & Pass 2 found nothing.
+    // Targets matched via Pass 3 remain strictly restricted to baseAuthorizedRoots and NEVER promote to sessionLinkRoots!
+    if (sourceMatches.size === 0 && recentAncestorMap.size > 0) {
+      for (const dir of recentAncestorMap.values()) {
+        inspectSourceCandidate(path.join(dir, sourceBaseName), true);
+      }
+    }
+  }
+
+  if (sourceMatches.size === 0) {
+    return { ok: true, found: false, reason: "source_not_found" };
+  }
+  // Fail closed on ambiguous source BEFORE touching any target path
+  if (sourceMatches.size > 1) {
+    return { ok: true, found: false, reason: "ambiguous" };
+  }
+
+  const chosenSource = sourceMatches.values().next().value;
+  const srcDir = path.dirname(chosenSource.realPath);
+  const targetAllowedRoots = chosenSource.fromAncestorOnly
+    ? baseAuthorizedRoots
+    : Array.from(new Set([...baseAuthorizedRoots, srcDir]));
+  const targetPath = path.resolve(srcDir, parsed.relPath);
+
+  // Lexical confinement BEFORE touching filesystem prevents out-of-root existence/type oracles
+  if (targetAllowedRoots.length === 0 || !targetAllowedRoots.some((r) => isLexicallyInsideDir(targetPath, r))) {
+    return { ok: true, found: false, reason: "outside_authorized_root" };
+  }
+
+  let lst;
+  try {
+    lst = await fs.promises.lstat(targetPath, { bigint: true });
+  } catch {
+    return { ok: true, found: false, reason: "target_not_found" };
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return { ok: true, found: false, reason: "blocked_target" };
+  }
+  const targetReal = safeRealpath(targetPath);
+  let realLst;
+  try {
+    realLst = await fs.promises.lstat(targetReal, { bigint: true });
+  } catch {
+    return { ok: true, found: false, reason: "target_not_found" };
+  }
+  if (realLst.isSymbolicLink() || !realLst.isFile() || realLst.dev !== lst.dev || realLst.ino !== lst.ino) {
+    return { ok: true, found: false, reason: "blocked_target" };
+  }
+  if (isInsideRemoteCacheDir(targetReal) || isSensitivePath(targetReal) || isBlockedExecutable(targetReal)) {
+    return { ok: true, found: false, reason: "blocked_target" };
+  }
+  if (!targetAllowedRoots.some((r) => isPathInsideDir(targetReal, r))) {
+    return { ok: true, found: false, reason: "outside_authorized_root" };
+  }
+  let checked;
+  try {
+    checked = assertReadablePreviewFile(targetReal, { allowedRoots: targetAllowedRoots, allowOutsideRoots: false });
+  } catch {
+    return { ok: true, found: false, reason: "blocked_target" };
+  }
+  const finalExt = path.extname(checked.realPath).toLowerCase();
+  if (checked.realPath !== targetReal || !LOCAL_LINK_ALLOWED_EXTS.has(finalExt)) {
+    return { ok: true, found: false, reason: "blocked_target" };
+  }
+  const maxLargeBig = BigInt(MAX_LARGE_FILE_BYTES);
+  if (realLst.size > maxLargeBig) {
+    return { ok: true, found: false, reason: "blocked_target" };
+  }
+
+  // Only promote verified non-ancestor source directories into sessionLinkRoots (enables chained ../ back-navigation)
+  if (!chosenSource.fromAncestorOnly) {
+    const srcDirKey = process.platform === "win32" ? srcDir.toLowerCase() : srcDir;
+    lruSet(sessionLinkRoots, srcDirKey, srcDir);
+  }
+
+  const now = Date.now();
+  pruneExpiredLocalLinkTokens(now);
+  while (pendingLocalLinkSnapshots.size >= MAX_PENDING_CONFIRMS) {
+    const oldest = pendingLocalLinkSnapshots.keys().next().value;
+    if (!oldest) break;
+    pendingLocalLinkSnapshots.delete(oldest);
+  }
+  const fallbackToken = `llk_${crypto.randomBytes(16).toString("hex")}`;
+  const targetBaseName = path.basename(targetReal);
+  pendingLocalLinkSnapshots.set(fallbackToken, {
+    resourceUri: uri,
+    realPath: targetReal,
+    allowedRoots: targetAllowedRoots,
+    expectedSize: realLst.size,
+    expectedMtimeNs: realLst.mtimeNs,
+    expectedCtimeNs: realLst.ctimeNs,
+    expectedIno: realLst.ino,
+    expectedDev: realLst.dev,
+    ext: finalExt,
+    baseName: targetBaseName,
+    createdAt: now,
+  });
+
+  return {
+    ok: true,
+    found: true,
+    targetFileUri: pathToFileURL(targetReal).href,
+    targetName: targetBaseName,
+    ext: finalExt,
+    hash: parsed.hash,
+    totalBytes: Number(realLst.size),
+    fallbackToken,
+  };
+}
+
+function loadLocalLinkSnapshot(fallbackToken, resourceUri) {
+  const token = String(fallbackToken || "").trim();
+  const uri = String(resourceUri || "").trim();
+  const now = Date.now();
+  pruneExpiredLocalLinkTokens(now);
+  const spec = pendingLocalLinkSnapshots.get(token);
+  if (!spec) {
+    throw new Error("本地链接跳转令牌无效或已过期，请重新点击链接。");
+  }
+  pendingLocalLinkSnapshots.delete(token);
+  if (!uri || uri !== spec.resourceUri) {
+    throw new Error("本地链接跳转令牌与当前文档不匹配，请重试。");
+  }
+  const snap = snapshotVerifiedLocalSpec(spec);
+  const targetResourceUri = `local-link://${crypto.randomBytes(8).toString("hex")}/${encodeURIComponent(spec.baseName)}`;
+  const navToken = `nav_${crypto.randomBytes(16).toString("hex")}`;
+  lruSet(resolvedNavTokens, navToken, {
+    resourceUri: targetResourceUri,
+    realPath: spec.realPath,
+    createdAt: now,
+  });
+  return {
+    ...snap,
+    name: spec.baseName,
+    targetResourceUri,
+    navToken,
+  };
 }
 
 function sendMessage(msg) {
@@ -2440,6 +3082,35 @@ async function handleToolCall(name, args = {}) {
     return okStructured(`Opened external URL: ${safeUrl}`, { ok: true, url: safeUrl });
   }
 
+  if (name === "app_resolve_local_link") {
+    const now = performance.now();
+    if (lastAppLocalLinkAt > 0 && now - lastAppLocalLinkAt < 250) {
+      return errResult("本地链接跳转过于频繁，请稍后重试。");
+    }
+    lastAppLocalLinkAt = now;
+    const resolved = await resolveLocalHtmlLink({
+      resourceUri: args.resourceUri,
+      sourceName: args.sourceName,
+      href: args.href,
+      sourceNavToken: args.sourceNavToken,
+    });
+    return okStructured(
+      resolved.found
+        ? `Resolved local link to ${resolved.targetName}.`
+        : `Local link not resolved (${resolved.reason || "not_found"}).`,
+      resolved
+    );
+  }
+
+  if (name === "app_load_local_link_snapshot") {
+    try {
+      const loaded = loadLocalLinkSnapshot(args.fallbackToken, args.resourceUri);
+      return okStructured(`Loaded local link snapshot ${loaded.name} (${loaded.totalBytes} bytes).`, loaded);
+    } catch (err) {
+      return errResult(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   return errResult(`Unknown tool: ${name}`);
 }
 
@@ -2451,7 +3122,17 @@ async function handleRequest(req) {
     return;
   }
 
+  if (method === "notifications/roots/list_changed") {
+    mcpRootsEpoch++;
+    mcpRootsFetchedAt = 0;
+    return;
+  }
+
   if (method === "initialize") {
+    clientSupportsRoots = Boolean(params?.capabilities?.roots);
+    mcpRootsEpoch++;
+    mcpRootsFetchedAt = 0;
+    cachedMcpRoots = [];
     sendResult(id, {
       protocolVersion: params?.protocolVersion || "2024-11-05",
       capabilities: {
@@ -2543,6 +3224,14 @@ rl.on("line", (line) => {
     msg = JSON.parse(trimmed);
   } catch (err) {
     process.stderr.write(`[rich-preview mcp] invalid JSON line: ${err?.message || err}\n`);
+    return;
+  }
+  if (msg && msg.id !== undefined && msg.method === undefined) {
+    const pending = pendingServerRequests.get(String(msg.id));
+    if (pending) {
+      pendingServerRequests.delete(String(msg.id));
+      pending.resolve(msg.error ? null : msg.result);
+    }
     return;
   }
   Promise.resolve(handleRequest(msg)).catch((err) => {
