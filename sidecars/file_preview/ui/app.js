@@ -6,7 +6,7 @@ if (window.origin === "null" && window.top !== window) {
   return;
 }
 
-const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.13" };
+const BOOT = window.__RICH_PREVIEW_BOOT__ || { viewMode: "aux", isSidecarEnv: false, version: "1.6.14" };
 
 const els = {
   btnToggleDrawer: document.getElementById("btnToggleDrawer"),
@@ -595,7 +595,7 @@ function syncSettingsUi() {
   }
   if (els.chkAutoUpdate) els.chkAutoUpdate.checked = appState.settings.autoUpdate !== false;
   if (els.updateCurrentVer) {
-    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.13";
+    const ver = appState.updateStatus?.currentVersion || BOOT.version || "1.6.14";
     els.updateCurrentVer.textContent = `v${ver}`;
   }
 
@@ -1766,7 +1766,7 @@ async function ensurePdfJs() {
   if (pdfjsLibPromise) return pdfjsLibPromise;
   pdfjsLibPromise = new Promise((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.13")}`;
+    script.src = `/vendor/pdf-bundle.js?v=${encodeURIComponent(BOOT.version || "1.6.14")}`;
     script.onload = () => {
       if (window.pdfjsLib && typeof window.pdfjsLib.getDocument === "function") {
         resolve(window.pdfjsLib);
@@ -5302,7 +5302,7 @@ function renderUpdateUi(status) {
   if (!status) return;
   appState.updateStatus = status;
   if (els.updateCurrentVer) {
-    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.13"}`;
+    els.updateCurrentVer.textContent = `v${status.currentVersion || BOOT.version || "1.6.14"}`;
   }
   if (els.chkAutoUpdate && typeof status.autoUpdate === "boolean") {
     els.chkAutoUpdate.checked = status.autoUpdate;

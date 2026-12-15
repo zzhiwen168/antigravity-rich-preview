@@ -67,7 +67,7 @@ const VIEWER_HTML_PATH = fs.existsSync(path.join(__dirname, "file-viewer.html"))
 
 const VIEWER_RESOURCE_URI = "ui://rich-preview/file-viewer.html";
 const VIEWER_MIME = "text/html;profile=mcp-app";
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.13";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.14";
 
 const MAX_MCP_INPUT_BYTES = 12 * 1024 * 1024;
 const MAX_LARGE_FILE_BYTES = 50 * 1024 * 1024;
@@ -540,8 +540,9 @@ const TOOLS = [
 const blobFilesByKey = new Map(); // `${hash}:${ext}` -> { filePath, filename, ext, immutableSnapshot?, expectedSize? }
 const pptSessions = new Map(); // cacheKey -> { kind, cacheDir?, manifest?, slides? }
 const pdfFilesByKey = new Map(); // cacheKey -> string | { filePath, expectedSize?, maxBytes?, immutableSnapshot? }
-const pendingLargeConfirms = new Map(); // confirmToken -> { realPath, allowedRoots, expectedSize, expectedMtimeMs, expectedIno, expectedDev, ext, baseName, createdAt }
-const MAX_PENDING_CONFIRMS = 16;
+const pendingLargeConfirms = new Map(); // confirmToken -> { realPath, allowedRoots, expectedSize, expectedMtimeNs, expectedCtimeNs, expectedIno, expectedDev, ext, baseName, createdAt }
+const MAX_PENDING_CONFIRMS = 32;
+const MAX_LARGE_CANDIDATE_MATCHES = 5;
 const CONFIRM_TTL_MS = 5 * 60 * 1000;
 const sessionLinkRoots = new Map(); // lowerRealDir -> realDir (bounded LRU of verified source directories in this MCP session)
 const resolvedNavTokens = new Map(); // navToken -> { resourceUri, realPath, createdAt }
@@ -551,6 +552,7 @@ const LOCAL_LINK_NAV_TTL_MS = 30 * 60 * 1000;
 const HTML_SOURCE_EXTS = new Set([".html", ".htm", ".xhtml"]);
 let clientSupportsRoots = false;
 let cachedMcpRoots = [];
+let cachedMcpRootsIncomplete = false;
 let mcpRootsFetchedAt = 0;
 let mcpRootsEpoch = 0;
 let serverReqSeq = 0;
@@ -883,6 +885,22 @@ function formatShortDisplayHint(realPath) {
   return parent ? `…/${parent}/${base}` : base;
 }
 
+function formatCandidateDisplayHint(realPath, matchedRoot = "") {
+  if (matchedRoot) {
+    const rootReal = safeRealpath(matchedRoot);
+    if (rootReal && !isFilesystemRootDir(rootReal) && isPathInsideDir(realPath, rootReal)) {
+      const rootName = path.basename(rootReal);
+      const rel = path.relative(rootReal, realPath);
+      const parts = rel.split(/[\\/]+/).filter(Boolean);
+      if (rootName && parts.length > 0 && !parts.includes("..")) {
+        if (parts.length <= 3) return `${rootName}/${parts.join("/")}`;
+        return `${rootName}/…/${parts.slice(-2).join("/")}`;
+      }
+    }
+  }
+  return formatShortDisplayHint(realPath);
+}
+
 function pruneExpiredConfirms(now = Date.now()) {
   for (const [k, v] of pendingLargeConfirms.entries()) {
     if (now - v.createdAt > CONFIRM_TTL_MS) pendingLargeConfirms.delete(k);
@@ -979,47 +997,503 @@ async function probeAuthorizedLargeLocalFile({ resourceUri, name, expectedBytes,
   }
   const sizeBig = BigInt(sizeNum);
   const maxLargeBig = BigInt(MAX_LARGE_FILE_BYTES);
+  const targetCmp = process.platform === "win32" ? baseName.toLowerCase() : baseName;
 
-  const st = readState();
-  let scanIncomplete = false;
-  const allowedRootSet = new Map();
-  const addAllowedRoot = (rawDir, { trackRootError = false } = {}) => {
+  const MAX_DEPTH = 6;
+  const envBudget = Number(process.env.RICH_PREVIEW_MAX_SCAN_ENTRIES || 0);
+  const hasExplicitBudget =
+    (Number.isInteger(maxVisitedOverride) && maxVisitedOverride > 0) ||
+    (Number.isInteger(envBudget) && envBudget > 0 && envBudget <= 8000);
+  const perRootBudget =
+    Number.isInteger(maxVisitedOverride) && maxVisitedOverride > 0
+      ? maxVisitedOverride
+      : Number.isInteger(envBudget) && envBudget > 0 && envBudget <= 8000
+        ? envBudget
+        : 8000;
+  // shortcut: per-root budget (8k) + total safety cap (48k) bounds scan latency across many historical workspaces; raise only if users register >6 huge workspaces
+  const totalHistoryBudget = hasExplicitBudget ? perRootBudget : 48000;
+  const totalActiveBudget = hasExplicitBudget ? perRootBudget : 24000;
+
+  const registerRootInto = (rawDir, rootMap, { trackRootError = false, onIncomplete } = {}) => {
     // Explicit policy exclusions (empty, remote SSH URI, filesystem root, SSH cache, sensitive dir)
     if (!rawDir || typeof rawDir !== "string") return null;
     if (/^ssh:\/\//i.test(rawDir)) return null;
     const norm = normalizeFilePath(rawDir);
     if (!norm) {
-      if (trackRootError) scanIncomplete = true;
+      if (trackRootError && onIncomplete) onIncomplete();
       return null;
     }
     if (isFilesystemRootDir(norm) || isInsideRemoteCacheDir(norm) || isSensitivePath(norm)) return null;
     try {
       const real = safeRealpath(norm);
       if (!real) {
-        if (trackRootError) scanIncomplete = true;
+        if (trackRootError && onIncomplete) onIncomplete();
         return null;
       }
       if (isFilesystemRootDir(real) || isInsideRemoteCacheDir(real) || isSensitivePath(real)) return null;
       if (!fs.statSync(real).isDirectory()) {
-        if (trackRootError) scanIncomplete = true;
+        if (trackRootError && onIncomplete) onIncomplete();
         return null;
       }
       const k = process.platform === "win32" ? real.toLowerCase() : real;
-      if (!allowedRootSet.has(k)) allowedRootSet.set(k, real);
+      if (!rootMap.has(k)) rootMap.set(k, real);
       return real;
     } catch (err) {
-      if (trackRootError && err?.code !== "ENOENT") {
-        scanIncomplete = true;
+      if (trackRootError && err?.code !== "ENOENT" && onIncomplete) {
+        onIncomplete();
       }
       return null;
     }
   };
 
+  const inspectCandidateInto = async (
+    candPath,
+    { fromDirectHistory = false, matchedRoot = "", allowedRoots, matches, onIncomplete }
+  ) => {
+    if (matches.size >= MAX_LARGE_CANDIDATE_MATCHES) return;
+    const candBase = path.basename(candPath);
+    const candCmp = process.platform === "win32" ? candBase.toLowerCase() : candBase;
+    if (candCmp !== targetCmp) return;
+    if (isInsideRemoteCacheDir(candPath) || isSensitivePath(candPath) || isBlockedExecutable(candPath)) return;
+    let lst;
+    try {
+      lst = await fs.promises.lstat(candPath, { bigint: true });
+    } catch (err) {
+      // Narrow ENOENT exception strictly to the initial lstat(parentDir):
+      // once parentDir exists, ANY error during verification/opendir/read/close fails closed as scanIncomplete!
+      if (fromDirectHistory && err?.code === "ENOENT") {
+        const parentDir = path.dirname(candPath);
+        let pLst;
+        try {
+          pLst = await fs.promises.lstat(parentDir, { bigint: true });
+        } catch (parentErr) {
+          if (parentErr?.code !== "ENOENT") onIncomplete();
+          return;
+        }
+        if (pLst.isSymbolicLink() || !pLst.isDirectory()) {
+          onIncomplete();
+          return;
+        }
+        try {
+          const pReal = safeRealpath(parentDir);
+          if (!pReal || isInsideRemoteCacheDir(pReal) || isSensitivePath(pReal)) {
+            onIncomplete();
+            return;
+          }
+          const pHandle = await fs.promises.opendir(pReal);
+          try {
+            await pHandle.read();
+          } finally {
+            await pHandle.close();
+          }
+          try {
+            await fs.promises.lstat(candPath, { bigint: true });
+            onIncomplete(); // appeared during check -> race
+          } catch (reErr) {
+            if (reErr?.code !== "ENOENT") onIncomplete();
+          }
+        } catch {
+          // Any failure (including ENOENT) AFTER parentDir was confirmed to exist signals a mid-check change!
+          onIncomplete();
+        }
+        return;
+      }
+      onIncomplete();
+      return;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) return;
+    try {
+      const checked = assertReadablePreviewFile(candPath, { allowOutsideRoots: false, allowedRoots });
+      if (isInsideRemoteCacheDir(checked.realPath)) return;
+      const fst = await fs.promises.stat(checked.realPath, { bigint: true });
+      // Compare ALL observed metadata between initial lstat and post-authorization stat BEFORE size filtering:
+      // any observed drift (dev, ino, size, mtimeNs, ctimeNs) fails closed with scanIncomplete = true!
+      if (
+        fst.dev !== lst.dev ||
+        fst.ino !== lst.ino ||
+        fst.size !== lst.size ||
+        fst.mtimeNs !== lst.mtimeNs ||
+        fst.ctimeNs !== lst.ctimeNs
+      ) {
+        onIncomplete();
+        return;
+      }
+      if (!fst.isFile() || fst.size !== sizeBig || fst.size > maxLargeBig) return;
+      // Verify file is actually readable (catches POSIX chmod 000 & Windows ACL read-deny) before admitting candidate
+      const probeHandle = await fs.promises.open(checked.realPath, getSafeReadOnlyOpenFlags());
+      await probeHandle.close();
+      const dedupeKey = process.platform === "win32" ? checked.realPath.toLowerCase() : checked.realPath;
+      if (!matches.has(dedupeKey)) {
+        matches.set(dedupeKey, {
+          realPath: checked.realPath,
+          matchedRoot: matchedRoot || "",
+          sizeBig: fst.size,
+          sizeNum: Number(fst.size),
+          mtimeNs: fst.mtimeNs,
+          ctimeNs: fst.ctimeNs,
+          mtimeMs: Number(fst.mtimeMs),
+          ino: fst.ino,
+          dev: fst.dev,
+        });
+      }
+    } catch {
+      // Any post-lstat failure (mid-scan race, auth error, stat error) ALWAYS fails closed!
+      onIncomplete();
+    }
+  };
+
+  // Non-blocking per-root BFS using fs.promises.opendir() so one huge/deep historical root never starves sibling roots.
+  // Only roots that complete with ZERO errors/truncations merge into `completedDirMinDepth` (fixes nested-root skipping).
+  const scanRootsList = async (rootsToScan, { allowedRoots, matches, completedDirMinDepth, totalBudget }) => {
+    let anyIncomplete = false;
+    let remainingTotal = totalBudget;
+
+    for (let rIdx = 0; rIdx < rootsToScan.length; rIdx++) {
+      const rootDir = rootsToScan[rIdx];
+      const rootKey0 = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+      const prevRootMinDepth = completedDirMinDepth.get(rootKey0);
+      if (prevRootMinDepth !== undefined && prevRootMinDepth <= 0) {
+        continue;
+      }
+      if (matches.size >= MAX_LARGE_CANDIDATE_MATCHES) {
+        anyIncomplete = true;
+        break;
+      }
+      if (remainingTotal <= 0) {
+        anyIncomplete = true;
+        break;
+      }
+      const rootBudget = Math.min(perRootBudget, remainingTotal);
+      let rootVisited = 0;
+      let rootIncomplete = false;
+      const markRootIncomplete = () => {
+        rootIncomplete = true;
+      };
+      const rootSeenDepths = new Map();
+      const queue = [{ dir: rootDir, depth: 0 }];
+      let qHead = 0;
+
+      while (qHead < queue.length && matches.size < MAX_LARGE_CANDIDATE_MATCHES) {
+        if (rootVisited >= rootBudget) {
+          rootIncomplete = true;
+          break;
+        }
+        const { dir, depth } = queue[qHead++];
+        let dirReal;
+        let dirDev;
+        let dirIno;
+        const verifyDirConsistency = async () => {
+          const dLst = await fs.promises.lstat(dir, { bigint: true });
+          if (dLst.isSymbolicLink() || !dLst.isDirectory() || dLst.dev !== dirDev || dLst.ino !== dirIno) {
+            return false;
+          }
+          const dReal = safeRealpath(dir);
+          if (
+            !dReal ||
+            dReal !== dirReal ||
+            isInsideRemoteCacheDir(dReal) ||
+            isSensitivePath(dReal) ||
+            !allowedRoots.some((root) => isPathInsideDir(dReal, root))
+          ) {
+            return false;
+          }
+          const dRealLst = await fs.promises.lstat(dReal, { bigint: true });
+          return (
+            !dRealLst.isSymbolicLink() &&
+            dRealLst.isDirectory() &&
+            dRealLst.dev === dirDev &&
+            dRealLst.ino === dirIno
+          );
+        };
+        try {
+          const dirLst = await fs.promises.lstat(dir, { bigint: true });
+          if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+            rootIncomplete = true;
+            continue;
+          }
+          dirReal = safeRealpath(dir);
+          if (
+            !dirReal ||
+            isInsideRemoteCacheDir(dirReal) ||
+            isSensitivePath(dirReal) ||
+            !allowedRoots.some((root) => isPathInsideDir(dirReal, root))
+          ) {
+            rootIncomplete = true;
+            continue;
+          }
+          const realDirLst = await fs.promises.lstat(dirReal, { bigint: true });
+          if (
+            realDirLst.isSymbolicLink() ||
+            !realDirLst.isDirectory() ||
+            realDirLst.dev !== dirLst.dev ||
+            realDirLst.ino !== dirLst.ino
+          ) {
+            rootIncomplete = true;
+            continue;
+          }
+          dirDev = realDirLst.dev;
+          dirIno = realDirLst.ino;
+        } catch {
+          rootIncomplete = true;
+          continue;
+        }
+        const dirKey = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
+        const prevCompletedDepth = completedDirMinDepth.get(dirKey);
+        if ((prevCompletedDepth !== undefined && prevCompletedDepth <= depth) || rootSeenDepths.has(dirKey)) {
+          continue;
+        }
+        rootSeenDepths.set(dirKey, depth);
+
+        let dirHandle;
+        try {
+          dirHandle = await fs.promises.opendir(dirReal);
+        } catch {
+          rootIncomplete = true;
+          continue;
+        }
+        try {
+          if (!(await verifyDirConsistency())) {
+            rootIncomplete = true;
+            continue;
+          }
+          let dirEof = false;
+          while (matches.size < MAX_LARGE_CANDIDATE_MATCHES) {
+            if (rootVisited >= rootBudget) {
+              const extraEnt = await dirHandle.read();
+              if (extraEnt) rootIncomplete = true;
+              else dirEof = true;
+              break;
+            }
+            const ent = await dirHandle.read();
+            if (!ent) {
+              dirEof = true;
+              break;
+            }
+            rootVisited++;
+            remainingTotal--;
+            const full = path.join(dirReal, ent.name);
+            let isSym = ent.isSymbolicLink();
+            let isDir = ent.isDirectory();
+            let isFile = ent.isFile();
+            if (!isSym && !isDir && !isFile) {
+              try {
+                const unknownLst = await fs.promises.lstat(full, { bigint: true });
+                isSym = unknownLst.isSymbolicLink();
+                isDir = !isSym && unknownLst.isDirectory();
+                isFile = !isSym && unknownLst.isFile();
+              } catch {
+                rootIncomplete = true;
+                continue;
+              }
+            }
+            if (isSym) continue;
+            if (isDir) {
+              if (ent.name.startsWith(".") || LARGE_SCAN_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
+              if (isInsideRemoteCacheDir(full) || isSensitivePath(full)) continue;
+              if (depth >= MAX_DEPTH) {
+                rootIncomplete = true;
+                continue;
+              }
+              queue.push({ dir: full, depth: depth + 1 });
+            } else if (isFile) {
+              await inspectCandidateInto(full, {
+                fromDirectHistory: false,
+                matchedRoot: rootDir,
+                allowedRoots,
+                matches,
+                onIncomplete: markRootIncomplete,
+              });
+            }
+          }
+          if (!dirEof && matches.size >= MAX_LARGE_CANDIDATE_MATCHES) {
+            const extraEnt = await dirHandle.read();
+            if (extraEnt) rootIncomplete = true;
+          }
+          if (!(await verifyDirConsistency())) {
+            rootIncomplete = true;
+          }
+        } catch {
+          rootIncomplete = true;
+        } finally {
+          try {
+            await dirHandle.close();
+          } catch {
+            rootIncomplete = true;
+          }
+        }
+      }
+      if (qHead < queue.length) {
+        rootIncomplete = true;
+      }
+      if (rootIncomplete) {
+        anyIncomplete = true;
+      } else {
+        for (const [dKey, dDepth] of rootSeenDepths.entries()) {
+          const prev = completedDirMinDepth.get(dKey);
+          if (prev === undefined || dDepth < prev) {
+            completedDirMinDepth.set(dKey, dDepth);
+          }
+        }
+      }
+    }
+    return anyIncomplete;
+  };
+
+  const mintCandidateToken = (match, boundAllowedRoots, hintRoots) => {
+    const now = Date.now();
+    pruneExpiredConfirms(now);
+    while (pendingLargeConfirms.size >= MAX_PENDING_CONFIRMS) {
+      const oldest = pendingLargeConfirms.keys().next().value;
+      if (!oldest) break;
+      pendingLargeConfirms.delete(oldest);
+    }
+    let bestRoot = match.matchedRoot || "";
+    if (!bestRoot && Array.isArray(hintRoots)) {
+      for (const r of hintRoots) {
+        if (isPathInsideDir(match.realPath, r) && r.length > bestRoot.length) {
+          bestRoot = r;
+        }
+      }
+    }
+    const confirmToken = `cfm_${crypto.randomBytes(16).toString("hex")}`;
+    pendingLargeConfirms.set(confirmToken, {
+      resourceUri: uri,
+      realPath: match.realPath,
+      allowedRoots: boundAllowedRoots,
+      expectedSize: match.sizeBig,
+      expectedMtimeNs: match.mtimeNs,
+      expectedCtimeNs: match.ctimeNs,
+      expectedIno: match.ino,
+      expectedDev: match.dev,
+      ext,
+      baseName: path.basename(match.realPath),
+      createdAt: now,
+    });
+    const mtimeIso = new Date(match.mtimeMs).toISOString().replace("T", " ").slice(0, 19);
+    return {
+      confirmToken,
+      displayHint: formatCandidateDisplayHint(match.realPath, bestRoot),
+      totalBytes: match.sizeNum,
+      mtimeIso,
+      ext,
+    };
+  };
+
+  const buildProbeResponse = ({ matches, scanIncomplete, boundAllowedRoots, hintRoots, matchScope }) => {
+    if (matches.size >= 2) {
+      const candidates = Array.from(matches.values())
+        .slice(0, MAX_LARGE_CANDIDATE_MATCHES)
+        .map((m) => mintCandidateToken(m, boundAllowedRoots, hintRoots));
+      return {
+        ok: true,
+        found: false,
+        ambiguous: true,
+        scanIncomplete,
+        matchCount: matches.size,
+        reason: "ambiguous",
+        candidates,
+      };
+    }
+    if (matches.size === 0) {
+      return {
+        ok: true,
+        found: false,
+        ambiguous: false,
+        scanIncomplete,
+        reason: scanIncomplete ? "scan_incomplete" : "not_found",
+      };
+    }
+    const onlyMatch = matches.values().next().value;
+    if (scanIncomplete) {
+      // Fail-closed on global uniqueness (found=false, no top-level confirmToken),
+      // while surfacing the verified candidate for explicit user-checked one-click rendering.
+      const candidates = [mintCandidateToken(onlyMatch, boundAllowedRoots, hintRoots)];
+      return {
+        ok: true,
+        found: false,
+        ambiguous: false,
+        scanIncomplete: true,
+        reason: "scan_incomplete",
+        candidates,
+      };
+    }
+    const item = mintCandidateToken(onlyMatch, boundAllowedRoots, hintRoots);
+    return {
+      ok: true,
+      found: true,
+      ambiguous: false,
+      scanIncomplete: false,
+      matchScope,
+      ...item,
+    };
+  };
+
+  // Phase 1: Prefer active host-reported MCP workspace roots (`roots/list`) first so unrelated
+  // historical workspaces never slow down or invalidate a clean active-workspace match.
+  // Any filtered/unreadable/timed-out/raced MCP root MUST propagate `phase1Incomplete = true` (fail-closed).
+  const phase1AllowedMap = new Map();
+  const phase1ScanRootKeys = new Set();
+  const phase1ScanRoots = [];
+  const mcpMeta = await getMcpWorkspaceRootsWithMeta();
+  let phase1Incomplete = Boolean(mcpMeta.incomplete);
+  for (const r of mcpMeta.roots) {
+    const real = registerRootInto(r, phase1AllowedMap, {
+      trackRootError: true,
+      onIncomplete: () => {
+        phase1Incomplete = true;
+      },
+    });
+    if (real) {
+      const k = process.platform === "win32" ? real.toLowerCase() : real;
+      if (!phase1ScanRootKeys.has(k)) {
+        phase1ScanRootKeys.add(k);
+        phase1ScanRoots.push(real);
+      }
+    }
+  }
+
+  const completedDirMinDepth = new Map();
+  const phase1Matches = new Map();
+  if (phase1ScanRoots.length > 0) {
+    const phase1AllowedRoots = Array.from(phase1AllowedMap.values());
+    const scanInc = await scanRootsList(phase1ScanRoots, {
+      allowedRoots: phase1AllowedRoots,
+      matches: phase1Matches,
+      completedDirMinDepth,
+      totalBudget: totalActiveBudget,
+    });
+    if (scanInc) phase1Incomplete = true;
+    if (phase1Matches.size > 0) {
+      return buildProbeResponse({
+        matches: phase1Matches,
+        scanIncomplete: phase1Incomplete,
+        boundAllowedRoots: phase1AllowedRoots,
+        hintRoots: phase1ScanRoots,
+        matchScope: "active_workspace",
+      });
+    }
+  }
+
+  // Phase 2: Fall back to persisted authorized workspaceRoots + recentFiles/activeFile
+  const st = readState();
+  let scanIncomplete = phase1Incomplete;
+  const markGlobalIncomplete = () => {
+    scanIncomplete = true;
+  };
+  const allowedRootSet = new Map(phase1AllowedMap);
+  const scanRootKeys = new Set();
   const scanRoots = [];
   for (const r of Array.isArray(st.workspaceRoots) ? st.workspaceRoots : []) {
-    const real = addAllowedRoot(r, { trackRootError: true });
-    if (real && !scanRoots.includes(real)) {
-      scanRoots.push(real);
+    const real = registerRootInto(r, allowedRootSet, {
+      trackRootError: true,
+      onIncomplete: markGlobalIncomplete,
+    });
+    if (real) {
+      const k = process.platform === "win32" ? real.toLowerCase() : real;
+      if (!scanRootKeys.has(k)) {
+        scanRootKeys.add(k);
+        scanRoots.push(real);
+      }
     }
   }
 
@@ -1028,7 +1502,7 @@ async function probeAuthorizedLargeLocalFile({ resourceUri, name, expectedBytes,
     if (!rawPath || typeof rawPath !== "string" || /^ssh:\/\//i.test(rawPath)) return;
     const norm = normalizeFilePath(rawPath);
     if (!norm || isInsideRemoteCacheDir(norm) || isSensitivePath(norm)) return;
-    addAllowedRoot(path.dirname(norm));
+    registerRootInto(path.dirname(norm), allowedRootSet);
     directCandidates.push(norm);
   };
   if (st.activeFile && !st.activeFileRemote) {
@@ -1050,306 +1524,36 @@ async function probeAuthorizedLargeLocalFile({ resourceUri, name, expectedBytes,
     };
   }
 
-  const targetCmp = process.platform === "win32" ? baseName.toLowerCase() : baseName;
-  const matches = new Map(); // canonical realPath key -> { realPath, sizeBig, sizeNum, mtimeNs, ctimeNs, mtimeMs, ino, dev }
-
-  const inspectCandidate = async (candPath, { fromDirectHistory = false } = {}) => {
-    if (matches.size >= 2) return;
-    const candBase = path.basename(candPath);
-    const candCmp = process.platform === "win32" ? candBase.toLowerCase() : candBase;
-    if (candCmp !== targetCmp) return;
-    if (isInsideRemoteCacheDir(candPath) || isSensitivePath(candPath) || isBlockedExecutable(candPath)) return;
-    let lst;
-    try {
-      lst = await fs.promises.lstat(candPath, { bigint: true });
-    } catch (err) {
-      // Narrow ENOENT exception strictly to the initial lstat(parentDir):
-      // once parentDir exists, ANY error during verification/opendir/read/close fails closed as scanIncomplete!
-      if (fromDirectHistory && err?.code === "ENOENT") {
-        const parentDir = path.dirname(candPath);
-        let pLst;
-        try {
-          pLst = await fs.promises.lstat(parentDir, { bigint: true });
-        } catch (parentErr) {
-          if (parentErr?.code !== "ENOENT") {
-            scanIncomplete = true;
-          }
-          return;
-        }
-        if (pLst.isSymbolicLink() || !pLst.isDirectory()) {
-          scanIncomplete = true;
-          return;
-        }
-        try {
-          const pReal = safeRealpath(parentDir);
-          if (!pReal || isInsideRemoteCacheDir(pReal) || isSensitivePath(pReal)) {
-            scanIncomplete = true;
-            return;
-          }
-          const pHandle = await fs.promises.opendir(pReal);
-          try {
-            await pHandle.read();
-          } finally {
-            await pHandle.close();
-          }
-          try {
-            await fs.promises.lstat(candPath, { bigint: true });
-            scanIncomplete = true; // appeared during check -> race
-          } catch (reErr) {
-            if (reErr?.code !== "ENOENT") scanIncomplete = true;
-          }
-        } catch {
-          // Any failure (including ENOENT) AFTER parentDir was confirmed to exist signals a mid-check change!
-          scanIncomplete = true;
-        }
-        return;
-      }
-      scanIncomplete = true;
-      return;
-    }
-    if (lst.isSymbolicLink() || !lst.isFile()) return;
-    try {
-      const checked = assertReadablePreviewFile(candPath, { allowOutsideRoots: false, allowedRoots });
-      if (isInsideRemoteCacheDir(checked.realPath)) return;
-      const fst = await fs.promises.stat(checked.realPath, { bigint: true });
-      // Compare ALL observed metadata between initial lstat and post-authorization stat BEFORE size filtering:
-      // any observed drift (dev, ino, size, mtimeNs, ctimeNs) fails closed with scanIncomplete = true!
-      if (
-        fst.dev !== lst.dev ||
-        fst.ino !== lst.ino ||
-        fst.size !== lst.size ||
-        fst.mtimeNs !== lst.mtimeNs ||
-        fst.ctimeNs !== lst.ctimeNs
-      ) {
-        scanIncomplete = true;
-        return;
-      }
-      if (!fst.isFile() || fst.size !== sizeBig || fst.size > maxLargeBig) return;
-      const dedupeKey = process.platform === "win32" ? checked.realPath.toLowerCase() : checked.realPath;
-      if (!matches.has(dedupeKey)) {
-        matches.set(dedupeKey, {
-          realPath: checked.realPath,
-          sizeBig: fst.size,
-          sizeNum: Number(fst.size),
-          mtimeNs: fst.mtimeNs,
-          ctimeNs: fst.ctimeNs,
-          mtimeMs: Number(fst.mtimeMs),
-          ino: fst.ino,
-          dev: fst.dev,
-        });
-      }
-    } catch {
-      // Any post-lstat failure (mid-scan race, auth error, stat error) ALWAYS fails closed!
-      scanIncomplete = true;
-    }
-  };
-
-  for (const cand of directCandidates) {
-    await inspectCandidate(cand, { fromDirectHistory: true });
-    if (matches.size >= 2) break;
-  }
-
-  // Non-blocking entry-by-entry BFS using fs.promises.opendir() (O(1) per-dir memory, strictly bounded!)
-  const MAX_DEPTH = 6;
-  const envBudget = Number(process.env.RICH_PREVIEW_MAX_SCAN_ENTRIES || 0);
-  const MAX_VISITED =
-    Number.isInteger(maxVisitedOverride) && maxVisitedOverride > 0
-      ? maxVisitedOverride
-      : Number.isInteger(envBudget) && envBudget > 0 && envBudget <= 8000
-        ? envBudget
-        : 8000;
-  let visited = 0;
-  const seenDirs = new Set();
-  const queue = scanRoots.map((dir) => ({ dir, depth: 0 }));
-  let qHead = 0;
-
-  while (qHead < queue.length && matches.size < 2) {
-    if (visited >= MAX_VISITED) {
+  const matches = new Map();
+  for (let i = 0; i < directCandidates.length; i++) {
+    if (matches.size >= MAX_LARGE_CANDIDATE_MATCHES) {
       scanIncomplete = true;
       break;
     }
-    const { dir, depth } = queue[qHead++];
-    // Best-effort race mitigation (Node.js fs lacks POSIX openat/fstatat dir-FD-relative syscalls):
-    // record (dev, ino) before opendir() and re-verify before & after enumerating entries, failing closed on detected drift.
-    let dirReal;
-    let dirDev;
-    let dirIno;
-    const verifyDirConsistency = async () => {
-      const dLst = await fs.promises.lstat(dir, { bigint: true });
-      if (dLst.isSymbolicLink() || !dLst.isDirectory() || dLst.dev !== dirDev || dLst.ino !== dirIno) {
-        return false;
-      }
-      const dReal = safeRealpath(dir);
-      if (
-        !dReal ||
-        dReal !== dirReal ||
-        isInsideRemoteCacheDir(dReal) ||
-        isSensitivePath(dReal) ||
-        !allowedRoots.some((root) => isPathInsideDir(dReal, root))
-      ) {
-        return false;
-      }
-      const dRealLst = await fs.promises.lstat(dReal, { bigint: true });
-      return (
-        !dRealLst.isSymbolicLink() &&
-        dRealLst.isDirectory() &&
-        dRealLst.dev === dirDev &&
-        dRealLst.ino === dirIno
-      );
-    };
-    try {
-      const dirLst = await fs.promises.lstat(dir, { bigint: true });
-      if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
-        scanIncomplete = true;
-        continue;
-      }
-      dirReal = safeRealpath(dir);
-      if (
-        !dirReal ||
-        isInsideRemoteCacheDir(dirReal) ||
-        isSensitivePath(dirReal) ||
-        !allowedRoots.some((root) => isPathInsideDir(dirReal, root))
-      ) {
-        scanIncomplete = true;
-        continue;
-      }
-      const realDirLst = await fs.promises.lstat(dirReal, { bigint: true });
-      if (realDirLst.isSymbolicLink() || !realDirLst.isDirectory() || realDirLst.dev !== dirLst.dev || realDirLst.ino !== dirLst.ino) {
-        scanIncomplete = true;
-        continue;
-      }
-      dirDev = realDirLst.dev;
-      dirIno = realDirLst.ino;
-    } catch {
-      scanIncomplete = true;
-      continue;
-    }
-    const dirKey = process.platform === "win32" ? dirReal.toLowerCase() : dirReal;
-    if (seenDirs.has(dirKey)) continue;
-    seenDirs.add(dirKey);
-
-    let dirHandle;
-    try {
-      dirHandle = await fs.promises.opendir(dirReal);
-    } catch {
-      scanIncomplete = true;
-      continue;
-    }
-    try {
-      // Conservative change detection: verify directory path/identity stayed consistent right after opendir()
-      if (!(await verifyDirConsistency())) {
-        scanIncomplete = true;
-        continue;
-      }
-      while (matches.size < 2) {
-        if (visited >= MAX_VISITED) {
-          // Peek if another unread entry remains in this directory
-          const extraEnt = await dirHandle.read();
-          if (extraEnt) scanIncomplete = true;
-          break;
-        }
-        const ent = await dirHandle.read();
-        if (!ent) break;
-        visited++;
-        const full = path.join(dirReal, ent.name);
-        let isSym = ent.isSymbolicLink();
-        let isDir = ent.isDirectory();
-        let isFile = ent.isFile();
-        if (!isSym && !isDir && !isFile) {
-          // DT_UNKNOWN (e.g. XFS/NFS): classify strictly via lstat before deciding directory vs file
-          try {
-            const unknownLst = await fs.promises.lstat(full, { bigint: true });
-            isSym = unknownLst.isSymbolicLink();
-            isDir = !isSym && unknownLst.isDirectory();
-            isFile = !isSym && unknownLst.isFile();
-          } catch {
-            scanIncomplete = true;
-            continue;
-          }
-        }
-        if (isSym) continue;
-        if (isDir) {
-          if (ent.name.startsWith(".") || LARGE_SCAN_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
-          if (isInsideRemoteCacheDir(full) || isSensitivePath(full)) continue;
-          if (depth >= MAX_DEPTH) {
-            scanIncomplete = true;
-            continue;
-          }
-          queue.push({ dir: full, depth: depth + 1 });
-        } else if (isFile) {
-          await inspectCandidate(full, { fromDirectHistory: false });
-        }
-      }
-      // Conservative change detection: verify directory path/identity stayed consistent after enumerating entries
-      if (!(await verifyDirConsistency())) {
-        scanIncomplete = true;
-      }
-    } catch {
-      scanIncomplete = true;
-    } finally {
-      try {
-        await dirHandle.close();
-      } catch {
-        scanIncomplete = true;
-      }
-    }
-  }
-  if (qHead < queue.length && matches.size < 2) {
-    scanIncomplete = true;
+    await inspectCandidateInto(directCandidates[i], {
+      fromDirectHistory: true,
+      matchedRoot: "",
+      allowedRoots,
+      matches,
+      onIncomplete: markGlobalIncomplete,
+    });
   }
 
-  if (matches.size >= 2) {
-    return { ok: true, found: false, ambiguous: true, scanIncomplete, matchCount: matches.size, reason: "ambiguous" };
-  }
-  if (matches.size === 0) {
-    return {
-      ok: true,
-      found: false,
-      ambiguous: false,
-      scanIncomplete,
-      reason: scanIncomplete ? "scan_incomplete" : "not_found",
-    };
-  }
-  if (scanIncomplete) {
-    return { ok: true, found: false, ambiguous: false, scanIncomplete: true, reason: "scan_incomplete" };
-  }
-
-  // Unique match confirmed across complete scan: issue a single-use confirmation token bound to resourceUri (DO NOT read file yet!)
-  const match = matches.values().next().value;
-  const now = Date.now();
-  pruneExpiredConfirms(now);
-  while (pendingLargeConfirms.size >= MAX_PENDING_CONFIRMS) {
-    const oldest = pendingLargeConfirms.keys().next().value;
-    if (!oldest) break;
-    pendingLargeConfirms.delete(oldest);
-  }
-  const confirmToken = `cfm_${crypto.randomBytes(16).toString("hex")}`;
-  pendingLargeConfirms.set(confirmToken, {
-    resourceUri: uri,
-    realPath: match.realPath,
+  const phase2ScanInc = await scanRootsList(scanRoots, {
     allowedRoots,
-    expectedSize: match.sizeBig,
-    expectedMtimeNs: match.mtimeNs,
-    expectedCtimeNs: match.ctimeNs,
-    expectedIno: match.ino,
-    expectedDev: match.dev,
-    ext,
-    baseName: path.basename(match.realPath),
-    createdAt: now,
+    matches,
+    completedDirMinDepth,
+    totalBudget: totalHistoryBudget,
   });
+  if (phase2ScanInc) scanIncomplete = true;
 
-  const mtimeIso = new Date(match.mtimeMs).toISOString().replace("T", " ").slice(0, 19);
-  return {
-    ok: true,
-    found: true,
-    ambiguous: false,
-    scanIncomplete: false,
-    confirmToken,
-    displayHint: formatShortDisplayHint(match.realPath),
-    totalBytes: match.sizeNum,
-    mtimeIso,
-    ext,
-  };
+  return buildProbeResponse({
+    matches,
+    scanIncomplete,
+    boundAllowedRoots: allowedRoots,
+    hintRoots: [...phase1ScanRoots, ...scanRoots],
+    matchScope: "authorized_workspaces",
+  });
 }
 
 function snapshotVerifiedLocalSpec(spec) {
@@ -1563,54 +1767,80 @@ function sendServerRequest(method, params = {}, timeoutMs = 1500) {
   });
 }
 
-async function getMcpWorkspaceRoots() {
-  if (!clientSupportsRoots) return [];
+async function getMcpWorkspaceRootsWithMeta() {
+  if (!clientSupportsRoots) return { roots: [], incomplete: false };
   const now = Date.now();
   if (mcpRootsFetchedAt > 0 && now - mcpRootsFetchedAt < 10_000) {
-    return cachedMcpRoots;
+    return { roots: cachedMcpRoots, incomplete: cachedMcpRootsIncomplete };
   }
   const reqEpoch = mcpRootsEpoch;
   const res = await sendServerRequest("roots/list", {}, 1500);
   if (!res) {
-    // Transient timeout/error: preserve prior cached roots instead of wiping for 10s
-    return cachedMcpRoots;
+    // Transient timeout/error: preserve prior cached roots for link resolution, but flag incomplete=true (fail-closed)
+    return { roots: cachedMcpRoots, incomplete: true };
   }
   const list = Array.isArray(res.roots) ? res.roots : [];
   const out = [];
   const seen = new Set();
+  let incomplete = !Array.isArray(res.roots);
   for (const item of list) {
     const raw = typeof item?.uri === "string" ? item.uri.trim() : "";
-    if (!raw || !raw.toLowerCase().startsWith("file://")) continue;
+    if (!raw || !raw.toLowerCase().startsWith("file://")) {
+      incomplete = true;
+      continue;
+    }
     let norm = "";
     try {
       const u = new URL(raw);
-      if (u.protocol !== "file:") continue;
+      if (u.protocol !== "file:") {
+        incomplete = true;
+        continue;
+      }
       // Reject remote UNC hosts like file://server/share/...
-      if (u.hostname && u.hostname.toLowerCase() !== "localhost") continue;
+      if (u.hostname && u.hostname.toLowerCase() !== "localhost") {
+        incomplete = true;
+        continue;
+      }
       norm = path.resolve(fileURLToPath(u));
     } catch {
+      incomplete = true;
       continue;
     }
-    if (!norm) continue;
+    if (!norm) {
+      incomplete = true;
+      continue;
+    }
     try {
       const real = safeRealpath(norm);
-      if (!real || isBroadOrUnsafeAnchorDir(real)) continue;
+      if (!real || isBroadOrUnsafeAnchorDir(real)) {
+        incomplete = true;
+        continue;
+      }
       const lst = fs.lstatSync(real);
-      if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+      if (lst.isSymbolicLink() || !lst.isDirectory()) {
+        incomplete = true;
+        continue;
+      }
       const k = process.platform === "win32" ? real.toLowerCase() : real;
       if (!seen.has(k)) {
         seen.add(k);
         out.push(real);
       }
     } catch {
-      // ignore invalid root
+      incomplete = true;
     }
   }
   if (reqEpoch === mcpRootsEpoch) {
     cachedMcpRoots = out;
+    cachedMcpRootsIncomplete = incomplete;
     mcpRootsFetchedAt = Date.now();
+    return { roots: out, incomplete };
   }
-  return out;
+  return { roots: out, incomplete: true };
+}
+
+async function getMcpWorkspaceRoots() {
+  return (await getMcpWorkspaceRootsWithMeta()).roots;
 }
 
 function pruneExpiredLocalLinkTokens(now = Date.now()) {
@@ -2585,10 +2815,12 @@ async function handleToolCall(name, args = {}) {
     });
     return okStructured(
       probed.found
-        ? `Found unique authorized candidate ${probed.displayHint} (${probed.totalBytes} bytes); awaiting user confirmation.`
-        : probed.ambiguous
-          ? `Multiple matching local files found (${probed.matchCount}); refusing to auto-match.`
-          : `No confirmed unique authorized local file (${probed.reason || "not_found"}).`,
+        ? `Found unique authorized candidate ${probed.displayHint} (${probed.totalBytes} bytes).`
+        : Array.isArray(probed.candidates) && probed.candidates.length > 0
+          ? `Found ${probed.candidates.length} authorized candidate(s) (${probed.reason || "needs_confirmation"}); awaiting user selection.`
+          : probed.ambiguous
+            ? `Multiple matching local files found (${probed.matchCount}); refusing to auto-match.`
+            : `No confirmed unique authorized local file (${probed.reason || "not_found"}).`,
       probed
     );
   }
@@ -3125,6 +3357,8 @@ async function handleRequest(req) {
   if (method === "notifications/roots/list_changed") {
     mcpRootsEpoch++;
     mcpRootsFetchedAt = 0;
+    cachedMcpRoots = [];
+    cachedMcpRootsIncomplete = false;
     return;
   }
 
@@ -3133,6 +3367,7 @@ async function handleRequest(req) {
     mcpRootsEpoch++;
     mcpRootsFetchedAt = 0;
     cachedMcpRoots = [];
+    cachedMcpRootsIncomplete = false;
     sendResult(id, {
       protocolVersion: params?.protocolVersion || "2024-11-05",
       capabilities: {

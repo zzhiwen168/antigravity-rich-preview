@@ -274,6 +274,55 @@ html, body {
   margin-bottom: 8px;
 }
 
+.rp-error-title.rp-info-title {
+  color: var(--rp-accent);
+}
+
+.rp-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
+.rp-candidate-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--rp-border);
+  background: var(--rp-surface-2);
+  color: var(--rp-fg);
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--rp-font);
+}
+
+.rp-candidate-btn:hover {
+  border-color: var(--rp-accent);
+}
+
+.rp-candidate-btn.primary {
+  background: var(--rp-accent);
+  border-color: var(--rp-accent);
+  color: #ffffff;
+}
+
+.rp-candidate-path {
+  font-family: var(--rp-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.rp-candidate-meta {
+  font-size: 11px;
+  opacity: 0.82;
+}
+
 .rp-error-pre {
   margin: 0 0 12px;
   padding: 10px;

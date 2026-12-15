@@ -200,6 +200,17 @@ export function formatResourceReadFailure(file, hostErr, cacheErr, extra = {}) {
           `已授权工作区匹配到唯一候选文件：${extra.candidateHint}（${sizeStr}${mtimeStr}）。\n` +
           `请核对文件名与目录后，点击下方「确认并直接渲染该工作区文件」一键加载` +
           (effectiveAllowPicker ? `；若非目标文件，请点击「选择本地文件直接渲染」。\n` : `。\n`);
+      } else if (extra?.candidateListCount > 0 && extra?.ambiguousCount >= 2) {
+        const countLabel = extra?.scanIncomplete ? `至少 ${extra.ambiguousCount}` : `${extra.ambiguousCount}`;
+        extraHint =
+          `说明：在已授权工作区中发现 ${countLabel} 个同名且同体积的文件，未自动猜测。` +
+          `请核对下方目录后直接点击对应项渲染` +
+          (effectiveAllowPicker ? `，或手动选择本地文件。\n` : `。\n`);
+      } else if (extra?.candidateListCount > 0 && extra?.scanIncomplete) {
+        extraHint =
+          `说明：已在已授权工作区中找到同名且同体积的匹配文件，但因其他目录过深或未完整扫描，无法自动确认全局唯一性。` +
+          `请核对下方路径后直接点击渲染` +
+          (effectiveAllowPicker ? `；若非目标文件，请手动选择本地文件。\n` : `。\n`);
       } else if (extra?.ambiguousCount >= 2) {
         extraHint = `说明：在已注册工作区中发现 ${extra.ambiguousCount} 个同名且同体积的文件，为避免误读未自动匹配。\n`;
       } else if (extra?.scanIncomplete) {
@@ -213,7 +224,7 @@ export function formatResourceReadFailure(file, hostErr, cacheErr, extra = {}) {
         `无法通过 MCP App 直接读取「${name}」：文件体积可能超出宿主单次读取上限（通常为 10 MiB）。\n` +
         `宿主返回：${hostDisplay}\n` +
         extraHint +
-        (extra?.candidateHint
+        (extra?.candidateHint || extra?.candidateListCount > 0
           ? ""
           : effectiveAllowPicker
             ? `\n建议：请点击下方「选择本地文件直接渲染」（或拖拽文件到此处，支持最大 50 MiB），或改用侧边栏「File Preview」面板打开。`

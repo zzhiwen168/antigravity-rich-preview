@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   HOST_RESOURCE_READ_LIMIT_BYTES,
@@ -492,7 +492,7 @@ function buildForgedHeaderDeflateBombXlsx({
   return Buffer.concat([...localParts, centralBuf, gapBuf, eocd]);
 }
 
-function startMcpClient(env) {
+function startMcpClient(env, opts = {}) {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "mcp", "dist", "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...env },
@@ -511,6 +511,22 @@ function startMcpClient(env) {
       if (!line.trim()) continue;
       try {
         const msg = JSON.parse(line);
+        if (msg.method && msg.id !== undefined && typeof opts.onServerRequest === "function") {
+          Promise.resolve(opts.onServerRequest(msg.method, msg.params || {}))
+            .then((result) => {
+              proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: result ?? {} })}\n`);
+            })
+            .catch((err) => {
+              proc.stdin.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+                })}\n`
+              );
+            });
+          continue;
+        }
         if (msg.id && pending.has(msg.id)) {
           const { resolve } = pending.get(msg.id);
           pending.delete(msg.id);
@@ -5640,6 +5656,277 @@ try {
       });
       assert.equal(resJson.result.structuredContent.found, false);
       assert.equal(resJson.result.structuredContent.reason, "unsupported_ext");
+    });
+
+    await test("v1.6.14 large-file probe prioritizes active MCP roots/list, isolates per-root scan budgets, and returns explicit candidate picker on incomplete/ambiguous scans", async () => {
+      const builtViewerHtml = fs.readFileSync(path.join(REPO_ROOT, "mcp/dist/file-viewer.html"), "utf8");
+      assert.ok(builtViewerHtml.includes("rp-candidate-list"), "Built MCP App HTML MUST include in-card candidate picker UI");
+      assert.ok(builtViewerHtml.includes("autoLoaded"), "Built MCP App HTML MUST support safe autoLoaded clean-unique fast path");
+
+      const header = "gene,score\n";
+      const row = "APOE,0.912345678\n";
+      const targetBytes = 10.4 * 1024 * 1024;
+      const csvBuf = Buffer.from(header + row.repeat(Math.ceil((targetBytes - header.length) / row.length)), "utf8");
+      const exactLen = csvBuf.length;
+
+      // Build 3 workspaces:
+      // 1) hugeDeepWs: 7-level nested subdir (triggers depth > MAX_DEPTH -> scanIncomplete)
+      // 2) cleanTargetWs: clean workspace containing unique exact-size match in nested Chinese/ subdir
+      // 3) dupTargetWs: clean workspace with TWO exact-size copies (triggers ambiguous + 2 candidates)
+      const hugeDeepWs = path.join(tmpBase, "v1614_huge_deep_ws");
+      const cleanTargetWs = path.join(tmpBase, "v1614_clean_target_ws");
+      const dupTargetWs = path.join(tmpBase, "v1614_dup_target_ws");
+      const probeDataDir = path.join(tmpBase, "v1614_probe_data");
+      fs.mkdirSync(path.join(hugeDeepWs, "d1", "d2", "d3", "d4", "d5", "d6", "d7"), { recursive: true });
+      fs.mkdirSync(path.join(cleanTargetWs, "deliverables", "Chinese"), { recursive: true });
+      fs.mkdirSync(path.join(dupTargetWs, "copy_a"), { recursive: true });
+      fs.mkdirSync(path.join(dupTargetWs, "copy_b"), { recursive: true });
+      fs.mkdirSync(probeDataDir, { recursive: true });
+
+      const targetFile = path.join(cleanTargetWs, "deliverables", "Chinese", "bench_large.csv");
+      fs.writeFileSync(targetFile, csvBuf);
+      // Same name with slightly different size MUST NOT match
+      fs.writeFileSync(path.join(cleanTargetWs, "deliverables", "bench_large.csv"), Buffer.concat([csvBuf, Buffer.from("X")]));
+      fs.writeFileSync(path.join(dupTargetWs, "copy_a", "dup_large.csv"), csvBuf);
+      fs.writeFileSync(path.join(dupTargetWs, "copy_b", "dup_large.csv"), csvBuf);
+
+      const nonDirRoot = path.join(tmpBase, "v1614_not_a_dir.txt");
+      fs.writeFileSync(nonDirRoot, "not-a-dir", "utf8");
+
+      fs.writeFileSync(
+        path.join(probeDataDir, "state.json"),
+        JSON.stringify({
+          seq: 1,
+          workspaceRoots: [hugeDeepWs, nonDirRoot, cleanTargetWs, dupTargetWs],
+          recentFiles: [],
+        }),
+        "utf8"
+      );
+
+      // Part A: Active MCP roots/list = [cleanTargetWs] -> MUST cleanly resolve as found=true (active_workspace)
+      // WITHOUT being polluted by hugeDeepWs or nonDirRoot in historical state.json!
+      const mcpWithRoots = startMcpClient(
+        { RICH_PREVIEW_DATA_DIR: probeDataDir },
+        {
+          onServerRequest: (method) => {
+            if (method === "roots/list") {
+              return { roots: [{ uri: pathToFileURL(cleanTargetWs).href, name: "v1614_clean_target_ws" }] };
+            }
+            return {};
+          },
+        }
+      );
+      try {
+        await mcpWithRoots.rpc("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: { roots: { listChanged: true } },
+          clientInfo: { name: "test-roots", version: "1" },
+        });
+        const uriActive = "antigravity-file://v1614-active/bench_large.csv";
+        const pActive = await mcpWithRoots.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: uriActive, name: "bench_large.csv", expectedBytes: exactLen },
+        });
+        const scA = pActive.result.structuredContent;
+        assert.equal(scA.found, true, `Active MCP root should uniquely resolve without historical pollution: ${JSON.stringify(scA)}`);
+        assert.equal(scA.scanIncomplete, false);
+        assert.equal(scA.ambiguous, false);
+        assert.equal(scA.matchScope, "active_workspace");
+        assert.ok(scA.confirmToken?.startsWith("cfm_"));
+        assert.ok(scA.displayHint.includes("deliverables/Chinese/bench_large.csv"), `Unexpected hint: ${scA.displayHint}`);
+        assert.ok(!JSON.stringify(scA).includes(cleanTargetWs), "Probe MUST NOT disclose full disk path");
+
+        const cActive = await mcpWithRoots.rpc("tools/call", {
+          name: "app_confirm_large_file",
+          arguments: { confirmToken: scA.confirmToken, resourceUri: uriActive },
+        });
+        assert.equal(cActive.result.isError, undefined);
+        assert.equal(cActive.result.structuredContent.totalBytes, exactLen);
+      } finally {
+        mcpWithRoots.close();
+      }
+
+      // Part B: No MCP roots/list (fallback to historical workspaceRoots where hugeDeepWs & nonDirRoot sit BEFORE cleanTargetWs)
+      // -> MUST fail-closed (found=false, scanIncomplete=true, confirmToken=undefined) YET still scan cleanTargetWs
+      // and return 1 clickable candidate token in candidates[] so the user never has to open File Explorer!
+      const mcpNoRoots = startMcpClient({ RICH_PREVIEW_DATA_DIR: probeDataDir });
+      try {
+        await mcpNoRoots.rpc("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "test-noroots", version: "1" },
+        });
+        const uriHist = "antigravity-file://v1614-hist/bench_large.csv";
+        const pHist = await mcpNoRoots.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: uriHist, name: "bench_large.csv", expectedBytes: exactLen },
+        });
+        const scH = pHist.result.structuredContent;
+        assert.equal(scH.found, false, "Historical scan with deep/invalid sibling root MUST remain found=false");
+        assert.equal(scH.scanIncomplete, true);
+        assert.equal(scH.reason, "scan_incomplete");
+        assert.equal(scH.confirmToken, undefined, "Incomplete scan MUST NOT emit top-level confirmToken");
+        assert.equal(scH.candidates?.length, 1, `Expected 1 explicit candidate in candidates[], got: ${JSON.stringify(scH)}`);
+        assert.ok(scH.candidates[0].confirmToken?.startsWith("cfm_"));
+        assert.ok(scH.candidates[0].displayHint.includes("deliverables/Chinese/bench_large.csv"));
+        assert.ok(!JSON.stringify(scH).includes(cleanTargetWs), "Candidate picker MUST NOT disclose full disk path");
+
+        // Confirming that candidate token MUST verify resourceUri and snapshot exact bytes (and consume token single-use)
+        const cHist = await mcpNoRoots.rpc("tools/call", {
+          name: "app_confirm_large_file",
+          arguments: { confirmToken: scH.candidates[0].confirmToken, resourceUri: uriHist },
+        });
+        assert.equal(cHist.result.isError, undefined);
+        assert.equal(cHist.result.structuredContent.totalBytes, exactLen);
+
+        // Part C: Ambiguous match (2 copies in dupTargetWs) -> found=false, ambiguous=true, matchCount=2, candidates.length=2
+        const uriDup = "antigravity-file://v1614-dup/dup_large.csv";
+        const pDup = await mcpNoRoots.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: uriDup, name: "dup_large.csv", expectedBytes: exactLen },
+        });
+        const scD = pDup.result.structuredContent;
+        assert.equal(scD.found, false);
+        assert.equal(scD.ambiguous, true);
+        assert.equal(scD.matchCount, 2);
+        assert.equal(scD.confirmToken, undefined);
+        assert.equal(scD.candidates?.length, 2);
+        const hints = scD.candidates.map((c) => c.displayHint).sort();
+        assert.ok(hints[0].includes("copy_a/dup_large.csv") && hints[1].includes("copy_b/dup_large.csv"));
+        assert.ok(!JSON.stringify(scD).includes(dupTargetWs), "Ambiguous candidate picker MUST NOT disclose full disk path");
+
+        // Confirming chosen candidate snapshots exact bytes
+        const cDup = await mcpNoRoots.rpc("tools/call", {
+          name: "app_confirm_large_file",
+          arguments: { confirmToken: scD.candidates[1].confirmToken, resourceUri: uriDup },
+        });
+        assert.equal(cDup.result.isError, undefined);
+        assert.equal(cDup.result.structuredContent.totalBytes, exactLen);
+      } finally {
+        mcpNoRoots.close();
+      }
+
+      // Part D: formatResourceReadFailure copy checks for candidateListCount (ambiguous & scanIncomplete)
+      const fMeta = { name: "bench_large.csv", resourceUri: "antigravity-file://x/bench_large.csv" };
+      const hostOverErr = new Error("MCP error -32603: antigravity-file://x/bench_large.csv is 10828508 bytes, exceeds limit of 10485760");
+      const missErr = new Error("miss");
+      const msgScanCand = formatResourceReadFailure(fMeta, hostOverErr, missErr, {
+        scanIncomplete: true,
+        candidateListCount: 1,
+        allowLocalPicker: true,
+      });
+      assert.ok(msgScanCand.includes("请核对下方路径后直接点击渲染"));
+      assert.ok(!msgScanCand.includes("请点击下方「选择本地文件直接渲染」"));
+
+      const msgAmbCand = formatResourceReadFailure(fMeta, hostOverErr, missErr, {
+        ambiguousCount: 2,
+        candidateListCount: 2,
+        allowLocalPicker: true,
+      });
+      assert.ok(msgAmbCand.includes("发现 2 个同名且同体积的文件"));
+      assert.ok(msgAmbCand.includes("请核对下方目录后直接点击对应项渲染"));
+
+      const msgAmbMore = formatResourceReadFailure(fMeta, hostOverErr, missErr, {
+        ambiguousCount: 5,
+        candidateListCount: 5,
+        scanIncomplete: true,
+        allowLocalPicker: true,
+      });
+      assert.ok(msgAmbMore.includes("发现 至少 5 个同名且同体积的文件"));
+
+      // Part E (H1 regression): Filtered/unreadable active MCP root (e.g. non-file:// remote root) OR roots/list timeout after roots/list_changed
+      // MUST propagate scanIncomplete=true (found=false, confirmToken=undefined) and NEVER auto-load silently!
+      let rootsBehavior = "mixed_remote";
+      const mcpH1 = startMcpClient(
+        { RICH_PREVIEW_DATA_DIR: probeDataDir },
+        {
+          onServerRequest: (method) => {
+            if (method === "roots/list") {
+              if (rootsBehavior === "mixed_remote") {
+                return {
+                  roots: [
+                    { uri: pathToFileURL(cleanTargetWs).href, name: "clean" },
+                    { uri: "ssh://remote-host/workspace", name: "remote" },
+                  ],
+                };
+              }
+              if (rootsBehavior === "clean_only") {
+                return { roots: [{ uri: pathToFileURL(cleanTargetWs).href, name: "clean" }] };
+              }
+              if (rootsBehavior === "timeout") {
+                return new Promise(() => {}); // intentionally hangs past 1500ms timeout
+              }
+            }
+            return {};
+          },
+        }
+      );
+      try {
+        await mcpH1.rpc("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: { roots: { listChanged: true } },
+          clientInfo: { name: "test-h1", version: "1" },
+        });
+        const pMixed = await mcpH1.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://v1614-h1/bench_large.csv", name: "bench_large.csv", expectedBytes: exactLen },
+        });
+        assert.equal(pMixed.result.structuredContent.found, false, "Filtered active MCP root MUST fail closed (found=false)");
+        assert.equal(pMixed.result.structuredContent.scanIncomplete, true);
+        assert.equal(pMixed.result.structuredContent.confirmToken, undefined);
+        assert.equal(pMixed.result.structuredContent.candidates?.length, 1, "Filtered sibling root still surfaces verified candidate for explicit click");
+
+        // Switch to clean_only -> caches cleanTargetWs; then send notifications/roots/list_changed + timeout -> MUST clear cache & fail closed!
+        rootsBehavior = "clean_only";
+        mcpH1.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed", params: {} })}\n`);
+        const pClean = await mcpH1.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://v1614-h1b/bench_large.csv", name: "bench_large.csv", expectedBytes: exactLen },
+        });
+        assert.equal(pClean.result.structuredContent.found, true);
+
+        rootsBehavior = "timeout";
+        mcpH1.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed", params: {} })}\n`);
+        const pAfterChangeTimeout = await mcpH1.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://v1614-h1c/bench_large.csv", name: "bench_large.csv", expectedBytes: exactLen },
+        });
+        assert.equal(pAfterChangeTimeout.result.structuredContent.found, false, "Timeout after roots/list_changed MUST NOT trust stale cached roots");
+        assert.equal(pAfterChangeTimeout.result.structuredContent.scanIncomplete, true);
+        assert.equal(pAfterChangeTimeout.result.structuredContent.confirmToken, undefined);
+      } finally {
+        mcpH1.close();
+      }
+
+      // Part F (M1 regression): Nested root [parentWs, parentWs/sub] where parentWs truncates at MAX_DEPTH inside sub ->
+      // sub MUST still be scanned at depth 0 so a file at depth 7 under parentWs (depth 6 under sub) IS discovered in candidates[]!
+      const nestedParent = path.join(tmpBase, "v1614_nested_parent");
+      const nestedSub = path.join(nestedParent, "sub");
+      const nestedDeepLeaf = path.join(nestedSub, "l1", "l2", "l3", "l4", "l5", "l6");
+      const nestedData = path.join(tmpBase, "v1614_nested_data");
+      fs.mkdirSync(nestedDeepLeaf, { recursive: true });
+      fs.mkdirSync(nestedData, { recursive: true });
+      fs.writeFileSync(path.join(nestedDeepLeaf, "deep_nested_target.csv"), csvBuf);
+      fs.writeFileSync(
+        path.join(nestedData, "state.json"),
+        JSON.stringify({ seq: 1, workspaceRoots: [nestedParent, nestedSub], recentFiles: [] }),
+        "utf8"
+      );
+      const mcpM1 = startMcpClient({ RICH_PREVIEW_DATA_DIR: nestedData });
+      try {
+        await mcpM1.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test-m1", version: "1" } });
+        const pNested = await mcpM1.rpc("tools/call", {
+          name: "app_probe_large_file",
+          arguments: { resourceUri: "antigravity-file://v1614-m1/deep_nested_target.csv", name: "deep_nested_target.csv", expectedBytes: exactLen },
+        });
+        const scN = pNested.result.structuredContent;
+        assert.equal(scN.found, false);
+        assert.equal(scN.scanIncomplete, true);
+        assert.equal(scN.candidates?.length, 1, `Nested child root MUST NOT be skipped when parent hit MAX_DEPTH: ${JSON.stringify(scN)}`);
+        assert.ok(scN.candidates[0].displayHint.includes("l6/deep_nested_target.csv"));
+      } finally {
+        mcpM1.close();
+      }
     });
   } finally {
     mcp.close();

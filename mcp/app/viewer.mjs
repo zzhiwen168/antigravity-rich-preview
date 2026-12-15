@@ -25,7 +25,7 @@ import {
 // without spawning an external Web Worker (which MCP App strict CSP blocks).
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.13";
+const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : "1.6.14";
 
 const app = new App(
   { name: "Rich File Preview", version: VERSION },
@@ -341,15 +341,54 @@ function showError(msg, opts = {}) {
           ext: String(opts.confirmCandidate.ext || ""),
         })
       : null;
+  const candidateList = Array.isArray(opts?.confirmCandidates)
+    ? opts.confirmCandidates
+        .filter((c) => c && c.confirmToken)
+        .slice(0, 5)
+        .map((c) =>
+          Object.freeze({
+            confirmToken: String(c.confirmToken),
+            hostResourceUri: String(c.hostResourceUri || ""),
+            displayHint: String(c.displayHint || ""),
+            totalBytes: Number(c.totalBytes || 0),
+            mtimeIso: String(c.mtimeIso || ""),
+            name: String(c.name || ""),
+            ext: String(c.ext || ""),
+          })
+        )
+    : [];
+  const hasCandidateUi = Boolean(candidate || candidateList.length > 0);
+  const titleText = candidate
+    ? "大文件需确认后渲染"
+    : candidateList.length > 1
+      ? "找到多个匹配大文件，请点选渲染"
+      : candidateList.length === 1
+        ? "找到工作区匹配大文件，请核对后渲染"
+        : "预览加载失败";
+  const candidateListHtml =
+    !candidate && candidateList.length > 0
+      ? `<div class="rp-candidate-list">${candidateList
+          .map((c, idx) => {
+            const mbStr = c.totalBytes > 0 ? `${(c.totalBytes / (1024 * 1024)).toFixed(2)} MiB` : "";
+            const metaParts = [
+              mbStr ? `${mbStr}（${formatByteCount(c.totalBytes)} 字节）` : "",
+              c.mtimeIso ? `修改于 ${c.mtimeIso}` : "",
+            ].filter(Boolean);
+            const cls = candidateList.length === 1 ? "rp-candidate-btn primary" : "rp-candidate-btn";
+            return `<button class="${cls}" data-cand-idx="${idx}" type="button"><span class="rp-candidate-path">直接渲染：${escapeHtml(c.displayHint || c.name)}</span>${metaParts.length ? `<span class="rp-candidate-meta">${escapeHtml(metaParts.join(" · "))}</span>` : ""}</button>`;
+          })
+          .join("")}</div>`
+      : "";
   els.mount.innerHTML = `
     <div class="rp-center-card">
       <div class="rp-card-box" id="rp-error-card">
-        <div class="rp-error-title">${candidate ? "大文件需确认后渲染" : "预览加载失败"}</div>
+        <div class="rp-error-title${hasCandidateUi ? " rp-info-title" : ""}">${titleText}</div>
         <pre class="rp-error-pre">${escapeHtml(msg)}</pre>
+        ${candidateListHtml}
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           ${candidate ? `<button class="rp-btn active" id="rp-confirm-large-btn">确认并直接渲染该工作区文件</button>` : ""}
-          ${allowPicker ? `<button class="rp-btn${candidate ? "" : " active"}" id="rp-pick-local-btn">选择本地文件直接渲染</button>` : ""}
-          ${showRetry ? `<button class="rp-btn${candidate || allowPicker ? "" : " active"}" id="rp-retry-btn">重试</button>` : ""}
+          ${allowPicker ? `<button class="rp-btn${hasCandidateUi ? "" : " active"}" id="rp-pick-local-btn">选择本地文件直接渲染</button>` : ""}
+          ${showRetry ? `<button class="rp-btn${hasCandidateUi || allowPicker ? "" : " active"}" id="rp-retry-btn">重试</button>` : ""}
         </div>
         ${
           allowPicker
@@ -370,9 +409,19 @@ function showError(msg, opts = {}) {
     }
   });
   if (candidate) {
-    document.getElementById("rp-confirm-large-btn")?.addEventListener("click", () => {
-      if (state.loadGen !== errorGen) return;
-      void loadConfirmedLargeFile(candidate);
+    document.getElementById("rp-confirm-large-btn")?.addEventListener("click", (e) => {
+      if (!e.isTrusted || state.loadGen !== errorGen) return;
+      void loadConfirmedLargeFile(candidate, { autoLoaded: false });
+    });
+  }
+  if (!candidate && candidateList.length > 0) {
+    els.mount.querySelectorAll(".rp-candidate-btn[data-cand-idx]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        if (!e.isTrusted || state.loadGen !== errorGen) return;
+        const idx = Number(btn.getAttribute("data-cand-idx"));
+        const picked = candidateList[idx];
+        if (picked) void loadConfirmedLargeFile(picked, { autoLoaded: false });
+      });
     });
   }
   if (allowPicker) {
@@ -6601,9 +6650,13 @@ async function readResourceWithSessionFallback(file, myGen) {
   }
 
   // Step 2: ONLY when host failure classifies as "oversize" AND reports Antigravity's exact 10 MiB cap,
-  // probe authorized local workspaces for a single-use confirmation candidate (NEVER auto-reads without user click!).
+  // probe authorized local workspaces. A clean unique match (found=true, !ambiguous, !scanIncomplete) auto-loads
+  // via immutable FD snapshot (HTML stays Safe Static unless clicked); ambiguous/incomplete matches surface a
+  // bounded explicit candidate picker (NEVER auto-loaded).
   let resolveExtra = {};
   let confirmCandidate = null;
+  let autoLoadCandidate = null;
+  let confirmCandidates = null;
   const oversizeInfo = shouldProbeHostLargeFile(file, hostReadErr);
   if (oversizeInfo) {
     if (oversizeInfo.actualBytes > MAX_MCP_APP_BYTES) {
@@ -6617,7 +6670,7 @@ async function readResourceWithSessionFallback(file, myGen) {
           expectedBytes: oversizeInfo.actualBytes,
         });
         if (myGen !== state.loadGen) return null;
-        if (probed?.found && probed.confirmToken) {
+        if (probed?.found && !probed.ambiguous && !probed.scanIncomplete && probed.confirmToken) {
           confirmCandidate = {
             confirmToken: probed.confirmToken,
             hostResourceUri: file.resourceUri,
@@ -6626,22 +6679,58 @@ async function readResourceWithSessionFallback(file, myGen) {
             mtimeIso: probed.mtimeIso || "",
             name: file.name || "",
             ext: probed.ext || state.ext,
+            matchScope: probed.matchScope || "",
           };
+          autoLoadCandidate = confirmCandidate;
           resolveExtra = {
             candidateHint: confirmCandidate.displayHint,
             candidateBytes: confirmCandidate.totalBytes,
             candidateMtime: confirmCandidate.mtimeIso,
           };
-        } else if (probed?.ambiguous) {
-          resolveExtra = { ambiguousCount: Number(probed.matchCount) || 2 };
-        } else if (probed?.scanIncomplete) {
-          resolveExtra = { scanIncomplete: true };
+        } else {
+          const list = Array.isArray(probed?.candidates)
+            ? probed.candidates
+                .filter((c) => c && c.confirmToken)
+                .slice(0, 5)
+                .map((c) => ({
+                  confirmToken: String(c.confirmToken),
+                  hostResourceUri: file.resourceUri,
+                  displayHint: String(c.displayHint || file.name || ""),
+                  totalBytes: Number(c.totalBytes || oversizeInfo.actualBytes),
+                  mtimeIso: String(c.mtimeIso || ""),
+                  name: file.name || "",
+                  ext: String(c.ext || state.ext),
+                }))
+            : [];
+          if (list.length > 0) {
+            confirmCandidates = list;
+            resolveExtra.candidateListCount = list.length;
+          }
+          if (probed?.ambiguous) {
+            resolveExtra.ambiguousCount = Number(probed.matchCount) || Math.max(2, list.length);
+            if (probed?.scanIncomplete) resolveExtra.scanIncomplete = true;
+          } else if (probed?.scanIncomplete) {
+            resolveExtra.scanIncomplete = true;
+          }
         }
       } catch {
         if (myGen !== state.loadGen) return null;
-        // Fall through cleanly to session cache & structured error display
+        // Fall through cleanly to structured error display
       }
     }
+    // Host explicitly reported this URI exceeds 10 MiB: do NOT fall back to a stale <10 MiB session tab blob!
+    const showLocalPicker = !resolveExtra?.overLocalCapBytes;
+    const outErr = new Error(
+      formatResourceReadFailure(file, hostReadErr, null, {
+        ...resolveExtra,
+        allowLocalPicker: showLocalPicker,
+      })
+    );
+    outErr._showLocalPicker = showLocalPicker;
+    outErr._confirmCandidate = confirmCandidate;
+    outErr._autoLoadCandidate = autoLoadCandidate;
+    outErr._confirmCandidates = confirmCandidates;
+    throw outErr;
   }
 
   // Fallback to cached session tab blob (handles host-scoped antigravity-file:// URIs across tab switches);
@@ -6687,6 +6776,8 @@ async function readResourceWithSessionFallback(file, myGen) {
     );
     outErr._showLocalPicker = showLocalPicker;
     outErr._confirmCandidate = confirmCandidate;
+    outErr._autoLoadCandidate = autoLoadCandidate;
+    outErr._confirmCandidates = confirmCandidates;
     throw outErr;
   }
 }
@@ -6865,8 +6956,9 @@ function resetLocalSessionState(name, resourceUri, ext, category) {
   showNotice("");
 }
 
-async function loadConfirmedLargeFile(candidate) {
+async function loadConfirmedLargeFile(candidate, opts = {}) {
   if (!candidate?.confirmToken) return;
+  const autoLoaded = Boolean(opts?.autoLoaded);
   state.localNavHistory = [];
   const confirmGen = ++state.loadGen;
   const name = candidate.name || state.file?.name || "large_file";
@@ -6885,7 +6977,11 @@ async function loadConfirmedLargeFile(candidate) {
     : null;
 
   try {
-    showLoading(`正在核验并创建大文件快照 ${name}...`);
+    showLoading(
+      autoLoaded
+        ? `文件大于 10 MiB，正在自动从工作区流式加载 ${name}...`
+        : `正在核验并创建大文件快照 ${name}...`
+    );
     const snap = await callTool("app_confirm_large_file", {
       confirmToken: candidate.confirmToken,
       resourceUri: hostUri,
@@ -6913,12 +7009,23 @@ async function loadConfirmedLargeFile(candidate) {
       if (category === "html" || category === "other" || ext === ".svg") {
         state.rawText = decodeUtf8(full);
       }
-      if (category === "html") {
-        // Explicitly confirmed local workspace HTML file
+      if (category === "html" && !autoLoaded) {
+        // Grant interactive trust ONLY on explicit user click, NEVER on auto-load (HTML stays Safe Static!)
         state.hostVerifiedRead = { uri: confirmedUri, gen: confirmGen, contentVer: state.htmlContentVer };
       }
     }
     await renderLoadedState(confirmGen);
+    if (confirmGen === state.loadGen && autoLoaded) {
+      const mbStr = (state.serverBackedBytes / (1024 * 1024)).toFixed(2);
+      const scopeLabel = candidate.matchScope === "active_workspace" ? "当前工作区" : "已授权工作区";
+      if (category === "html") {
+        showNotice(
+          `已自动从${scopeLabel}安全静态加载大 HTML（${mbStr} MiB）：${candidate.displayHint || name}（为保安全未启用内嵌脚本；如需完整交互请点击右上角「隔离沙箱打开」或手动选择本地文件）`
+        );
+      } else {
+        showNotice(`已自动从${scopeLabel}流式加载大文件（${mbStr} MiB）：${candidate.displayHint || name}`);
+      }
+    }
   } catch (err) {
     if (confirmGen !== state.loadGen) return;
     showError(err?.message || String(err), {
@@ -7056,9 +7163,14 @@ async function loadFile(file, opts = {}) {
     await renderLoadedState(myGen);
   } catch (err) {
     if (myGen !== state.loadGen) return;
+    if (err?._autoLoadCandidate) {
+      void loadConfirmedLargeFile(err._autoLoadCandidate, { autoLoaded: true });
+      return;
+    }
     showError(err?.message || String(err), {
       allowLocalPicker: Boolean(err?._showLocalPicker),
       confirmCandidate: err?._confirmCandidate || null,
+      confirmCandidates: err?._confirmCandidates || null,
     });
   }
 }
