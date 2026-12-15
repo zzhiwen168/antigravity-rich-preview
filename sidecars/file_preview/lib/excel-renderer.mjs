@@ -174,13 +174,15 @@ export function applyExcelTint(hexColor, tint) {
   return `#${toHex(rr)}${toHex(gg)}${toHex(bb)}`;
 }
 
-export function resolveExcelColor(colorObj, themePalette = DEFAULT_EXCEL_THEME_PALETTE) {
+export function resolveExcelColor(colorObj, themePalette = DEFAULT_EXCEL_THEME_PALETTE, { isFill = false } = {}) {
   if (!colorObj || typeof colorObj !== "object") return null;
   let baseHex = null;
   if (typeof colorObj.argb === "string" && colorObj.argb.trim()) {
     const raw = colorObj.argb.trim().replace(/^#/, "");
     if (/^[0-9a-fA-F]{8}$/.test(raw)) {
-      if (raw.slice(0, 2) === "00") return null; // fully transparent
+      // Excel & Python openpyxl ignore the alpha byte on solid fills & fonts (openpyxl writes "00RRGGBB" for 6-digit hex!).
+      // Only treat literal "00000000" inside a fill as unset/transparent (openpyxl's default uncolored solid fill).
+      if (isFill && raw === "00000000") return null;
       baseHex = `#${raw.slice(2).toUpperCase()}`;
     } else if (/^[0-9a-fA-F]{6}$/.test(raw)) {
       baseHex = `#${raw.toUpperCase()}`;
@@ -209,16 +211,19 @@ function extractExcelFillHex(fill, themePalette) {
     const pat = String(fill.pattern || "").toLowerCase();
     if (!pat || pat === "none") return null;
     if (pat === "solid") {
-      return resolveExcelColor(fill.fgColor, themePalette) || resolveExcelColor(fill.bgColor, themePalette);
+      return (
+        resolveExcelColor(fill.fgColor, themePalette, { isFill: true }) ||
+        resolveExcelColor(fill.bgColor, themePalette, { isFill: true })
+      );
     }
     // Ignore Excel's built-in uncolored gray125 slot when no explicit color is attached
-    const explicitBg = resolveExcelColor(fill.bgColor, themePalette);
-    const explicitFg = resolveExcelColor(fill.fgColor, themePalette);
+    const explicitBg = resolveExcelColor(fill.bgColor, themePalette, { isFill: true });
+    const explicitFg = resolveExcelColor(fill.fgColor, themePalette, { isFill: true });
     return explicitBg || explicitFg || null;
   }
   if (fill.type === "gradient" && Array.isArray(fill.stops) && fill.stops.length > 0) {
     for (const stop of fill.stops) {
-      const hex = resolveExcelColor(stop?.color, themePalette);
+      const hex = resolveExcelColor(stop?.color, themePalette, { isFill: true });
       if (hex) return hex;
     }
   }

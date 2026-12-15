@@ -5968,29 +5968,32 @@ try {
 </a:theme>`;
       const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fonts count="4">
+  <fonts count="5">
     <font><sz val="11"/><color theme="1"/><name val="Calibri"/></font>
-    <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
-    <font><b/><i/><u/><strike/><sz val="11"/><color rgb="FF1E3A8A"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="00FFFFFF"/><name val="Calibri"/></font>
+    <font><b/><i/><u/><strike/><sz val="11"/><color rgb="001E3A8A"/><name val="Calibri"/></font>
     <font><sz val="11"/><color theme="5"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color rgb="00000000"/><name val="Arial"/></font>
   </fonts>
-  <fills count="6">
+  <fills count="7">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF1F4E78"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFBFDBFE"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="001F4E78"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="00BFDBFE"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor theme="4" tint="0.6"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor indexed="5"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="00000000"/></patternFill></fill>
   </fills>
   <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="6">
+  <cellXfs count="7">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center"/></xf>
     <xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="right"/></xf>
     <xf numFmtId="0" fontId="3" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
     <xf numFmtId="0" fontId="0" fillId="5" borderId="0" xfId="0" applyFill="1"/>
     <xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+    <xf numFmtId="0" fontId="4" fillId="6" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
   </cellXfs>
 </styleSheet>`;
       const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -6009,7 +6012,7 @@ try {
     <row r="3">
       <c r="A3" s="0" t="inlineStr"><is><t>PlainDefault</t></is></c>
       <c r="B3" s="5" t="inlineStr"><is><t>Accent2Red</t></is></c>
-      <c r="C3" s="0" t="n"><v>42</v></c>
+      <c r="C3" s="6" t="n"><v>42</v></c>
     </row>
   </sheetData>
 </worksheet>`;
@@ -6087,11 +6090,14 @@ try {
       assert.equal(row2[2]?.w, "");
       assert.equal(row2[2]?.s?.bg, "#FFFF00", "Styled empty cell with indexed fill MUST preserve background");
 
-      // Row 3 (rows[1]): Plain default untinted theme=1 cell MUST omit style object (zero bloat); Accent2Red keeps #DC2626
+      // Row 3 (rows[1]): Plain default untinted theme=1 cell MUST omit style object (zero bloat); Accent2Red keeps #DC2626;
+      // C3 has openpyxl 00000000 fill (MUST be ignored as transparent) + 00000000 font (MUST resolve to #000000)!
       const row3 = d.rows[1].cells;
       assert.equal(row3[0]?.s, undefined, "Default untinted dk1 cell without fill MUST omit style object");
       assert.equal(row3[1]?.s?.fg, "#DC2626");
       assert.equal(row3[1]?.s?.bg, undefined);
+      assert.equal(row3[2]?.s?.bg, undefined, "openpyxl default 00000000 fill MUST NOT paint solid black");
+      assert.equal(row3[2]?.s?.fg, "#000000", "openpyxl 00000000 font color MUST resolve to black #000000");
 
       // Search/sort sparse query path MUST also preserve styles!
       const rSearch = await mcp.rpc("tools/call", {
