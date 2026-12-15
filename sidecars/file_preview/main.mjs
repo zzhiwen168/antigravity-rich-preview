@@ -3,7 +3,6 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -15,6 +14,7 @@ import {
   parseSafeExternalHttpUrl,
   readState,
   recordRecentFile,
+  revealFileInOsManager,
   saveUploadedFile,
   saveViewState,
   setActiveFile,
@@ -89,7 +89,7 @@ function readManifestVersionFallback() {
   } catch {
     // ignore
   }
-  return "1.6.12";
+  return "1.6.13";
 }
 
 const VERSION = typeof __RP_VERSION__ !== "undefined" ? __RP_VERSION__ : readManifestVersionFallback();
@@ -1043,7 +1043,9 @@ function handleUpload(body = {}) {
   };
 }
 
-function handleOpenExternal(body = {}) {
+let lastRevealAt = 0;
+
+async function handleOpenExternal(body = {}) {
   // Security hardening: NEVER directly execute arbitrary files; only reveal/select in OS file manager!
   let realPath;
   try {
@@ -1080,13 +1082,19 @@ function handleOpenExternal(body = {}) {
     };
   }
 
+  const now = performance.now();
+  if (lastRevealAt > 0 && now - lastRevealAt < 300) {
+    return { status: 200, body: { ok: true, action: "revealed" } };
+  }
+  lastRevealAt = now;
+
   try {
-    if (process.platform === "win32") {
-      execFile("explorer.exe", [`/select,${realPath}`], { windowsHide: true }, () => {});
-    } else if (process.platform === "darwin") {
-      execFile("open", ["-R", realPath], () => {});
-    } else {
-      execFile("xdg-open", [path.dirname(realPath)], () => {});
+    const res = await revealFileInOsManager(realPath);
+    if (!res.ok) {
+      return {
+        status: 500,
+        body: { ok: false, error: res.error || "在资源管理器中定位文件失败。" },
+      };
     }
     return { status: 200, body: { ok: true, action: "revealed" } };
   } catch (err) {
@@ -1520,7 +1528,7 @@ async function startSidecarSdkMode() {
   app.api("/api/watch", async (data) => jsonResp(handleWatch(data || {})), "POST");
   app.api("/api/upload", async (data) => jsonResp(handleUpload(data || {})), "POST");
   app.api("/api/upload-chunk", async (data) => jsonResp(handleUploadChunk(data || {})), "POST");
-  app.api("/api/open-external", async (data) => jsonResp(handleOpenExternal(data || {})), "POST");
+  app.api("/api/open-external", async (data) => jsonResp(await handleOpenExternal(data || {})), "POST");
   app.api("/api/open-url", async (data) => jsonResp(await handleOpenUrl(data || {})), "POST");
   app.api("/api/resolve-link", async (data) => jsonResp(handleResolveLink(data || {})), "POST");
   app.api("/api/clipboard", async (data) => jsonResp(await handleClipboardWrite(data || {})), "POST");
@@ -1725,7 +1733,7 @@ async function startStandaloneMode(port) {
         if (pathname === "/api/watch") return sendJson(handleWatch(body));
         if (pathname === "/api/upload") return sendJson(handleUpload(body));
         if (pathname === "/api/upload-chunk") return sendJson(handleUploadChunk(body));
-        if (pathname === "/api/open-external") return sendJson(handleOpenExternal(body));
+        if (pathname === "/api/open-external") return sendJson(await handleOpenExternal(body));
         if (pathname === "/api/open-url") return sendJson(await handleOpenUrl(body));
         if (pathname === "/api/resolve-link") return sendJson(handleResolveLink(body));
         if (pathname === "/api/clipboard") return sendJson(await handleClipboardWrite(body));

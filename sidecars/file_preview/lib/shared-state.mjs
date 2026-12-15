@@ -1602,6 +1602,162 @@ export async function openOsExternalUrl(rawUrl) {
   return runProcessWithStdin("xdg-open", [safeHref], { timeoutMs: 6000 });
 }
 
+const WIN32_REVEAL_PS_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$p = [Environment]::GetEnvironmentVariable('RP_REVEAL_PATH')",
+  "if (-not $p -or -not (Test-Path -LiteralPath $p)) { throw 'Target path not found' }",
+  'Add-Type -TypeDefinition @"',
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class RpShellReveal {",
+  '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
+  "  public static extern IntPtr ILCreateFromPathW(string pszPath);",
+  '  [DllImport("shell32.dll")]',
+  "  public static extern void ILFree(IntPtr pidl);",
+  '  [DllImport("shell32.dll")]',
+  "  public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);",
+  '  [DllImport("user32.dll")]',
+  "  public static extern bool IsIconic(IntPtr hWnd);",
+  '  [DllImport("user32.dll")]',
+  "  public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);",
+  '  [DllImport("user32.dll")]',
+  "  public static extern bool BringWindowToTop(IntPtr hWnd);",
+  '  [DllImport("user32.dll")]',
+  "  public static extern bool SetForegroundWindow(IntPtr hWnd);",
+  '  [DllImport("user32.dll")]',
+  "  public static extern bool AllowSetForegroundWindow(int dwProcessId);",
+  '  [DllImport("user32.dll")]',
+  "  public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);",
+  "  public static int Reveal(string fullPath) {",
+  "    AllowSetForegroundWindow(-1);",
+  "    IntPtr pidl = ILCreateFromPathW(fullPath);",
+  "    if (pidl == IntPtr.Zero) return -2147024894;",
+  "    try {",
+  "      return SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0);",
+  "    } finally {",
+  "      ILFree(pidl);",
+  "    }",
+  "  }",
+  "  public static void BringToFront(IntPtr hwnd) {",
+  "    if (hwnd == IntPtr.Zero) return;",
+  "    AllowSetForegroundWindow(-1);",
+  "    ShowWindowAsync(hwnd, IsIconic(hwnd) ? 9 : 5);",
+  "    SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002);",
+  "    SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002);",
+  "    BringWindowToTop(hwnd);",
+  "    SetForegroundWindow(hwnd);",
+  "  }",
+  "}",
+  '"@',
+  "$hr = [RpShellReveal]::Reveal($p)",
+  'if ($hr -ne 0) { throw ("SHOpenFolderAndSelectItems failed: 0x{0:X8}" -f $hr) }',
+  "$fullNorm = [System.IO.Path]::GetFullPath($p).TrimEnd('\\').ToLowerInvariant()",
+  "$parentDir = [System.IO.Path]::GetDirectoryName($p)",
+  "$parentNorm = if ($parentDir) { [System.IO.Path]::GetFullPath($parentDir).TrimEnd('\\').ToLowerInvariant() } else { $fullNorm }",
+  "$shell = New-Object -ComObject Shell.Application",
+  "$targetHwnd = [IntPtr]::Zero",
+  "for ($attempt = 0; $attempt -lt 15; $attempt++) {",
+  "  foreach ($w in @($shell.Windows())) {",
+  "    try {",
+  "      $url = $w.LocationURL",
+  "      if (-not $url -or -not $url.StartsWith('file://', [System.StringComparison]::OrdinalIgnoreCase)) { continue }",
+  "      $local = ([System.Uri]$url).LocalPath.TrimEnd('\\').ToLowerInvariant()",
+  "      if ($local -eq $parentNorm -or $local -eq $fullNorm) {",
+  "        $targetHwnd = [IntPtr][int64]$w.HWND",
+  "      }",
+  "    } catch {}",
+  "  }",
+  "  if ($targetHwnd -ne [IntPtr]::Zero) { break }",
+  "  Start-Sleep -Milliseconds 60",
+  "}",
+  "if ($targetHwnd -ne [IntPtr]::Zero) { [RpShellReveal]::BringToFront($targetHwnd) }",
+].join("\n");
+
+const WIN32_REVEAL_PS_ENCODED = Buffer.from(WIN32_REVEAL_PS_SCRIPT, "utf16le").toString("base64");
+
+function spawnWindowsExplorerFallback(realPath) {
+  return new Promise((resolve) => {
+    if (realPath.includes('"')) {
+      resolve({ ok: false, error: "目标路径包含不受支持的引号字符。" });
+      return;
+    }
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const explorerExe = fs.existsSync(path.join(sysRoot, "explorer.exe"))
+      ? path.join(sysRoot, "explorer.exe")
+      : "explorer.exe";
+    let child;
+    try {
+      child = spawn(explorerExe, [`/select,"${realPath}"`], {
+        windowsVerbatimArguments: true,
+        windowsHide: false,
+        detached: true,
+        stdio: "ignore",
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    let settled = false;
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    child.once("error", (err) => {
+      done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    });
+    child.once("spawn", () => {
+      try {
+        child.unref();
+      } catch {
+        // ignore
+      }
+      done({ ok: true });
+    });
+  });
+}
+
+/**
+ * Reveals/selects an already-authorized local file or directory in the OS file manager
+ * and brings the file manager window to the foreground (zero shell interpolation).
+ */
+export async function revealFileInOsManager(realPath) {
+  if (typeof realPath !== "string") {
+    return { ok: false, error: "文件路径无效。" };
+  }
+  const clean = realPath.trim();
+  if (!clean || clean.length > 4096 || /[\u0000-\u001f\u007f]/.test(clean) || !path.isAbsolute(clean)) {
+    return { ok: false, error: "仅支持绝对本地路径。" };
+  }
+  if (process.platform === "win32") {
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const psExeCandidate = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const psExe = fs.existsSync(psExeCandidate) ? psExeCandidate : "powershell.exe";
+    const primary = await runProcessWithStdin(
+      psExe,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        WIN32_REVEAL_PS_ENCODED,
+      ],
+      { env: { ...process.env, RP_REVEAL_PATH: clean }, timeoutMs: 8000 }
+    );
+    if (primary.ok) return { ok: true };
+    // Fallback when Add-Type is blocked (e.g. corporate ConstrainedLanguage policy)
+    const fallback = await spawnWindowsExplorerFallback(clean);
+    if (fallback.ok) return { ok: true };
+    return { ok: false, error: fallback.error || primary.error || "在资源管理器中定位文件失败。" };
+  }
+  if (process.platform === "darwin") {
+    return runProcessWithStdin("open", ["-R", clean], { timeoutMs: 6000 });
+  }
+  return runProcessWithStdin("xdg-open", [path.dirname(clean)], { timeoutMs: 6000 });
+}
+
 /**
  * Writes lossless UTF-8 text to the OS clipboard via stdin pipe (zero temp files, zero shell injection).
  */

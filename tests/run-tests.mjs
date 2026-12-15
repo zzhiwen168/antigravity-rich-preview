@@ -36,6 +36,7 @@ import {
   parseSafeExternalHttpUrl,
   pruneMcpBlobs,
   publishTempContentAddressedFile,
+  revealFileInOsManager,
   sanitizeViewState,
   saveUploadedFileFromFd,
   saveViewState,
@@ -2692,6 +2693,48 @@ try {
       });
       assert.ok(localShim.includes('type:"open-local-link"') && localShim.includes("_bridgeOpenLocalLink(localHref"));
       assert.ok(!remoteShim.includes("_bridgeOpenLocalLink(localHref"), "Remote HTML shim MUST NOT invoke _bridgeOpenLocalLink");
+    });
+
+    await test("v1.6.13 Sidecar /api/open-external uses foreground SHOpenFolderAndSelectItems, validates inputs, and blocks remote/sensitive/outside paths", async () => {
+      const headers = { "X-Rich-Preview-Token": sidecar.token };
+      // Input validation on revealFileInOsManager (no OS GUI spawned)
+      for (const badPath of ["", "relative/file.txt", "C:\\foo\nbar.txt", "C:\\foo\u0000bar.txt"]) {
+        const r = await revealFileInOsManager(badPath);
+        assert.equal(r.ok, false, `revealFileInOsManager must reject invalid path: ${JSON.stringify(badPath)}`);
+      }
+      // /api/open-external security boundaries
+      const rem = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/open-external",
+        headers,
+        body: { path: "ssh://myserver-sz/tmp/report.html" },
+      });
+      assert.equal(rem.status, 400);
+
+      const envTarget = path.join(wsDir, "daily-share", ".env");
+      const sens = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/open-external",
+        headers,
+        body: { path: envTarget },
+      });
+      assert.equal(sens.status, 403);
+
+      const outside = path.join(tmpBase, "outside-secret.html");
+      const outRes = await httpRequest(sidecar.port, {
+        method: "POST",
+        reqPath: "/api/open-external",
+        headers,
+        body: { path: outside },
+      });
+      assert.equal(outRes.status, 403);
+
+      // Verify built sidecar bundle ships SHOpenFolderAndSelectItems + BringToFront and drops hidden explorer.exe call
+      const builtSidecar = fs.readFileSync(path.join(REPO_ROOT, "sidecars/file_preview/dist/main.mjs"), "utf8");
+      assert.ok(builtSidecar.includes("SHOpenFolderAndSelectItems"), "Built sidecar MUST include SHOpenFolderAndSelectItems");
+      assert.ok(builtSidecar.includes("BringToFront"), "Built sidecar MUST raise Explorer to foreground");
+      assert.ok(builtSidecar.includes("windowsVerbatimArguments"), "Built sidecar fallback MUST use windowsVerbatimArguments");
+      assert.ok(!builtSidecar.includes('execFile("explorer.exe"'), "Built sidecar MUST NOT use broken hidden execFile explorer.exe");
     });
   } finally {
     sidecar.close();
